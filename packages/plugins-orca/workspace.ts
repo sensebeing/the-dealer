@@ -551,7 +551,7 @@ export async function checkOrcaWorkspaceIdle(
       expectedAgent: options?.requireTarget ? options.agent : undefined,
       readScreen: options?.readScreen,
     });
-    if (!composer.idle) return options?.requireTarget ? composer : notIdle();
+    if (!composer.idle) return composer;
     // A recognized agent (or inventory without preview metadata) needs authoritative TUI readiness.
     // A bare shell has no agent TUI yet; its workspace proof permits only the bootstrap path.
     if (
@@ -808,6 +808,11 @@ interface OrcaComposerOptions {
   readScreen?: boolean;
 }
 
+function isCollapsedOrcaScreen(surface: string): boolean {
+  const nonEmpty = surface.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return nonEmpty.length > 0 && nonEmpty.every(line => line.length <= 2);
+}
+
 async function verifyOrcaTerminalComposerSurface(
   runner: CommandRunner, command: string, terminal: OrcaTerminalRow, cwd: string | undefined,
   signal: AbortSignal | undefined, options: OrcaComposerOptions & { alwaysReadScreen?: boolean },
@@ -819,6 +824,7 @@ async function verifyOrcaTerminalComposerSurface(
       !matchesOrcaAgentIdentity(terminal.agentIdentity, expectedAgent)) {
     return { idle: false, reason: 'Target agent is not ready in terminal' };
   }
+  const hasAgent = Boolean(expectedAgent || terminal.agentIdentity);
 
   const requiresAntigravityPrompt = (surface: string, fromScreen: boolean): boolean =>
     expectedAgent === 'antigravity' ||
@@ -828,6 +834,12 @@ async function verifyOrcaTerminalComposerSurface(
   const evaluateSurface = (surface: unknown, fromScreen: boolean): OrcaIdleResult => {
     if (typeof surface !== 'string') {
       return requirePreview ? { idle: false, reason: 'Terminal composer is unverifiable' } : { idle: true };
+    }
+    if (fromScreen && hasAgent && !hasOrcaComposerPrompt(surface) && isCollapsedOrcaScreen(surface)) {
+      return {
+        idle: false,
+        reason: 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)',
+      };
     }
     if (requiresAntigravityPrompt(surface, fromScreen) && !hasOrcaComposerPrompt(surface))
       return { idle: false, reason: 'Antigravity composer prompt is not ready' };
@@ -839,7 +851,13 @@ async function verifyOrcaTerminalComposerSurface(
   const useScreen = options.readScreen ?? (runner === runCommand);
   if (!useScreen || !options.alwaysReadScreen) {
     const preview = evaluateSurface(terminal.preview, false);
-    if (preview.idle || !useScreen) return preview;
+    const previewCollapsed =
+      useScreen &&
+      hasAgent &&
+      typeof terminal.preview === 'string' &&
+      !hasOrcaComposerPrompt(terminal.preview) &&
+      isCollapsedOrcaScreen(terminal.preview);
+    if ((preview.idle && !previewCollapsed) || !useScreen) return preview;
   }
   const screen = await readOrcaTerminalScreen(runner, command, terminal.handle, cwd, signal);
   if (screen.draft?.trim()) return { idle: false, reason: 'Terminal composer has unsent draft' };

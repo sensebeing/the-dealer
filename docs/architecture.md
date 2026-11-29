@@ -686,8 +686,11 @@ the configured agent identity before pointer injection. When the target configur
 or Orca reports `agentIdentity: 'antigravity'`, rendered screens, final pre-send checks, and
 nonempty stream previews require the `> ` composer prompt. Antigravity's official mode placeholders
 count as an empty composer even when truncated with an ellipsis in a narrow terminal.
-Preflight checks consult `orca terminal read --screen` when the stream preview would block delivery.
+Preflight checks consult `orca terminal read --screen` when the stream preview would block delivery
+or shows a collapsed viewport for a recognized agent.
 The final check uses the rendered screen and Orca's UI-only `draft` field, falling back to the stream preview only when the rendered screen is unavailable or unsupported.
+When a rendered screen for a recognized agent lacks the `> ` prompt and every non-empty line is at most two characters wide (for example a `2×1` background PTY collapsed to `["?"]` or vertically wrapped to two columns), the check fails closed without bypassing composer verification or stealing focus and reports `Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)`.
+Workspace readiness propagates the exact composer, writability, or collapsed-viewport reason instead of collapsing it into `Workspace or descendant is busy or unverifiable`, reserving that message for busy agents, busy or unverifiable descendants, incomplete inventories, or `tui-idle` timeouts.
 Workspace terminal selection and readiness use the same reuse candidates.
 Bound terminal presence has three outcomes. A connected and
 writable terminal is `live` and retains its composer gate. A matching terminal that is

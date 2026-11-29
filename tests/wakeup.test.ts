@@ -5,7 +5,7 @@ import { Kernel } from '../packages/kernel/index.ts';
 import { createDispatcherPlugin } from '../packages/dispatcher/index.ts';
 import { createDedupCasPolicyPlugin, DEDUP_CAS_DUPLICATE_DETAIL } from '../packages/plugins-policy/index.ts';
 import type { NodeService } from '../packages/core-types/index.ts';
-import { buildOrcaAgentLaunchCommand, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, isAntigravityModePlaceholder, isOrcaComposerEmpty, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
+import { buildOrcaAgentLaunchCommand, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, isAntigravityModePlaceholder, isOrcaComposerEmpty, probeOrcaTerminalIdle, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
 import { CommandNotStartedError, runCommand } from '../packages/subprocess/index.ts';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -3950,7 +3950,7 @@ test('an unsent human draft stays busy even when tui-idle reports a title-idle a
     };
     assert.deepEqual(
       await checkOrcaWorkspaceIdle(runner, 'orca', workspacePath),
-      { idle: false, reason: 'Workspace or descendant is busy or unverifiable' },
+      { idle: false, reason: 'Terminal composer has unsent draft' },
     );
     assert.equal(
       calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'wait').length,
@@ -3974,7 +3974,7 @@ test('an unsent human draft stays busy even when tui-idle reports a title-idle a
 
     const deferred = await service.flushMailbox('stream:draft');
     assert.equal(deferred.woke, false);
-    assert.equal(deferred.reason, 'Workspace or descendant is busy or unverifiable');
+    assert.equal(deferred.reason, 'Terminal composer has unsent draft');
     assert.equal(terminalSends(calls).length, 0, 'nothing is injected while the draft is present');
     assert.equal(store.getWakeTarget('stream:draft')!.pendingWake, true);
   }
@@ -4000,7 +4000,7 @@ test('fresh-tab and bound-tab plans ignore disconnected or non-writable retained
   // Legacy inspection still rejects the disconnected retained tab.
   assert.deepEqual(
     await checkOrcaWorkspaceIdle(runner, 'orca', root),
-    { idle: false, reason: 'Workspace or descendant is busy or unverifiable' },
+    { idle: false, reason: 'Terminal is disconnected or not writable' },
   );
   // The terminal that actually receives the pointer must still be connected and writable.
   state.terminals = [
@@ -4009,7 +4009,7 @@ test('fresh-tab and bound-tab plans ignore disconnected or non-writable retained
   ];
   assert.deepEqual(
     await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: 'target' }),
-    { idle: false, reason: 'Workspace or descendant is busy or unverifiable' },
+    { idle: false, reason: 'Terminal is disconnected or not writable' },
   );
 });
 
@@ -5237,7 +5237,6 @@ test('Orca wake verifies the rendered composer and UI draft before sending', asy
   const ready = orcaScreenResult({ source: 'screen', tail: antigravityScreenTail });
   const unavailable = orcaScreenResult({ source: 'screen-unavailable', tail: antigravityScreenTail });
   const missingPrompt = /Antigravity composer prompt is not ready/;
-  const workspaceBusy = /^Workspace or descendant is busy or unverifiable$/;
   const cases = [
     { name: 'background preview omits prompt', preview: antigravitySplash, result: ready, reads: 3 },
     { name: 'stale preview appears to contain a draft', preview: '> already submitted', result: ready },
@@ -5255,9 +5254,9 @@ test('Orca wake verifies the rendered composer and UI draft before sending', asy
     { name: 'multiline rendered draft', result: orcaScreenResult({ source: 'screen', tail: ['─────', '> ', 'draft continuation', '─────', 'esc to cancel'] }),
       reason: /Terminal composer has unsent draft/ },
     { name: 'screen unavailable and preview missing prompt', preview: antigravitySplash, result: unavailable,
-      reason: missingPrompt, workspaceReason: workspaceBusy },
+      reason: missingPrompt },
     { name: 'legacy flag rejection and preview missing prompt', preview: antigravitySplash, result: unsupportedScreen,
-      reason: missingPrompt, workspaceReason: workspaceBusy },
+      reason: missingPrompt },
     { name: 'runtime error', result: { stdout: '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca daemon disconnected"}}', exitCode: 1 },
       reason: /Orca daemon disconnected/ },
     { name: 'unrelated flag rejection', result: { stdout: '{"ok":false,"error":{"code":"invalid_argument","message":"Unknown flag --terminal; valid flags include --screen"}}' },
@@ -5277,7 +5276,7 @@ test('Orca wake verifies the rendered composer and UI draft before sending', asy
       result: ready, reads: 3 },
   ];
   for (const target of ['workspace', 'terminal'] as const) {
-    for (const { name, preview = '> ', result, rejected, reason, workspaceReason, reads, inferAgent } of cases) {
+    for (const { name, preview = '> ', result, rejected, reason, reads, inferAgent } of cases) {
       await t.test(`${target}: ${name}`, async t => {
         const root = directory(t);
         const workspacePath = target === 'workspace' ? root : undefined;
@@ -5319,7 +5318,7 @@ test('Orca wake verifies the rendered composer and UI draft before sending', asy
         assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, Boolean(reason));
         assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
         if (reason) {
-          assert.match(delivery.reason ?? '', target === 'workspace' ? workspaceReason ?? reason : reason);
+          assert.match(delivery.reason ?? '', reason);
         } else {
           const sent = sendsTo(state.calls, terminal.handle)[0];
           const finalRead = screenReads.at(-1)!;
@@ -5330,6 +5329,151 @@ test('Orca wake verifies the rendered composer and UI draft before sending', asy
         else assert.ok(screenReads.length >= 1);
       });
     }
+  }
+});
+
+test('Orca wake reports collapsed viewport instead of busy and delivers once restored', async t => {
+  const collapsedReason = 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)';
+  const shapes = [
+    { name: '2x1 tail', preview: 'q\nu\ne\ns\nt\n?', tail: ['?'] },
+    { name: '2xN vertical wrap', preview: 'q\nu\ne\ns\nt\n?', tail: ['q', 'u', 'e', 's', 't', '?'] },
+    { name: 'stale ready preview with 2x1 screen', preview: '> ', tail: ['?'] },
+  ];
+  const agents = [
+    { agent: 'antigravity' as const, agentIdentity: 'antigravity', provider: 'antigravity', restoredTail: antigravityScreenTail },
+    { agent: 'claude' as const, agentIdentity: 'claude-code', provider: 'claude-code',
+      restoredTail: ['─'.repeat(58), '> ', '─'.repeat(58), '? for shortcuts'] },
+  ];
+  for (const target of ['workspace', 'terminal'] as const) {
+    for (const { agent, agentIdentity, provider, restoredTail } of agents) {
+      for (const { name, preview, tail } of shapes) {
+        await t.test(`${target} ${agent}: ${name}`, async t => {
+          const root = directory(t);
+          const workspacePath = target === 'workspace' ? root : undefined;
+          const store = new MailboxStore(join(root, 'mailbox.json'));
+          const mailboxId = `stream:collapsed-${target}-${agent}`;
+          const terminal = { ...probeTerminal, agentIdentity, preview };
+          let screenTail = tail;
+          const { runner: inventory, state } = fakeOrcaWorkspace(root, [terminal]);
+          const runner: CommandRunner = async request => {
+            const { args } = request;
+            if (args[1] === 'show') return { stdout: JSON.stringify({ ok: true, result: { terminal } }) };
+            if (args[1] === 'read') {
+              state.calls.push(request);
+              return orcaScreenResult({ source: 'screen', tail: screenTail });
+            }
+            const output = await inventory(request);
+            return args[1] === 'send'
+              ? orcaTerminalSendReceipt({ accepted: true, prompt: { ...acceptedOrcaPrompt, provider } })
+              : output;
+          };
+          const service = new WakeupRedriveService({
+            store,
+            drivers: createTestWakeupDrivers({ commandRunner: runner, readScreen: true }),
+          });
+          t.after(async () => { await service.stop(); store.close(); });
+
+          store.enqueue([alert(`collapsed-${agent}`)], {
+            mailboxId,
+            wakeTarget: {
+              driver: 'orca-terminal',
+              coalesceMs: 0,
+              driverConfig: { workspacePath, terminalHandle: terminal.handle, agent },
+            },
+          });
+
+          const deferred = await service.flushMailbox(mailboxId, { force: true });
+          assert.equal(deferred.woke, false);
+          assert.equal(deferred.reason, collapsedReason);
+          assert.equal(sendsTo(state.calls, terminal.handle).length, 0);
+          assert.equal(state.calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'switch').length, 0);
+          assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
+          assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
+          assert.equal(store.getWakeTarget(mailboxId)?.lastWakeError, collapsedReason);
+
+          if (preview !== '> ') {
+            const directProbe = target === 'workspace'
+              ? await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, {
+                targetTerminalHandle: terminal.handle,
+                agent,
+                readScreen: true,
+              })
+              : await probeOrcaTerminalIdle(runner, 'orca', terminal.handle, undefined, undefined, {
+                readScreen: true,
+              });
+            assert.deepEqual(directProbe, { idle: false, reason: collapsedReason });
+          }
+
+          terminal.preview = '> ';
+          screenTail = restoredTail;
+          const delivered = await service.flushMailbox(mailboxId, { force: true });
+          assert.equal(delivered.woke, true, delivered.reason);
+          assert.equal(sendsTo(state.calls, terminal.handle).length, 1);
+          assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, false);
+          assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
+        });
+      }
+    }
+  }
+});
+
+test('collapsed viewport guard does not false-positive on bare shells, empty screens, short words, or AskQuestion dialogs', async t => {
+  const collapsedReason = /viewport is collapsed/i;
+  const cases: Array<{
+    name: string;
+    agent?: 'antigravity' | 'claude';
+    agentIdentity?: string;
+    preview: string;
+    tail: string[];
+    expectedIdle: boolean;
+    expectedReason?: string;
+  }> = [
+    { name: 'bare shell zsh prompt', preview: '%', tail: ['%'], expectedIdle: true },
+    { name: 'bare shell bash prompt', preview: '$', tail: ['$'], expectedIdle: true },
+    { name: 'antigravity empty screen', agent: 'antigravity', agentIdentity: 'antigravity', preview: '', tail: [],
+      expectedIdle: false, expectedReason: 'Antigravity composer prompt is not ready' },
+    { name: 'claude empty screen', agent: 'claude', agentIdentity: 'claude-code', preview: '', tail: [],
+      expectedIdle: true },
+    { name: 'antigravity short word busy', agent: 'antigravity', agentIdentity: 'antigravity', preview: 'busy', tail: ['busy'],
+      expectedIdle: false, expectedReason: 'Antigravity composer prompt is not ready' },
+    { name: 'claude short word busy', agent: 'claude', agentIdentity: 'claude-code', preview: 'busy', tail: ['busy'],
+      expectedIdle: true },
+    { name: 'antigravity AskQuestion dialog', agent: 'antigravity', agentIdentity: 'antigravity',
+      preview: 'Choose an option', tail: ['Choose an option', '❯ Yes', '  No', 'Enter to select'],
+      expectedIdle: false, expectedReason: 'Antigravity composer prompt is not ready' },
+    { name: 'claude AskQuestion dialog', agent: 'claude', agentIdentity: 'claude-code',
+      preview: 'Choose an option', tail: ['Choose an option', '❯ Yes', '  No', 'Enter to select'],
+      expectedIdle: true },
+  ];
+  for (const { name, agent, agentIdentity, preview, tail, expectedIdle, expectedReason } of cases) {
+    await t.test(name, async t => {
+      const root = directory(t);
+      const terminal = { ...probeTerminal, agentIdentity, preview };
+      const { runner: inventory } = fakeOrcaWorkspace(root, [terminal]);
+      const runner: CommandRunner = async request => {
+        if (request.args[1] === 'show') return { stdout: JSON.stringify({ ok: true, result: { terminal } }) };
+        if (request.args[1] === 'read') return orcaScreenResult({ source: 'screen', tail });
+        return inventory(request);
+      };
+      const workspaceResult = await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, {
+        targetTerminalHandle: terminal.handle,
+        agent,
+        requireTarget: true,
+        readScreen: true,
+      });
+      assert.equal(workspaceResult.idle, expectedIdle, workspaceResult.reason);
+      assert.doesNotMatch(workspaceResult.reason ?? '', collapsedReason);
+      if (expectedReason) assert.equal(workspaceResult.reason, expectedReason);
+
+      const terminalResult = await probeOrcaTerminalIdle(runner, 'orca', terminal.handle, root, undefined, {
+        readScreen: true,
+        verifyComposerLast: true,
+        expectedAgent: agent,
+      });
+      assert.equal(terminalResult.idle, expectedIdle, terminalResult.reason);
+      assert.doesNotMatch(terminalResult.reason ?? '', collapsedReason);
+      if (expectedReason) assert.equal(terminalResult.reason, expectedReason);
+    });
   }
 });
 
