@@ -143,7 +143,7 @@ test('project onboarding validates fields and probe normalizes defaults without 
     writeFileSync(path, JSON.stringify({ ...manifest, defaultNetworkId }));
     assert.deepEqual(probe().onboarding, { networkTopology: defaultNetworkId === 'local' ? 'selectable' : 'fixed',
       networkId: defaultNetworkId, hasNetworkPassphrase: false, requireLarkCli: false, notifyLark: false,
-      defaultTopic: 'collab.request.v4', defaultConversationMode: 'fixed' });
+      defaultTopic: '*', defaultConversationMode: 'fixed' });
   }
   rmSync(path);
   rmSync(join(root, 'config.json'));
@@ -890,6 +890,8 @@ test('runtime uses a generated fixed binding, persists mailbox and supports setu
   const root = directory(t);
   const fakeCodex = createFakeCodexAppServer();
   const preset = buildAgentBindingPreset({ host: 'codex', conversationMode: 'fixed', workspacePath: root, sessionId: 'review' });
+  assert.equal(preset.topic, '*');
+  assert.equal(preset.binding.mailboxId, 'stream:inbox');
   const runtime = new DealerNodeRuntime({
     stateDir: join(root, 'state'), member: 'solo',
     transport: { discoveryDir: join(root, 'discovery') },
@@ -900,7 +902,7 @@ test('runtime uses a generated fixed binding, persists mailbox and supports setu
   t.after(() => runtime.stop());
   assert.equal(runtime.config.profile, 'personal-dev');
   assert.equal(runtime.config.gateMode, 'open');
-  const result = await runtime.emitter.emit({ networkId: 'local', kind: preset.topic,
+  const result = await runtime.emitter.emit({ networkId: 'local', kind: 'collab.request.v4',
     routing: { mode: 'unicast', targets: ['member:solo'] }, subject: 'Review', body: 'Check this change', payload: {} });
   assert.equal(result.receipts[0].stage, 'dispatched', JSON.stringify(result.receipts));
   await eventually(() => {
@@ -911,7 +913,7 @@ test('runtime uses a generated fixed binding, persists mailbox and supports setu
   assert.equal(fakeCodex.sessions[0].request.cwd, root);
   assert.equal(fakeCodex.sessions[0].threadMethod, 'thread/resume');
   assert.equal(fakeCodex.sessions[0].threadId, 'review');
-  assert.equal(runtime.mailbox.getWakeTarget(`stream:${preset.topic}`)?.driver, 'agent-host');
+  assert.equal(runtime.mailbox.getWakeTarget(preset.binding.mailboxId!)?.driver, 'agent-host');
   assert.equal((await cli(['setup', 'probe', '--root', root], runtime.stateDir)).node.configured, true);
   const invite = await cli(['setup', 'invite-prompt', '--network', 'new-team'], runtime.stateDir);
   assert.equal(decodeNetworkInvite(invite.inviteUri).networkId, 'new-team');

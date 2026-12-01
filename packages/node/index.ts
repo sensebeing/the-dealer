@@ -1,13 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import {
+  AmbiguousDefaultMemberNodeError,
+  generateNodeKeyPair,
+  signNodeCard,
   verifyNodeCard,
 } from '../core-types/index.ts';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
-import { generateNodeKeyPair, signNodeCard } from '../core-types/index.ts';
 import type {
   AdmissionMode,
   Disposable,
   InboundFrameEvent,
+  NetworkDefaultForMemberStatus,
   NetworkMountConfig,
   NodeCard,
   NodeService,
@@ -60,6 +63,77 @@ function isNewerPeerCard(a: NodeCard, b: NodeCard): boolean {
   return a.nodeId > b.nodeId;
 }
 
+interface MemberDefaultClassification {
+  readonly remote: readonly NodeCard[];
+  readonly selfCard: NodeCard | undefined;
+  readonly defaults: readonly NodeCard[];
+  readonly conflict: boolean;
+}
+
+/**
+ * Single authoritative member default-node classification within one network.
+ * Enforces exact member matching before collecting and sorting `defaultForMember` claims.
+ */
+function classifyMemberDefaultsForNetwork(
+  member: string,
+  remote: readonly NodeCard[],
+  selfCard: NodeCard | undefined,
+): MemberDefaultClassification {
+  const matchingSelf = selfCard?.identity.member === member ? selfCard : undefined;
+  const matchingRemote = remote.filter(card => card.identity.member === member);
+  const candidates = matchingSelf ? [matchingSelf, ...matchingRemote] : matchingRemote;
+  const defaults = candidates
+    .filter(card => card.defaultForMember === true)
+    .sort((a, b) => a.identity.nodeName.localeCompare(b.identity.nodeName) || a.nodeId.localeCompare(b.nodeId));
+  return {
+    remote: matchingRemote,
+    selfCard: matchingSelf,
+    defaults,
+    conflict: defaults.length > 1,
+  };
+}
+
+/**
+ * Single authoritative member default-node selector within one network:
+ * - >1 nodes claiming `defaultForMember` throws `AmbiguousDefaultMemberNodeError`
+ * - 1 node claiming `defaultForMember` returns it unconditionally (no reachability filter)
+ * - 0 defaults keeps legacy local-first then reachability-preferred remote resolution
+ */
+function selectMemberCardsForNetwork(
+  member: string,
+  networkId: string,
+  remote: readonly NodeCard[],
+  selfCard: NodeCard | undefined,
+  isPeerReachable?: (networkId: string, nodeId: string) => boolean,
+): NodeCard[] {
+  const { remote: matchingRemote, selfCard: matchingSelf, defaults, conflict } =
+    classifyMemberDefaultsForNetwork(member, remote, selfCard);
+  if (conflict) {
+    throw new AmbiguousDefaultMemberNodeError(
+      member,
+      networkId,
+      defaults.map(card => ({
+        nodeId: card.nodeId,
+        member: card.identity.member,
+        nodeName: card.identity.nodeName,
+      })),
+    );
+  }
+  if (defaults.length === 1) {
+    return [defaults[0]];
+  }
+  if (matchingSelf) {
+    return [matchingSelf];
+  }
+  if (matchingRemote.length > 1 && typeof isPeerReachable === 'function') {
+    const reachable = matchingRemote.filter(card => isPeerReachable(card.networkId, card.nodeId) === true);
+    if (reachable.length > 0) {
+      return reachable;
+    }
+  }
+  return [...matchingRemote];
+}
+
 interface ObservableTransport extends TransportService {
   identityKeyPair?: ReturnType<typeof generateNodeKeyPair>;
   getNetworkConfig?(networkId: string): NetworkMountConfig | undefined;
@@ -77,6 +151,7 @@ export class PeerDirectoryService implements NodeService {
   private peers = new Map<string, Map<string, PeerRecord>>();
   private revisions = new Map<string, number>();
   private modes = new Map<string, AdmissionMode>();
+  private defaultForMember = new Map<string, boolean>();
   private timer: ReturnType<typeof setInterval>;
   private listeners: Disposable[] = [];
   private pending: Promise<void> = Promise.resolve();
@@ -302,7 +377,8 @@ export class PeerDirectoryService implements NodeService {
       typeof card.nodeId !== 'string' ||
       typeof card.networkId !== 'string' ||
       !card.networkId ||
-      (expectedNetworkId !== undefined && card.networkId !== expectedNetworkId)
+      (expectedNetworkId !== undefined && card.networkId !== expectedNetworkId) ||
+      (card.defaultForMember !== undefined && typeof card.defaultForMember !== 'boolean')
     ) {
       return false;
     }
@@ -415,6 +491,8 @@ export class PeerDirectoryService implements NodeService {
     const mount =
       this.transport.getNetworkConfig?.(networkId) ??
       this.config.networks?.find(n => n.networkId === networkId);
+    const isDefaultForMember =
+      this.defaultForMember.get(networkId) ?? (mount?.defaultForMember === true);
     const capabilities = this.config.capabilities ?? { summary: '', skills: [] };
     return signNodeCard(
       {
@@ -427,6 +505,7 @@ export class PeerDirectoryService implements NodeService {
           mount?.admissionMode ??
           this.config.admissionMode ??
           'open',
+        ...(isDefaultForMember ? { defaultForMember: true } : {}),
         capabilities: {
           ...capabilities,
           skills: capabilities.skills.filter(
@@ -450,6 +529,7 @@ export class PeerDirectoryService implements NodeService {
     for (const id of this.self.keys()) {
       if (id !== 'local' && !mounted.includes(id)) {
         this.self.delete(id);
+        this.defaultForMember.delete(id);
       }
     }
     let changed = false;
@@ -548,6 +628,41 @@ export class PeerDirectoryService implements NodeService {
     await this.publish();
   }
 
+  async updateNetworkDefaultForMember(networkId: string, enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('defaultForMember must be a boolean');
+    }
+    if (!this.transport.listMountedNetworks().includes(networkId)) {
+      throw new Error(`Network not mounted: ${networkId}`);
+    }
+    this.defaultForMember.set(networkId, enabled);
+    await this.publish();
+  }
+
+  getNetworkDefaultForMember(networkId: string): NetworkDefaultForMemberStatus {
+    if (!this.transport.listMountedNetworks().includes(networkId)) {
+      throw new Error(`Network not mounted: ${networkId}`);
+    }
+    const selfCard = this.getSelfCard(networkId);
+    const member = selfCard.identity.member;
+    const remote = this.listPeers({ networkId, member });
+    const { defaults, conflict } = classifyMemberDefaultsForNetwork(member, remote, selfCard);
+    return {
+      networkId,
+      member,
+      nodeId: selfCard.nodeId,
+      nodeName: selfCard.identity.nodeName,
+      defaultForMember: selfCard.defaultForMember === true,
+      defaultNodes: defaults.map(card => ({
+        nodeId: card.nodeId,
+        member: card.identity.member,
+        nodeName: card.identity.nodeName,
+        self: card.nodeId === selfCard.nodeId,
+      })),
+      conflict,
+    };
+  }
+
   private mountedPeerDirectories(networkId?: string): [string, Map<string, PeerRecord>][] {
     const mounted = this.transport.listMountedNetworks();
     return [...this.peers].filter(([id]) => mounted.includes(id) && (!networkId || id === networkId));
@@ -569,7 +684,7 @@ export class PeerDirectoryService implements NodeService {
       .flatMap(([networkId, directory]) => this.activeNetworkCards(networkId, directory))
       .filter(
         card =>
-          (!filter.member || card.identity.member === filter.member) &&
+          (filter.member === undefined || card.identity.member === filter.member) &&
           (!filter.skillTag ||
             card.capabilities.skills.some(
               s => s.id === filter.skillTag || s.tags?.includes(filter.skillTag!),
@@ -644,12 +759,56 @@ export class PeerDirectoryService implements NodeService {
     return `${card.identity.member}@${card.identity.nodeName}` === selector;
   }
 
+  private resolveMemberTarget(member: string, networkId?: string): readonly NodeCard[] {
+    if (!member.trim()) {
+      return [];
+    }
+    const reachability =
+      typeof this.transport.isPeerReachable === 'function'
+        ? (netId: string, nodeId: string) => this.transport.isPeerReachable!(netId, nodeId) === true
+        : undefined;
+    if (networkId !== undefined) {
+      const selfCard = this.getSelfCard(networkId);
+      const matchingSelf = selfCard.identity.member === member ? selfCard : undefined;
+      const remote = this.listPeers({ networkId, member });
+      return selectMemberCardsForNetwork(member, networkId, remote, matchingSelf, reachability);
+    }
+    const remote = this.listPeers({ member });
+    const mounted = this.transport.listMountedNetworks();
+    const localSelf = this.getSelfCard('local');
+    const selfMatches = localSelf.identity.member === member;
+    const networkIds = new Set<string>(remote.map(card => card.networkId));
+    if (selfMatches) {
+      for (const mountedId of mounted) {
+        networkIds.add(mountedId);
+      }
+    }
+    let hasAnyDefault = false;
+    const results: NodeCard[] = [];
+    for (const netId of networkIds) {
+      const netRemote = remote.filter(card => card.networkId === netId);
+      const netSelf = selfMatches ? this.getSelfCard(netId) : undefined;
+      const selected = selectMemberCardsForNetwork(member, netId, netRemote, netSelf, reachability);
+      if (selected.length === 1 && selected[0].defaultForMember === true) {
+        hasAnyDefault = true;
+      }
+      results.push(...selected);
+    }
+    if (selfMatches && !hasAnyDefault) {
+      return [localSelf];
+    }
+    return results;
+  }
+
   resolveTarget(selector: string, defaultNetworkId?: string): readonly NodeCard[] {
     let networkId = defaultNetworkId;
     const slash = selector.indexOf('/');
     if (slash >= 0) {
       networkId = selector.slice(0, slash);
       selector = selector.slice(slash + 1);
+    }
+    if (selector.startsWith('member:')) {
+      return this.resolveMemberTarget(selector.slice(7), networkId);
     }
     const selfCard = this.getSelfCard(networkId ?? 'local');
     if (!selector.startsWith('skill:') && this.matchSelector(selfCard, selector)) {
@@ -665,12 +824,6 @@ export class PeerDirectoryService implements NodeService {
         .map(card => structuredClone(card));
     }
     const remote = this.listPeers({ networkId }).filter(card => this.matchSelector(card, selector));
-    if (selector.startsWith('member:') && remote.length > 1 && typeof this.transport.isPeerReachable === 'function') {
-      const reachable = remote.filter(card => this.transport.isPeerReachable?.(card.networkId, card.nodeId) === true);
-      if (reachable.length > 0) {
-        return reachable;
-      }
-    }
     if (remote.length > 0) {
       return remote;
     }

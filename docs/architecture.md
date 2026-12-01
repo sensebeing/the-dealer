@@ -104,7 +104,7 @@ flowchart TB
 
 信箱执行器通过 `ExecutionReceipt.envelopeMailboxes` 返回实际入库地址，所有消息共用一个信箱时才返回单目标 `mailboxId`。Dispatcher 持久化结果后为每封已交付的信发布 `dispatcher/inbound`，包括此前由策略排队的消息。部分失败时保留已完成投递的回执，把尝试后失败的消息记为失败，并清除尚未尝试成员的账本记录以允许重试。策略在确认交付后失败时，Dispatcher 保留交付回执，发布 `dispatcher/error` 并保留最近一次诊断供查询。Runtime 也记录包含网络、发送节点和消息 ID 的诊断。
 
-`TopicBindingConfig.metadata` 是唯一开放的非空字符串注解映射。顶层仅接受已声明字段及显式兼容的 `assignee`，未知字段被拒绝，注解不赋予核心 runtime 业务语义。
+`TopicBindingConfig.metadata` 是唯一开放的非空字符串注解映射。顶层仅接受已声明字段及显式兼容的 `assignee`，未知字段被拒绝，注解不赋予核心 runtime 业务语义。`topicBindings` 支持唯一通用兜底键 `DEFAULT_TOPIC_BINDING_KEY`（`'*'`，其余含 `*` 的通配键被拒绝），按四级优先级匹配：`address.kind`（精确复合键）→ `${topic}:${baseStream}`（基础流复合键）→ `topic`（精确主题）→ `'*'`（仅在前三级于全部 project userPatch 与 `config.topicBindings` 均未命中时生效）。流模式或非 `spawn` 模式的 `'*'` 强制要求显式 `mailboxId` 或 `streamKey`（`setup binding-preset` / `apply-preset` 默认生成 `'*'` → `stream:inbox`），且 `'*'` 绝不劫持 `reply`/`question`/`settle` 控制回执、显式 `targetMailbox`、已有线程 `sessionMailbox`、出站默认 `replyMailbox` 或无关编号槽位继承。
 
 执行组合根在生成接收端附件路径前，通过 `ExecutionContext.signedEnvelopes` 保留原始签名信封；执行器入库时将映射传给 `MailboxStore.enqueue`，账本独立保存执行投影 `envelope` 与可选原始 `signedEnvelope`。恢复确认直接认证 `signedEnvelope ?? envelope`，mailbox 不清理或重建执行投影以猜测签名内容，旧记录仍可直接验签。
 
@@ -200,6 +200,7 @@ export interface NetworkMountConfig {
   passphrase: string;            // 团队约定的共享口令（本地派生密钥，绝不明文上链/外发）
   bootstrapPeers?: readonly string[]; // 可选种子节点 NodeId，加速跨公网冷启动会合
   admissionMode?: AdmissionMode; // 该网络专属的默认入站门禁（如个人网 "open"，团队网 "approval_required"）
+  defaultForMember?: boolean;    // 可选：仅 true 时声明本节点为该成员在此网络的默认收件节点
   exposedSkills?: readonly string[];  // 可选：仅向该网络暴露本机的部分特定技能（不填则暴露全部）
 }
 
@@ -264,6 +265,7 @@ export interface NodeCard {
     nodeName: string;            // 机器/节点名，如 "mbp-harlequin", "seabass-release"
   };
   admissionMode: AdmissionMode;  // 该节点在当前 Network 下的权限状态："open" | "approval_required" | "dnd" | "closed"
+  defaultForMember?: boolean;    // 可选：仅 true 时签入名片，声明本节点是该成员在此网络的默认收件节点
   capabilities: {
     summary: string;             // 节点整体职责简介
     skills: readonly SkillCapability[];
@@ -280,6 +282,8 @@ export interface NodeCard {
 export interface NodeService {
   getSelfCard(networkId: string): NodeCard;
   updateSelfProfile(patch: Partial<{ member: string; nodeName: string; capabilities: NodeCard["capabilities"] }>): Promise<void>;
+  /** 按网络切换本机 defaultForMember 声明并重签广播 NodeCard */
+  updateNetworkDefaultForMember?(networkId: string, enabled: boolean): Promise<void>;
   /** 按 Network 列出已发现的活跃节点名片 */
   listPeers(filter?: { networkId?: string; member?: string; skillTag?: string; onlyAvailable?: boolean }): readonly NodeCard[];
   /** 支持跨网或指定网解析选择器，如 "sensebeing/member:oliver", "ben.xu@mbp", "skill:prod-release" */
@@ -293,7 +297,7 @@ export interface NodeService {
 
 - **已验证目录持久化与防重放裁剪**：配置 `peersPath` 后，每个 `(networkId, nodeId)` 的权威记录（活跃已验签远端名片，或经 `prunePeers` 裁剪后的 `{ networkId, nodeId, revision, signature }` 防重放见证）与本机每网络最后 revision 会原子写入 `peers.json`（临时文件 + `fsync` + `rename` + 父目录 `fsync`，`0600`）。启动时逐张验签并校验裁剪见证，合并同一密钥的重复版本。每个存储的远端记录（无论活跃或已裁剪）均提供该密钥的 revision 与签名下限：旧版本、同 revision 不同签名的分裂名片，以及已裁剪同 revision 的陈旧重放均会被拒绝，跨重启持续生效；仅当同一密钥发布严格更新的已验签 revision 时才会重新恢复为活跃名片。冒用本机 `(member, nodeName)` 的远端名片仍在目录中提供该密钥的 revision 下限，且不参与端点注册、路由或 Gossip。本机只持久化 revision，下一张名片取 `max(持久化/已知 + 1, 当前毫秒时间)`。
 - **名片 Gossip**：`peer.card` 广播可随自身名片携带 `knownCards`（最多 128 张），仅包含当前经 `transport.isPeerReachable` 判定可达的活跃远端名片，防止离线/过期名片在网络中反复扩散。接收端逐张验签并按 revision 单调更新目录，启动时从持久化记录恢复同一目录。内容相同的直连心跳只刷新传输端点。新 revision 触发 `node/peer-updated`，实际重连由 Transport 发出 `transport/peer-reachable`。卸载网络时保留已验签远端目录。
-- **节点身份更新与目标解析**：查询按网络为每个 `(member, nodeName)` 选取一张活跃远端名片（已裁剪记录不参与查询、路由与 Gossip）。优先选可达名片，同等可达性时按更新时间、revision、`nodeId` 依次比较。可达性变化立即影响选择，所有活跃密钥的最新已验签名片保留在目录中，供发现和重启后回退。`listPeers({ onlyAvailable: true })` 返回全部 `open + idle` 活跃名片，不在能力匹配前丢弃离线专家节点；`router` 在完成能力/技能匹配后，若命中集合中存在可达节点则优先路由到可达节点，全部离线时保留离线匹配候选供 outbox 排队。身份选择器优先匹配本机，未挂载的项目范围使用只读本机名片。显式 `ed25519:` 选择器直接查询已挂载网络的活跃密钥目录，支持按原密钥延续会话。`skill:` 优先选择远端。`member:` 匹配多台远端机器时，若有可达机器则只返回可达机器，全部离线时仍返回候选供 outbox 排队。选择器解析和本机名片读取均不写入目录，本机发布维护 `local` 与已挂载网络的名片。
+- **节点身份更新、成员默认收件节点与目标解析**：查询按网络为每个 `(member, nodeName)` 选取一张活跃远端名片（已裁剪记录不参与查询、路由与 Gossip）。优先选可达名片，同等可达性时按更新时间、revision、`nodeId` 依次比较。可达性变化立即影响选择，所有活跃密钥的最新已验签名片保留在目录中，供发现和重启后回退。`listPeers({ onlyAvailable: true })` 返回全部 `open + idle` 活跃名片，不在能力匹配前丢弃离线专家节点；`router` 在完成能力/技能匹配后，若命中集合中存在可达节点则优先路由到可达节点，全部离线时保留离线匹配候选供 outbox 排队。按网络自声明的 `defaultForMember: true` 签入 `NodeCard`（未启用时省略该字段以保持旧版签名兼容）并随 `peer.card` 同步全网；当选择器为 `member:<name>` 时，`PeerDirectoryService.resolveTarget`（及复用同一入口的 `TeamRegistryRouterPlugin`）在目标网络内统一收集本机与远端活跃名片：唯一节点声明 `defaultForMember: true` 时无条件仅返回该默认节点（不按 `isPeerReachable` 过滤，离线时由 outbox 排队，绝不回退到同成员其他在线节点或非默认本机 `selfCard`）；同网络同成员出现多个默认节点时立即抛出 `AmbiguousDefaultMemberNodeError` 拒绝静默多投；未声明默认节点时保持本机优先及多远端可达优先的既有规则。显式 `member@nodeName`、`ed25519:` 选择器与已有线程 `reply`/`ask`/`settle` 不受默认节点规则覆盖，始终精确送达点名节点。未挂载的项目范围使用只读本机名片，`skill:` 优先选择远端。选择器解析和本机名片读取均不写入目录，本机发布维护 `local` 与已挂载网络的名片。
 
 ---
 

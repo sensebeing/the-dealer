@@ -224,6 +224,7 @@ function prepareAgentDelivery(
     mailboxId: binding?.mailboxId,
     streamKey: binding?.streamKey,
     stream: binding?.stream,
+    ...(binding?.fallback ? { fallback: true } : {}),
     mode: rawMode ?? 'spawn',
   };
   const boundMailboxId = resolveBoundMailboxId(resolveTopicAddress(envelope.kind, streamKey).kind, addressing, rawMode);

@@ -91,7 +91,8 @@ routable address instead of the detected LAN IP.
 ```sh
 dealer node status --json
 dealer node up --profile personal-dev --member alice --name laptop --skills ios-crash,runtime --json
-dealer network mount sensebeing --passphrase "$TEAM_SECRET" --json
+dealer network mount sensebeing --passphrase "$TEAM_SECRET" [--default-for-member] --json
+dealer network default sensebeing [on|off] --json
 dealer network list --json
 dealer node card --network sensebeing --json
 dealer peers list --network sensebeing --skill ios-crash --status idle --json
@@ -110,8 +111,17 @@ lock and restarting. Never remove a live node's lock.
 Use `--seed host:port,host:port` for explicit bootstrap endpoints. A seed also
 relays frames and attachments when a peer's advertised endpoint is unreachable,
 so one reachable `headless-relay` node connects machines that share no LAN.
-Network mounts can include `--gate approval_required` and a descriptive
-`--role`; role is local metadata, not an authorization grant. Wait for peer
+Network mounts can include `--gate approval_required`, `--default-for-member`, and a descriptive
+`--role`; role is local metadata, not an authorization grant. Use
+`dealer network default <networkId> [on|off] --json` to inspect or toggle whether this
+node is the default recipient for its member on that network (signed into its `NodeCard`
+and persisted in `config.json`, isolated per network). When one node for a member declares
+`defaultForMember`, `member:<name>` (and team-registry routing) targets only that default
+node and queues in outbox if it is offline instead of falling back to another online
+machine; if two nodes for the same member both claim default on the same network, routing
+fails explicitly with `AmbiguousDefaultMemberNodeError`. Explicit `member@nodeName`,
+`ed25519:` selectors, and existing thread `reply`/`ask`/`settle` routes always keep their
+explicit node target. Wait for peer
 discovery before resolving a newly connected member. Current transport uses
 encrypted TCP plus local discovery and sealed relay fallback; this is not a
 claim of production QUIC/NAT traversal.

@@ -14,6 +14,9 @@ import {
 /** Default total budget for one delivery attempt across emitter sends and outbox redrives. */
 export const DEFAULT_DELIVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
+/** Catch-all key in `topicBindings` matching inbound topics without a dedicated binding. */
+export const DEFAULT_TOPIC_BINDING_KEY = '*';
+
 export interface Disposable {
   dispose(): void | Promise<void>;
 }
@@ -37,6 +40,7 @@ export interface NetworkMountConfig {
   passphrase: string;
   bootstrapPeers?: readonly string[];
   admissionMode?: AdmissionMode;
+  defaultForMember?: boolean;
   exposedSkills?: readonly string[];
   listenPort?: number;
   mDnsPort?: number;
@@ -71,6 +75,7 @@ export interface NodeCard {
   revision: number;
   identity: { member: string; nodeName: string };
   admissionMode: AdmissionMode;
+  defaultForMember?: boolean;
   capabilities: { summary: string; skills: readonly SkillCapability[] };
   runtimeState: {
     load: 'idle' | 'busy' | 'overloaded';
@@ -365,6 +370,63 @@ export function isUnresolvedTargetError(error: unknown): error is UnresolvedTarg
   );
 }
 
+export interface ConflictingDefaultMemberNode {
+  readonly nodeId: string;
+  readonly member: string;
+  readonly nodeName: string;
+}
+
+export interface DefaultMemberNodeEntry extends ConflictingDefaultMemberNode {
+  readonly self: boolean;
+}
+
+export interface NetworkDefaultForMemberStatus {
+  readonly networkId: string;
+  readonly member: string;
+  readonly nodeId: string;
+  readonly nodeName: string;
+  readonly defaultForMember: boolean;
+  readonly defaultNodes: readonly DefaultMemberNodeEntry[];
+  readonly conflict: boolean;
+}
+
+/** Multiple nodes in the same network claim `defaultForMember` for the same member. */
+export class AmbiguousDefaultMemberNodeError extends Error {
+  readonly code = 'ambiguous_default_member_node';
+  readonly member: string;
+  readonly networkId: string;
+  readonly nodes: readonly ConflictingDefaultMemberNode[];
+
+  constructor(
+    member: string,
+    networkId: string,
+    nodes: readonly ConflictingDefaultMemberNode[],
+  ) {
+    const summary = [...nodes]
+      .sort((a, b) => a.nodeName.localeCompare(b.nodeName) || a.nodeId.localeCompare(b.nodeId))
+      .map(node => `${node.member}@${node.nodeName} (${node.nodeId})`)
+      .join(', ');
+    super(
+      `Ambiguous default member node for member:${member} on network ${networkId}: multiple nodes claim defaultForMember (${summary})`,
+    );
+    this.name = 'AmbiguousDefaultMemberNodeError';
+    this.member = member;
+    this.networkId = networkId;
+    this.nodes = nodes.map(node => ({ ...node }));
+  }
+}
+
+export function isAmbiguousDefaultMemberNodeError(
+  error: unknown,
+): error is AmbiguousDefaultMemberNodeError {
+  return (
+    error instanceof AmbiguousDefaultMemberNodeError ||
+    (typeof error === 'object' &&
+      error !== null &&
+      (error as { code?: unknown }).code === 'ambiguous_default_member_node')
+  );
+}
+
 /**
  * A deterministic local failure (missing/corrupt attachment, oversized frame or a rejected
  * relay-spool protocol response). Retrying the same bytes can never succeed, so durable
@@ -539,6 +601,8 @@ export interface NodeService {
       capabilities: NodeCard['capabilities'];
     }>,
   ): Promise<void>;
+  updateNetworkDefaultForMember?(networkId: string, enabled: boolean): Promise<void>;
+  getNetworkDefaultForMember?(networkId: string): NetworkDefaultForMemberStatus;
   listPeers(filter?: {
     networkId?: string;
     member?: string;
