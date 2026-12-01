@@ -695,12 +695,26 @@ for (const agent of ['antigravity', 'claude', 'codex'] as SupportedOrcaAgent[]) 
     const runner: CommandRunner = async request => {
       calls.push(request);
       if (request.args[0] === 'worktree' && request.args[1] === 'create') return { stdout: JSON.stringify({ ok: true, result: { path: root } }) };
+      if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              outcome: { kind: 'terminal', handle: 'term-test' },
+              prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+            },
+          }),
+        };
+      }
       if (request.args[0] === 'terminal' && request.args[1] === 'create') return { stdout: '{"ok":true,"result":{"handle":"term-test"}}' };
       return { stdout: '{"ok":true}' };
     };
     await createOrcaSpawnExecutorPlugin({ store, commandRunner: runner, agySettingsPath: settings }).execute([message('spawn', { interactive: true, agent })], context, {});
-    const create = calls.find(call => call.args[0] === 'terminal' && call.args[1] === 'create')!;
-    assert.equal(create.args[create.args.indexOf('--command') + 1], defaultAgentLaunchCommand(agent));
+    const launch = calls.find(call => call.args[0] === 'agent' && call.args[1] === 'launch')!;
+    assert.ok(launch);
+    assert.equal(launch.args[launch.args.indexOf('--agent') + 1], agent);
+    assert.equal(launch.args[launch.args.indexOf('--surface') + 1], 'terminal');
+    assert.ok(launch.args.includes('--prompt'));
     assert.equal(existsSync(settings), agent === 'antigravity');
     assert.equal(new MailboxStore(join(root, 'mailbox.json')).getWakeTarget('task:spawn')?.driverConfig?.agent, agent);
     await createOrcaWaveExecutorPlugin({ store, agent, cwd: root, interactiveCommand: 'custom-agent' }).execute([message('wave')], context, {});

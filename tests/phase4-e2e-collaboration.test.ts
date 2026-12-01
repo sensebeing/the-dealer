@@ -382,6 +382,20 @@ test('Phase 4: wave streams resolve distinct workspace terminals with single-lin
         }),
       };
     }
+    if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+      createdCount += 1;
+      const handle = `term-created-${createdCount}`;
+      createdByWorkspace.get(workspaceOf(request))!.push(handle);
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle },
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+          },
+        }),
+      };
+    }
     if (request.args[0] === 'terminal' && request.args[1] === 'create') {
       createdCount += 1;
       const handle = `term-created-${createdCount}`;
@@ -424,24 +438,24 @@ test('Phase 4: wave streams resolve distinct workspace terminals with single-lin
   await worker.emitter.emit(streamInput(workspaceA, 'A second', 2));
   await worker.emitter.emit(streamInput(workspaceB, 'B first', 1, 'Wave B in progress'));
 
+  const launches = calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch');
+  const promptOf = (call: CommandRequest) => call.args[call.args.indexOf('--prompt') + 1];
   const sends = calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'send');
   const textOf = (call: CommandRequest) => call.args[call.args.indexOf('--text') + 1];
   const handleOf = (call: CommandRequest) => call.args[call.args.indexOf('--terminal') + 1];
-  // `rotateAfterWaves: 1` gives each workspace's first wave its own session tab; the second
-  // message joins that same wave's tab instead of opening another one.
+  // `rotateAfterWaves: 1` launches each workspace's first wave natively with its initial prompt;
+  // the second message joins that same wave's live tab via `terminal send`.
+  assert.equal(launches.length, 2, 'one independent native launch per workspace wave');
+  assert.ok(launches.every(c => !/[\r\n]/.test(promptOf(c))));
+  assert.match(promptOf(launches[0]), /^You have 1 Dealer message\(s\) in stream:/);
+  assert.match(promptOf(launches[1]), /^You have 1 Dealer message\(s\) in stream:/);
   const aSends = sends.filter(c => handleOf(c) === 'term-created-1');
   const bSends = sends.filter(c => handleOf(c) === 'term-created-2');
-  assert.equal(aSends.length, 2);
+  assert.equal(aSends.length, 1);
   assert.ok(aSends.every(c => !/[\r\n]/.test(textOf(c))));
-  assert.ok(aSends.some(c => /^You have 1 Dealer message\(s\) in stream:/.test(textOf(c))));
-  assert.ok(aSends.some(c => /^You have 2 Dealer message\(s\) in stream:/.test(textOf(c))));
-  assert.equal(bSends.length, 1);
-  assert.match(textOf(bSends[0]), /^You have 1 Dealer message\(s\) in stream:/);
-  assert.equal(
-    calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'create').length,
-    2,
-    'one independent session tab per workspace wave',
-  );
+  assert.match(textOf(aSends[0]), /^You have 2 Dealer message\(s\) in stream:/);
+  assert.equal(bSends.length, 0);
+  assert.equal(calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'create').length, 0);
   assert.equal(sends.some(c => handleOf(c) === 'term-a' || handleOf(c) === 'term-b'), false);
   assert.equal(sends.some(c => textOf(c) === '/new'), false);
   assert.equal(sends.some(c => textOf(c) === '\x15'), false);

@@ -131,6 +131,29 @@ function createFakeOrcaEnv(workspacePath: string, initialTerminals: FakeTerminal
     if (group === 'terminal' && action === 'list') {
       return { stdout: JSON.stringify({ ok: true, result: { terminals, truncated: false } }) };
     }
+    if (group === 'agent' && action === 'launch') {
+      created += 1;
+      const handle = `term-new-${created}`;
+      events.push(`orca:create:${handle}`);
+      terminals.push({
+        handle,
+        connected: true,
+        writable: true,
+        agentIdentity: 'antigravity',
+        preview: '> ',
+        tabId: handle,
+        leafId: 'root',
+      });
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle },
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+          },
+        }),
+      };
+    }
     if (group === 'terminal' && action === 'create') {
       created += 1;
       const handle = `term-new-${created}`;

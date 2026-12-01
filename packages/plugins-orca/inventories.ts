@@ -173,7 +173,7 @@ function readInventory(
 
 export function readOrcaWorktreePs(runner: CommandRunner, command: string, cwd?: string, signal?: AbortSignal, advisory = false): Promise<string> {
   return readInventory(runner, {
-    command, args: ['worktree', 'ps', '--agent-wait', '--limit', '10000', '--json'], cwd, signal,
+    command, args: ['worktree', 'ps', '--limit', '10000', '--json'], cwd, signal,
   }, 1_500, undefined, advisory);
 }
 

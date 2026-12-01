@@ -231,11 +231,70 @@ function matchesOrcaAgentIdentity(agentIdentity: unknown, expectedAgent: Support
 }
 
 const QUIESCENT_PROGRAM_STATUS_STATES = new Set(['idle', 'done', 'error']);
+const STALE_BLOCKED_PROGRAM_STATUS_GRACE_MS = 5_000;
 
-function isOrcaAgentBusy(agent: { state?: string; programStatus?: { state?: string } }): boolean {
+export interface OrcaAgentActivityRow {
+  state?: string;
+  stateStartedAt?: number;
+  updatedAt?: number;
+  programStatus?: { state?: string; kind?: string; observedAt?: number };
+  paneKey?: string;
+  parentPaneKey?: string | null;
+  address?: string;
+  hasLivePty?: boolean;
+}
+
+export type OrcaAgentActivity = { busy: false } | { busy: true; reason: string };
+
+/**
+ * Single authoritative classifier for Orca agent execution activity.
+ * Ignores stale `programStatus` observations older than the agent's transition to `done`
+ * (with a 5-second ordering guard for `blocked` and other non-`working` states), while
+ * failing closed whenever timestamps are missing or `programStatus` is fresh.
+ */
+export function classifyOrcaAgentActivity(
+  agent: Pick<OrcaAgentActivityRow, 'state' | 'stateStartedAt' | 'updatedAt' | 'programStatus'>,
+): OrcaAgentActivity {
+  if (agent.state !== 'done') {
+    const state = typeof agent.state === 'string' && agent.state.trim() ? agent.state.trim() : 'unknown';
+    return { busy: true, reason: `Agent busy (state=${state})` };
+  }
   const programState = agent.programStatus?.state;
-  return agent.state !== 'done' ||
-    (typeof programState === 'string' && !QUIESCENT_PROGRAM_STATUS_STATES.has(programState));
+  if (typeof programState !== 'string' || QUIESCENT_PROGRAM_STATUS_STATES.has(programState)) {
+    return { busy: false };
+  }
+  const doneAt =
+    typeof agent.stateStartedAt === 'number' && Number.isFinite(agent.stateStartedAt)
+      ? agent.stateStartedAt
+      : typeof agent.updatedAt === 'number' && Number.isFinite(agent.updatedAt)
+        ? agent.updatedAt
+        : undefined;
+  const obsAt =
+    typeof agent.programStatus?.observedAt === 'number' && Number.isFinite(agent.programStatus.observedAt)
+      ? agent.programStatus.observedAt
+      : undefined;
+  if (programState === 'working' && obsAt !== undefined && doneAt !== undefined && obsAt < doneAt) {
+    return { busy: false };
+  }
+  if (
+    programState !== 'working' &&
+    obsAt !== undefined &&
+    doneAt !== undefined &&
+    obsAt < doneAt - STALE_BLOCKED_PROGRAM_STATUS_GRACE_MS
+  ) {
+    return { busy: false };
+  }
+  if (programState === 'blocked') {
+    const kind =
+      typeof agent.programStatus?.kind === 'string' && agent.programStatus.kind.trim()
+        ? agent.programStatus.kind.trim()
+        : undefined;
+    return {
+      busy: true,
+      reason: kind ? `Agent blocked (programStatus=blocked:${kind})` : 'Agent blocked (programStatus=blocked)',
+    };
+  }
+  return { busy: true, reason: `Agent busy (programStatus=${programState})` };
 }
 
 /** Select the same reuse candidates for workspace readiness and terminal resolution. */
@@ -288,19 +347,17 @@ export async function checkOrcaWorkspaceIdle(
   type Workspace = {
     path: string;
     worktreeId: string;
+    displayName?: string;
     childWorktreeIds?: string[];
     liveTerminalCount?: number;
     unverifiableTerminalCount?: number;
     terminalVerdict?: string;
-    agents?: {
-      state?: string;
-      programStatus?: { state?: string; kind?: string };
-      paneKey?: string;
-      parentPaneKey?: string | null;
-      address?: string;
-      hasLivePty?: boolean;
-    }[];
+    agents?: OrcaAgentActivityRow[];
   };
+  const worktreeLabel = (row: Workspace): string =>
+    (typeof row.displayName === 'string' && row.displayName.trim()) ||
+    (typeof row.path === 'string' && row.path.trim() ? basename(row.path.trim()) : '') ||
+    row.worktreeId;
   const rows: Workspace[] = inventory.worktrees;
   const rowsById = new Map(rows.map(row => [row.worktreeId, row]));
   const requestedWorktreeId = normalizeOrcaWorktreeId(options?.worktreeId);
@@ -373,31 +430,51 @@ export async function checkOrcaWorkspaceIdle(
     visit(root);
     return descendants;
   };
-  const isDescendantQuiescent = async (row: Workspace): Promise<boolean> => {
-    if (visited.has(row.worktreeId)) return false;
+  const notIdle = (reason: string): OrcaIdleResult => ({ idle: false, reason });
+  const checkDescendantQuiescent = async (row: Workspace): Promise<OrcaIdleResult> => {
+    const label = worktreeLabel(row);
+    if (visited.has(row.worktreeId)) {
+      return notIdle(`Child worktree ${label} lineage cycle detected`);
+    }
     visited.add(row.worktreeId);
     const handles = await readWorktreeTerminals(row);
     if (!handles) {
       if (options?.throwOnProbeError) throw new Error('Incomplete Orca terminal inventory');
-      return false;
+      return notIdle(`Child worktree ${label} has incomplete terminal inventory`);
     }
     const agents = row.agents;
-    if (!Array.isArray(agents)) return false;
-    if (row.unverifiableTerminalCount !== 0 || agents.some(isOrcaAgentBusy)) return false;
+    if (!Array.isArray(agents)) {
+      return notIdle(`Child worktree ${label} has incomplete agent inventory`);
+    }
+    if (row.unverifiableTerminalCount !== 0) {
+      return notIdle(`Child worktree ${label} has unverifiable terminals (${row.unverifiableTerminalCount ?? 'unknown'})`);
+    }
+    for (const agent of agents) {
+      const activity = classifyOrcaAgentActivity(agent);
+      if (activity.busy) {
+        return notIdle(`Child worktree ${label}: ${activity.reason}`);
+      }
+    }
     const observableHandles = handles.filter(t => t.orphaned !== true || t.connected);
-    if (observableHandles.filter(t => Boolean(t.connected)).length < agents.length) return false;
+    const connectedCount = observableHandles.filter(t => Boolean(t.connected)).length;
+    if (connectedCount < agents.length) {
+      return notIdle(`Child worktree ${label} lacks connected terminal coverage (${connectedCount}/${agents.length})`);
+    }
     for (const id of row.childWorktreeIds ?? []) {
       const child = rowsById.get(id);
-      if (!child || !(await isDescendantQuiescent(child))) return false;
+      if (!child) {
+        return notIdle(`Child worktree ${id} missing from workspace inventory`);
+      }
+      const sub = await checkDescendantQuiescent(child);
+      if (!sub.idle) return sub;
     }
-    return true;
+    return { idle: true };
   };
 
-  const notIdle = (reason = 'Workspace or descendant is busy or unverifiable'): OrcaIdleResult => ({ idle: false, reason });
   const handles = await readWorktreeTerminals(root);
   if (!handles) {
     if (options?.throwOnProbeError) throw new Error('Incomplete Orca terminal inventory');
-    return notIdle();
+    return notIdle('Incomplete Orca terminal inventory');
   }
   const canUse = (terminal: OrcaTerminalRow) => !options?.excludedHandles?.has(String(terminal.handle));
   const eligibleHandles = handles.filter(canUse);
@@ -419,9 +496,10 @@ export async function checkOrcaWorkspaceIdle(
     ? String(targetTerm.handle)
     : typeof options?.targetTerminalHandle === 'string' ? options.targetTerminalHandle.trim() : undefined;
   const observableHandles = handles.filter((t) => t.orphaned !== true || t.connected);
+  const rootConnectedCount = observableHandles.filter((t) => Boolean(t.connected)).length;
   const agents = root.agents;
-  if (!Array.isArray(agents)) return notIdle();
-  const matchesRetiringAgent = (agent: (typeof agents)[number]): boolean => Boolean(
+  if (!Array.isArray(agents)) return notIdle('Incomplete Orca agent inventory');
+  const matchesRetiringAgent = (agent: OrcaAgentActivityRow): boolean => Boolean(
     (retiringPaneKey && agent.paneKey === retiringPaneKey) || (retiringHandle && agent.address === retiringHandle),
   );
   if (verifyAbsentForRecovery) {
@@ -445,33 +523,62 @@ export async function checkOrcaWorkspaceIdle(
   }
   if (options?.exclusiveTerminal) {
     const { handle, paneKey } = options.exclusiveTerminal;
+    if (!Array.isArray(root.childWorktreeIds)) {
+      return notIdle('Workspace child inventory is incomplete before exclusive sync');
+    }
+    const exactConnectedCount = observableHandles.filter(terminal => terminal.connected === true).length;
+    if (root.liveTerminalCount !== undefined && root.liveTerminalCount !== exactConnectedCount) {
+      return notIdle(
+        `Workspace live terminal count (${root.liveTerminalCount}) does not match connected terminals (${exactConnectedCount})`,
+      );
+    }
     if (
-      !Array.isArray(root.childWorktreeIds) ||
-      (root.liveTerminalCount !== undefined &&
-        root.liveTerminalCount !== observableHandles.filter(terminal => terminal.connected === true).length) ||
       observableHandles.length > 1 ||
       observableHandles.some(terminal => String(terminal.handle) !== handle && !matchesPane(terminal, paneKey))
-    ) return notIdle();
+    ) {
+      return notIdle('Workspace has another active terminal outside this slot');
+    }
     // Checkout mutations (Git fetch/merge) affect every Orca workspace sharing the canonical
     // filesystem path, including manually opened sessions outside mailbox tracking.
     const samePathSiblings = rows.filter(
       row => row.worktreeId !== root.worktreeId && typeof row.path === 'string' && sameCanonicalOrcaWorkspacePath(row.path, root.path),
     );
     for (const sibling of samePathSiblings) {
-      if (!Array.isArray(sibling.childWorktreeIds) || !Array.isArray(sibling.agents)) return notIdle();
-      if (sibling.unverifiableTerminalCount !== 0) return notIdle();
-      if (sibling.liveTerminalCount !== undefined && sibling.liveTerminalCount > 0) return notIdle();
-      if (sibling.agents.some(agent => isOrcaAgentBusy(agent) || agent.hasLivePty === true)) return notIdle();
+      const siblingLabel = worktreeLabel(sibling);
+      if (!Array.isArray(sibling.childWorktreeIds) || !Array.isArray(sibling.agents)) {
+        return notIdle(`Same-path worktree ${siblingLabel} has incomplete inventory`);
+      }
+      if (sibling.unverifiableTerminalCount !== 0) {
+        return notIdle(`Same-path worktree ${siblingLabel} has unverifiable terminals (${sibling.unverifiableTerminalCount ?? 'unknown'})`);
+      }
+      if (sibling.liveTerminalCount !== undefined && sibling.liveTerminalCount > 0) {
+        return notIdle(`Same-path worktree ${siblingLabel} has live terminals (${sibling.liveTerminalCount})`);
+      }
+      for (const agent of sibling.agents) {
+        const activity = classifyOrcaAgentActivity(agent);
+        if (activity.busy) {
+          return notIdle(`Same-path worktree ${siblingLabel}: ${activity.reason}`);
+        }
+        if (agent.hasLivePty === true) {
+          return notIdle(`Same-path worktree ${siblingLabel} has an active agent PTY`);
+        }
+      }
       const siblingHandles = await readWorktreeTerminals(sibling);
       if (!siblingHandles) {
         if (options.throwOnProbeError) throw new Error('Incomplete Orca terminal inventory');
-        return notIdle();
+        return notIdle(`Same-path worktree ${siblingLabel} has incomplete terminal inventory`);
       }
       const siblingObservable = siblingHandles.filter(terminal => terminal.orphaned !== true || terminal.connected);
-      if (siblingObservable.length > 0) return notIdle();
+      if (siblingObservable.length > 0) {
+        return notIdle(`Same-path worktree ${siblingLabel} has active terminals (${siblingObservable.length})`);
+      }
       for (const childId of sibling.childWorktreeIds) {
         const child = rowsById.get(childId);
-        if (!child || !(await isDescendantQuiescent(child))) return notIdle();
+        if (!child) {
+          return notIdle(`Same-path worktree ${siblingLabel} child ${childId} missing from workspace inventory`);
+        }
+        const descendant = await checkDescendantQuiescent(child);
+        if (!descendant.idle) return descendant;
       }
     }
   }
@@ -481,7 +588,9 @@ export async function checkOrcaWorkspaceIdle(
     : targetTerm ? String(targetTerm.handle) : options?.targetTerminalHandle;
   const targetPresent =
     typeof rootTarget === 'string' && eligibleObservableHandles.some((t) => String(t.handle) === rootTarget);
-  if (options?.requireTarget && !targetPresent) return notIdle();
+  if (options?.requireTarget && !targetPresent) {
+    return notIdle(`Target terminal ${rootTarget ?? 'unknown'} is not present in workspace`);
+  }
   const needsReuse = (typeof rootTarget === 'string' && !targetPresent) ||
     (rootTarget === undefined && options?.agent !== undefined);
   const reuseHandles = needsReuse
@@ -502,36 +611,41 @@ export async function checkOrcaWorkspaceIdle(
   const canExcludeByLineage = siblingHandles.size > 0 ||
     [...(options?.excludedHandles ?? [])].some(allowedSiblingHandle);
   // The recovery census already checks live PTYs for agents matching the retiring binding.
-  const busyAgents = agents.filter(agent =>
-    isOrcaAgentBusy(agent) && !(verifyAbsentForRecovery && matchesRetiringAgent(agent)),
-  );
-  const ownedAgentsBusy = (): boolean =>
-    busyAgents.some(agent =>
+  const busyAgents = agents
+    .filter(agent => !(verifyAbsentForRecovery && matchesRetiringAgent(agent)))
+    .map(agent => ({ agent, activity: classifyOrcaAgentActivity(agent) }))
+    .filter((entry): entry is { agent: OrcaAgentActivityRow; activity: { busy: true; reason: string } } => entry.activity.busy);
+  if (targetPaneKeys.size > 0) {
+    const ownedBusy = busyAgents.find(({ agent }) =>
       (typeof agent.paneKey === 'string' && targetPaneKeys.has(agent.paneKey)) ||
       // A new tab still has to wait for work that cannot be attributed to a sibling.
       (!agent.paneKey?.trim() && (opensTab || missingTargetPane || handles.length <= 1)),
     );
-  if (targetPaneKeys.size > 0) {
-    if (ownedAgentsBusy()) return notIdle();
+    if (ownedBusy) return notIdle(ownedBusy.activity.reason);
   } else if (opensTab) {
     // Creating a tab waits for agents that cannot be attributed to a sibling. A retiring
     // terminal without a pane fails closed, and its child worktrees are inspected below.
-    if (targetTerm
-      ? busyAgents.length > 0
-      : busyAgents.some(agent => !(typeof agent.paneKey === 'string' && knownSiblingPaneKeys.has(agent.paneKey)))
-    ) {
-      return notIdle();
+    const blockingBusy = targetTerm
+      ? busyAgents[0]
+      : busyAgents.find(({ agent }) => !(typeof agent.paneKey === 'string' && knownSiblingPaneKeys.has(agent.paneKey)));
+    if (blockingBusy) {
+      return notIdle(blockingBusy.activity.reason);
     }
-  } else if (root.unverifiableTerminalCount !== 0 || busyAgents.length > 0) {
-    return notIdle();
+  } else {
+    if (root.unverifiableTerminalCount !== 0) {
+      return notIdle(`Workspace has unverifiable terminals (${root.unverifiableTerminalCount ?? 'unknown'})`);
+    }
+    if (busyAgents.length > 0) {
+      return notIdle(busyAgents[0].activity.reason);
+    }
   }
   // A chat-only or otherwise unobservable agent needs an injected authoritative idleCheck.
   if (
     !opensTab &&
     targetPaneKeys.size === 0 &&
-    observableHandles.filter((t) => Boolean(t.connected)).length < agents.length
+    rootConnectedCount < agents.length
   ) {
-    return notIdle();
+    return notIdle(`Workspace lacks connected terminal coverage (${rootConnectedCount}/${agents.length})`);
   }
   // Liveness and composer state only matter for terminals this wakeup may actually write into:
   // a fresh tab gets its own empty composer, so retained tabs never block it or mark it
@@ -554,10 +668,16 @@ export async function checkOrcaWorkspaceIdle(
     if (!composer.idle) return composer;
     // A recognized agent (or inventory without preview metadata) needs authoritative TUI readiness.
     // A bare shell has no agent TUI yet; its workspace proof permits only the bootstrap path.
-    if (
-      (terminal.agentIdentity || typeof terminal.preview !== 'string') &&
-      !(await waitOrcaTerminalIdle(runner, command, terminal.handle, cwd, 1, signal, options)).idle
-    ) return notIdle();
+    if (terminal.agentIdentity || typeof terminal.preview !== 'string') {
+      const waited = await waitOrcaTerminalIdle(runner, command, terminal.handle, cwd, 1, signal, options);
+      if (!waited.idle) {
+        return notIdle(
+          waited.timedOut
+            ? `Terminal ${terminal.handle} did not reach tui-idle`
+            : (waited.reason ?? `Terminal ${terminal.handle} did not reach tui-idle`),
+        );
+      }
+    }
   }
 
   const siblingAttribution = (node: Workspace): 'pane' | 'creator' | undefined => {
@@ -633,10 +753,11 @@ export async function checkOrcaWorkspaceIdle(
   };
   for (const id of root.childWorktreeIds ?? []) {
     const child = rowsById.get(id);
-    if (!child) return notIdle();
+    if (!child) return notIdle(`Child worktree ${id} missing from workspace inventory`);
     const lineageCandidates = slotScoped ? siblingLineageCandidates(child) : undefined;
     if (lineageCandidates?.length === 0) continue;
-    if (await isDescendantQuiescent(child)) continue;
+    const descendant = await checkDescendantQuiescent(child);
+    if (descendant.idle) continue;
     if (canExcludeByLineage && lineageCandidates) {
       try {
         childCreators ??= await readOrcaChildCreators(runner, command, cwd, signal);
@@ -649,10 +770,12 @@ export async function checkOrcaWorkspaceIdle(
         if (proven) continue;
       } catch (error) {
         if (options?.throwOnProbeError) throw error;
-        return notIdle();
+        return notIdle(
+          `Child worktree ${worktreeLabel(child)} lineage lookup failed: ${singleLine(String(error)).slice(0, 120)}`,
+        );
       }
     }
-    return notIdle();
+    return descendant;
   }
   if (options?.requireTarget && (runner === runCommand || options.readScreen === true) && typeof rootTarget === 'string') {
     return checkOrcaTerminalComposer(runner, command, rootTarget, cwd, signal, {
@@ -1056,6 +1179,145 @@ export function isOrcaLaunchConfigCompatible(options: {
  * delivery both use this so a retained conversation tab is never reset or written into.
  */
 export class OrcaTerminalLaunchRejectedError extends Error {}
+
+const NATIVE_ORCA_AGENTS: ReadonlySet<string> = new Set(['antigravity', 'claude', 'codex']);
+const CONFIRMED_ORCA_LAUNCH_PROMPT_OUTCOMES: ReadonlySet<string> = new Set(['handed-to-terminal', 'journaled']);
+
+/**
+ * Single source of truth for deciding whether a fresh Orca agent launch can use native
+ * `orca agent launch --surface terminal --prompt` instead of `terminal create` + TUI polling + `terminal send`.
+ */
+export function canUseNativeOrcaAgentLaunch(options?: {
+  agent?: SupportedOrcaAgent;
+  interactiveCommand?: string;
+  resumeCommand?: string;
+  sessionId?: string;
+}): boolean {
+  if (options?.sessionId?.trim()) return false;
+  if (options?.resumeCommand?.trim()) return false;
+  const agent = options?.agent ?? 'antigravity';
+  if (!NATIVE_ORCA_AGENTS.has(agent)) return false;
+  const customCmd = options?.interactiveCommand?.trim();
+  if (!customCmd) return true;
+  if (customCmd.includes('{sessionId}')) return false;
+  try {
+    const normalized = continuationCommandTokens(customCmd).map(quoteOrcaCommandToken).join(' ');
+    return normalized === defaultAgentLaunchCommand(agent);
+  } catch {
+    return false;
+  }
+}
+
+function hasUncertainLaunchOperationId(parsed: Record<string, unknown>): boolean {
+  const error = isRecord(parsed.error) ? parsed.error : undefined;
+  const errorData = isRecord(error?.data) ? error.data : undefined;
+  const result = isRecord(parsed.result) ? parsed.result : undefined;
+  return [errorData?.operationId, error?.operationId, result?.operationId].some(
+    value => typeof value === 'string' && value.trim().length > 0,
+  );
+}
+
+/**
+ * Launch a fresh agent tab and deliver its initial prompt in one atomic Orca call.
+ * Validates the verified Orca 1.4.284 receipt schema (`result.outcome.kind === 'terminal'`,
+ * non-empty `result.outcome.handle`, and confirmed `result.prompt.outcome`).
+ * Never silently falls back to `terminal create`.
+ */
+export async function launchOrcaAgentWithPrompt(
+  runner: CommandRunner,
+  command: string,
+  cwd: string,
+  signal?: AbortSignal,
+  options: { agent?: SupportedOrcaAgent; worktreeId?: string; prompt: string } = { prompt: '' },
+): Promise<{ handle: string; raw: unknown }> {
+  const agent = options.agent ?? 'antigravity';
+  if (!NATIVE_ORCA_AGENTS.has(agent)) {
+    throw new OrcaTerminalLaunchRejectedError(`Unsupported native Orca agent: ${String(agent)}`);
+  }
+  const prompt = singleLine(options.prompt);
+  if (!prompt) {
+    throw new OrcaTerminalLaunchRejectedError('Native Orca agent launch requires a non-empty prompt');
+  }
+  const selector = buildOrcaWorktreeSelector(cwd, options.worktreeId);
+  let launched;
+  try {
+    launched = await orcaMutationRunner(runner, cwd, options.worktreeId)({
+      command,
+      args: [
+        'agent',
+        'launch',
+        '--agent',
+        agent,
+        '--worktree',
+        selector,
+        '--surface',
+        'terminal',
+        '--prompt',
+        prompt,
+        '--json',
+      ],
+      cwd,
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof CommandNotStartedError || error instanceof OrcaTerminalLaunchRejectedError) {
+      throw error;
+    }
+    const ambiguous = parseOrcaSelectorAmbiguousError(error, selector);
+    if (ambiguous) throw ambiguous;
+    const failure = error as { stdout?: unknown; exitCode?: unknown } | null;
+    if (typeof failure?.stdout === 'string' && failure.exitCode !== null) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(failure.stdout.trim());
+      } catch {
+        // Unparseable output cannot confirm pre-effect refusal.
+      }
+      if (isRecord(parsed) && parsed.ok === false && !hasUncertainLaunchOperationId(parsed)) {
+        throw new OrcaTerminalLaunchRejectedError(error instanceof Error ? error.message : String(error), {
+          cause: error,
+        });
+      }
+    }
+    throw error;
+  }
+  const ambiguousOutput = parseOrcaSelectorAmbiguousError(launched.stdout, selector);
+  if (ambiguousOutput) throw ambiguousOutput;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(launched.stdout.trim());
+  } catch {
+    // Classified below as an unknown outcome.
+  }
+  if (isRecord(parsed) && parsed.ok === false) {
+    const detail = (launched.stderr || launched.stdout).trim();
+    if (!hasUncertainLaunchOperationId(parsed)) {
+      throw new OrcaTerminalLaunchRejectedError(`${command} rejected agent launch: ${detail}`);
+    }
+    throw new Error(`${command} agent launch outcome is uncertain: ${detail}`);
+  }
+  if (launched.exitCode !== undefined && launched.exitCode !== 0) {
+    throw new Error(`${command} exited ${launched.exitCode}: ${(launched.stderr || launched.stdout).trim()}`);
+  }
+  if (!isRecord(parsed) || parsed.ok !== true) {
+    throw new Error('Orca agent launch returned invalid JSON');
+  }
+  const result = isRecord(parsed.result) ? parsed.result : undefined;
+  const outcome = isRecord(result?.outcome) ? result.outcome : undefined;
+  if (outcome?.kind !== 'terminal') {
+    throw new Error(`Orca agent launch did not start a terminal (kind=${String(outcome?.kind ?? 'missing')})`);
+  }
+  const handle = outcome.handle;
+  if (typeof handle !== 'string' || !handle.trim()) {
+    throw new Error('Orca agent launch returned no terminal handle');
+  }
+  const promptReceipt = isRecord(result?.prompt) ? result.prompt : undefined;
+  const promptOutcome = promptReceipt?.outcome;
+  if (typeof promptOutcome !== 'string' || !CONFIRMED_ORCA_LAUNCH_PROMPT_OUTCOMES.has(promptOutcome)) {
+    throw new Error(`Orca agent launch did not confirm prompt delivery (outcome=${String(promptOutcome ?? 'missing')})`);
+  }
+  return { handle: handle.trim(), raw: parsed };
+}
 
 export async function spawnOrcaWorkspaceTerminal(
   runner: CommandRunner,

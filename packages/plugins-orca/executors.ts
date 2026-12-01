@@ -16,8 +16,9 @@ import {
   resolveSpawnMailboxId,
   resolveTopicAddress,
 } from '../mailbox/index.ts';
+import { buildWakeupPointer, maxPreviewSequence } from '../mailbox/wakeup.ts';
 import type { MailboxStore, MailboxEnqueueResult, MailboxTopicBinding, WakeTargetState, WakeupRedriveService } from '../mailbox/index.ts';
-import { setOrcaWorkspaceComment, orcaAgent, pickSeaCreatureName } from './workspace.ts';
+import { canUseNativeOrcaAgentLaunch, setOrcaWorkspaceComment, orcaAgent, pickSeaCreatureName } from './workspace.ts';
 import type { SupportedOrcaAgent } from './workspace.ts';
 import { buildOrcaWorktreeSelector, normalizeOrcaWorktreeId, orcaMutationRunner } from './inventories.ts';
 import {
@@ -30,6 +31,7 @@ import {
   resolveOrcaWaveRotateAfterWaves,
   createOrcaTerminalWakeupDriver,
   deliverSpawnedOrcaTerminalWakeup,
+  launchAndDeliverFencedOrcaAgent,
   launchFencedOrcaWorkspaceTerminal,
 } from './wakeup.ts';
 import { checkedCommand, runCommand } from '../subprocess/index.ts';
@@ -352,6 +354,62 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
             return { ...enqueued, executor: receipt.executor, executionId: receipt.executionId,
               ...await flushOrcaMailboxes(wakeup, enqueued.mailboxIds) };
           }
+          const applyWorkspaceComment = async (): Promise<string | undefined> => {
+            if (!workspaceComment) return undefined;
+            try {
+              await setOrcaWorkspaceComment(runner, command, path, workspaceComment, {
+                cwd: path,
+                worktreeId,
+                signal: context.signal,
+              });
+              return undefined;
+            } catch (error) {
+              return String(error);
+            }
+          };
+          if (canUseNativeOrcaAgentLaunch({ agent: effectiveAgent, interactiveCommand, resumeCommand })) {
+            const state = store.getWakeTarget(mailboxId);
+            const expectedRevision = state?.bindingRevision ?? 0;
+            const preview = store.check({ mailboxId, peek: true });
+            const pointer = state ? buildWakeupPointer(mailboxId, state, preview) : undefined;
+            const deliveredSequence = maxPreviewSequence(preview);
+            if (!pointer) {
+              store.completeWakeDelivery(mailboxId, deliveredSequence, {}, undefined, expectedRevision);
+              const warning = await applyWorkspaceComment();
+              return { ...receipt, ...enqueued, woke: false, ...(warning !== undefined ? { warning } : {}) };
+            }
+            try {
+              const launched = await launchAndDeliverFencedOrcaAgent(store, runner, mailboxId, {
+                command,
+                workspacePath: path,
+                worktreeId,
+                agent: effectiveAgent,
+                pointer,
+                deliveredSequence,
+                expectedRevision,
+                signal: context.signal,
+              });
+              if (!launched.committed) {
+                return { ...receipt, ...enqueued, woke: false, reason: launched.reason };
+              }
+              const warning = await applyWorkspaceComment();
+              return {
+                ...receipt,
+                ...enqueued,
+                terminal: launched.raw,
+                ...(warning !== undefined ? { warning } : {}),
+                woke: true,
+              };
+            } catch (launchError) {
+              await applyWorkspaceComment();
+              return {
+                ...receipt,
+                ...enqueued,
+                woke: false,
+                reason: String(launchError),
+              };
+            }
+          }
           let terminal;
           try {
             const launched = await launchFencedOrcaWorkspaceTerminal(store, runner, mailboxId, {
@@ -365,35 +423,15 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
             if (!launched.committed) return { ...receipt, ...enqueued, woke: false, reason: 'Wake launch superseded by a newer binding' };
             terminal = launched.raw;
           } catch (launchError) {
-            if (workspaceComment) {
-              try {
-                await setOrcaWorkspaceComment(runner, command, path, workspaceComment, {
-                  cwd: path,
-                  worktreeId,
-                  signal: context.signal,
-                });
-              } catch {
-                // The durable target retains the comment for a later reconciled wake.
-              }
-            }
+            // The durable target retains the comment for a later reconciled wake.
+            await applyWorkspaceComment();
             return {
               ...receipt, ...enqueued,
               woke: false,
               reason: String(launchError),
             };
           }
-          let warning: string | undefined;
-          if (workspaceComment) {
-            try {
-              await setOrcaWorkspaceComment(runner, command, path, workspaceComment, {
-                cwd: path,
-                worktreeId,
-                signal: context.signal,
-              });
-            } catch (error) {
-              warning = String(error);
-            }
-          }
+          const warning = await applyWorkspaceComment();
           const launchReceipt = {
             ...receipt, ...enqueued, terminal,
             ...(warning !== undefined ? { warning } : {}),
