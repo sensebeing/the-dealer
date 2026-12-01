@@ -1546,11 +1546,31 @@ export class DealerNodeRuntime {
       ...(defaultForMember === true ? { defaultForMember: true } : {}),
     };
     const previous = this.transport.getNetworkConfig(network.networkId);
+    const previousDefaultForMember = existing
+      ? existing.defaultForMember === true
+      : previous
+        ? this.node.getSelfCard(network.networkId).defaultForMember === true
+        : false;
+    const rollbackConfig = previous
+      ? (() => {
+          const { defaultForMember: _staleDefault, ...previousRest } = previous;
+          return {
+            ...previousRest,
+            ...(previousDefaultForMember ? { defaultForMember: true } : {}),
+          };
+        })()
+      : undefined;
     if (previous) await this.transport.unmountNetwork(network.networkId);
     try {
       await this.transport.mountNetwork(resolved);
     } catch (error) {
-      if (previous) await this.transport.mountNetwork(previous);
+      if (rollbackConfig) {
+        await this.transport.mountNetwork(rollbackConfig);
+        await this.node.updateNetworkDefaultForMember(
+          rollbackConfig.networkId,
+          previousDefaultForMember,
+        );
+      }
       throw error;
     }
     if (resolved.admissionMode) {
@@ -1571,31 +1591,7 @@ export class DealerNodeRuntime {
     if (!network || !this.transport.listMountedNetworks().includes(networkId)) {
       throw new Error(`Network not mounted: ${networkId}`);
     }
-    const selfCard = this.node.getSelfCard(networkId);
-    const member = selfCard.identity.member;
-    const remoteDefaults = this.node
-      .listPeers({ networkId, member })
-      .filter(card => card.defaultForMember === true);
-    const defaultNodes = [
-      ...(selfCard.defaultForMember === true ? [selfCard] : []),
-      ...remoteDefaults,
-    ]
-      .sort((a, b) => a.identity.nodeName.localeCompare(b.identity.nodeName) || a.nodeId.localeCompare(b.nodeId))
-      .map(card => ({
-        nodeId: card.nodeId,
-        member: card.identity.member,
-        nodeName: card.identity.nodeName,
-        self: card.nodeId === selfCard.nodeId,
-      }));
-    return {
-      networkId,
-      member,
-      nodeId: selfCard.nodeId,
-      nodeName: selfCard.identity.nodeName,
-      defaultForMember: selfCard.defaultForMember === true,
-      defaultNodes,
-      conflict: defaultNodes.length > 1,
-    };
+    return this.node.getNetworkDefaultForMember(networkId);
   }
 
   async setNetworkDefaultForMember(networkId: string, enabled: boolean) {

@@ -727,6 +727,34 @@ test('multiple defaultForMember nodes for the same member throw AmbiguousDefault
   // Different network ('other') is unaffected by conflict on 'team'
   assert.deepEqual(node.resolveTarget('member:ben', 'other'), [otherDefault]);
 
+  // Empty member selectors must never match unrelated peers or defaults (scoped or unscoped)
+  assert.deepEqual(node.resolveTarget('member:'), []);
+  assert.deepEqual(node.resolveTarget('member:', 'team'), []);
+  assert.deepEqual(node.resolveTarget('team/member:'), []);
+  assert.deepEqual(node.resolveTarget('member:   ', 'team'), []);
+  assert.deepEqual(node.listPeers({ networkId: 'team', member: '' }), []);
+
+  // Node-owned getNetworkDefaultForMember classifies declarations and conflicts directly
+  await node.updateNetworkDefaultForMember('team', true);
+  const remoteDizDefault = makeSignedCard('diz', 'diz-studio', { networkId: 'team', defaultForMember: true });
+  kernel.ctx.emit('transport/inbound', {
+    networkId: 'team',
+    senderNodeId: remoteDizDefault.nodeId,
+    mode: 'broadcast',
+    subTopic: 'peer.card',
+    payload: { type: 'peer.card', card: remoteDizDefault },
+  });
+  const nodeDefaultStatus = node.getNetworkDefaultForMember('team');
+  assert.equal(nodeDefaultStatus.defaultForMember, true);
+  assert.equal(nodeDefaultStatus.conflict, true);
+  assert.deepEqual(
+    nodeDefaultStatus.defaultNodes.map(entry => [entry.nodeName, entry.self]),
+    [
+      ['diz-mbp', true],
+      ['diz-studio', false],
+    ],
+  );
+
   // Member without defaultForMember retains reachability preference
   t.mock.method(transport, 'isPeerReachable', (networkId: string, nodeId: string) =>
     networkId === 'team' && nodeId === oliverOnline.nodeId,
@@ -791,18 +819,43 @@ test('TeamRegistryRouterPlugin obeys defaultForMember, refuses silent fallback t
     signature: 'sig',
   });
 
+  let fallbackJudgeCalls = 0;
+  const fallbackJudge = kernel.ctx.services.router.registerJudge({
+    name: 'fallback-judge',
+    priority: 10,
+    async decide(_envelope, candidates) {
+      fallbackJudgeCalls += 1;
+      const air = candidates.find(card => card.nodeId === airOpen.nodeId);
+      if (!air) return null;
+      return {
+        mode: 'unicast',
+        targetNodeIds: [air.nodeId],
+        matchedBy: 'fallback-judge',
+        reason: 'Lower-priority fallback',
+      };
+    },
+  });
+  t.after(() => fallbackJudge.dispose());
+
   // 1. Default Mini is eligible -> judge selects ONLY Mini (not Air)
   const decision = await kernel.ctx.services.router.route(makeAutoEnvelope('backend'));
   assert.equal(decision.mode, 'unicast');
   assert.deepEqual(decision.targetNodeIds, [miniOpen.nodeId]);
+  assert.equal(fallbackJudgeCalls, 0);
 
-  // 2. Default Mini becomes closed (ineligible) while Air stays open+idle -> NEVER silently falls back to Air
+  // 2. Default Mini becomes closed (ineligible) while Air stays open+idle -> NEVER silently falls back to Air or lower-priority judges
   const miniClosed = makeSignedCard('ben', 'ben-mac-mini', { revision: 2, defaultForMember: true, admissionMode: 'closed' }, miniKeys);
   deliverCard(miniClosed);
   await assert.rejects(
     () => kernel.ctx.services.router.route(makeAutoEnvelope('backend')),
-    /No route matched envelope/,
+    /No route matched envelope.*default node unavailable/,
   );
+  assert.equal(fallbackJudgeCalls, 0, 'lower-priority judge must not retarget an unavailable member default');
+
+  // 2b. An unmatched registry area still falls through cleanly to lower-priority judges
+  const unmatchedDecision = await kernel.ctx.services.router.route(makeAutoEnvelope('unregistered-area'));
+  assert.equal(fallbackJudgeCalls, 1);
+  assert.deepEqual(unmatchedDecision.targetNodeIds, [airOpen.nodeId]);
 
   // 3. Both Mini and Air claim defaultForMember -> judge propagates AmbiguousDefaultMemberNodeError
   const airDefault = makeSignedCard('ben', 'ben-personal-air', { revision: 2, defaultForMember: true, admissionMode: 'open' }, airKeys);
@@ -811,6 +864,7 @@ test('TeamRegistryRouterPlugin obeys defaultForMember, refuses silent fallback t
     () => kernel.ctx.services.router.route(makeAutoEnvelope('backend')),
     (error: unknown) => error instanceof AmbiguousDefaultMemberNodeError,
   );
+  assert.equal(fallbackJudgeCalls, 1);
 });
 
 test('CLI network mount --default-for-member and network default on/off persist, preserve across remount/project link, broadcast, and surface in status/help', async t => {
@@ -889,6 +943,24 @@ test('CLI network mount --default-for-member and network default on/off persist,
     'watcher observes defaultForMember cleared',
   );
 
+  // Failed remount after toggling off must NOT resurrect stale defaultForMember from transport's prior mount config
+  const realMountNetwork = mini.transport.mountNetwork.bind(mini.transport);
+  let failNextMount = true;
+  const mountMock = t.mock.method(mini.transport, 'mountNetwork', async (cfg: Parameters<typeof realMountNetwork>[0]) => {
+    if (failNextMount) {
+      failNextMount = false;
+      throw new Error('simulated remount failure');
+    }
+    return realMountNetwork(cfg);
+  });
+  await assert.rejects(
+    () => mini.mountNetwork({ networkId: 'team', passphrase: 'shared-secret', bootstrapPeers: ['127.0.0.1:45881'] }),
+    /simulated remount failure/,
+  );
+  assert.equal(Object.hasOwn(mini.config.networks.find(n => n.networkId === 'team')!, 'defaultForMember'), false);
+  assert.equal(Object.hasOwn(mini.node.getSelfCard('team'), 'defaultForMember'), false);
+  assert.equal(mini.getNetworkDefaultForMember('team').defaultForMember, false);
+
   // Linking a project that adds seeds after toggle-off does NOT resurrect stale defaultForMember
   const projectRoot = join(root, 'repo');
   mkdirSync(join(projectRoot, '.dealer'), { recursive: true });
@@ -905,9 +977,18 @@ test('CLI network mount --default-for-member and network default on/off persist,
   assert.equal(Object.hasOwn(mini.config.networks.find(n => n.networkId === 'team')!, 'defaultForMember'), false);
   assert.equal(Object.hasOwn(mini.node.getSelfCard('team'), 'defaultForMember'), false);
 
-  // Toggle back on via CLI and verify persistence across restart
+  // Toggle back on via CLI, verify failed remount preserves enabled state, and verify persistence across restart
   const toggledOn = await cli(['network', 'default', 'team', 'on'], { runtime: mini });
   assert.equal(toggledOn.defaultForMember, true);
+  failNextMount = true;
+  await assert.rejects(
+    () => mini.mountNetwork({ networkId: 'team', passphrase: 'shared-secret', bootstrapPeers: ['127.0.0.1:45882'] }),
+    /simulated remount failure/,
+  );
+  mountMock.mock.restore();
+  assert.equal(mini.config.networks.find(n => n.networkId === 'team')?.defaultForMember, true);
+  assert.equal(mini.node.getSelfCard('team').defaultForMember, true);
+  assert.equal(mini.getNetworkDefaultForMember('team').defaultForMember, true);
   await mini.stop();
 
   // Offline node status also surfaces defaultForMemberNetworks

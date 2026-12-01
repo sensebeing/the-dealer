@@ -92,6 +92,7 @@ export function createTeamRegistryRouterPlugin(config: {
           if (envelope.routing.hint) selectors.push(envelope.routing.hint);
           const members = [...new Set(selectors.flatMap(selector => resolveTeamRegistryMembers(registry, selector)))];
           const eligible = candidates.filter(card => card.networkId === envelope.networkId && card.admissionMode !== 'closed' && card.runtimeState.load !== 'overloaded');
+          const unavailableDefaults: string[] = [];
           const matched = members.flatMap(member => {
             // Delegate member default resolution to NodeService so conflict errors and
             // default-node pinning share one authoritative rule across explicit and judge routes.
@@ -100,13 +101,24 @@ export function createTeamRegistryRouterPlugin(config: {
               .filter(card => card.networkId === envelope.networkId);
             const defaultCard = resolved.length === 1 && resolved[0].defaultForMember === true ? resolved[0] : undefined;
             if (defaultCard) {
-              return eligible.filter(card => card.nodeId === defaultCard.nodeId);
+              const eligibleDefault = eligible.filter(card => card.nodeId === defaultCard.nodeId);
+              if (!eligibleDefault.length) {
+                unavailableDefaults.push(`${defaultCard.identity.member}@${defaultCard.identity.nodeName} (${defaultCard.nodeId})`);
+              }
+              return eligibleDefault;
             }
             const nodes = eligible.filter(card => card.identity.member === member);
             const idle = nodes.filter(card => card.runtimeState.load === 'idle');
             return idle.length ? idle : nodes;
           });
-          if (!matched.length) return null;
+          if (!matched.length) {
+            if (unavailableDefaults.length > 0) {
+              throw new Error(
+                `No route matched envelope: default node unavailable on network ${envelope.networkId} (${unavailableDefaults.join(', ')})`,
+              );
+            }
+            return null;
+          }
           return {
             mode: matched.length === 1 ? 'unicast' : 'multicast',
             targetNodeIds: matched.map(card => card.nodeId),

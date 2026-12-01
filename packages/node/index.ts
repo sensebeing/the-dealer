@@ -10,6 +10,7 @@ import type {
   AdmissionMode,
   Disposable,
   InboundFrameEvent,
+  NetworkDefaultForMemberStatus,
   NetworkMountConfig,
   NodeCard,
   NodeService,
@@ -62,6 +63,36 @@ function isNewerPeerCard(a: NodeCard, b: NodeCard): boolean {
   return a.nodeId > b.nodeId;
 }
 
+interface MemberDefaultClassification {
+  readonly remote: readonly NodeCard[];
+  readonly selfCard: NodeCard | undefined;
+  readonly defaults: readonly NodeCard[];
+  readonly conflict: boolean;
+}
+
+/**
+ * Single authoritative member default-node classification within one network.
+ * Enforces exact member matching before collecting and sorting `defaultForMember` claims.
+ */
+function classifyMemberDefaultsForNetwork(
+  member: string,
+  remote: readonly NodeCard[],
+  selfCard: NodeCard | undefined,
+): MemberDefaultClassification {
+  const matchingSelf = selfCard?.identity.member === member ? selfCard : undefined;
+  const matchingRemote = remote.filter(card => card.identity.member === member);
+  const candidates = matchingSelf ? [matchingSelf, ...matchingRemote] : matchingRemote;
+  const defaults = candidates
+    .filter(card => card.defaultForMember === true)
+    .sort((a, b) => a.identity.nodeName.localeCompare(b.identity.nodeName) || a.nodeId.localeCompare(b.nodeId));
+  return {
+    remote: matchingRemote,
+    selfCard: matchingSelf,
+    defaults,
+    conflict: defaults.length > 1,
+  };
+}
+
 /**
  * Single authoritative member default-node selector within one network:
  * - >1 nodes claiming `defaultForMember` throws `AmbiguousDefaultMemberNodeError`
@@ -75,9 +106,9 @@ function selectMemberCardsForNetwork(
   selfCard: NodeCard | undefined,
   isPeerReachable?: (networkId: string, nodeId: string) => boolean,
 ): NodeCard[] {
-  const candidates = selfCard ? [selfCard, ...remote] : [...remote];
-  const defaults = candidates.filter(card => card.defaultForMember === true);
-  if (defaults.length > 1) {
+  const { remote: matchingRemote, selfCard: matchingSelf, defaults, conflict } =
+    classifyMemberDefaultsForNetwork(member, remote, selfCard);
+  if (conflict) {
     throw new AmbiguousDefaultMemberNodeError(
       member,
       networkId,
@@ -91,16 +122,16 @@ function selectMemberCardsForNetwork(
   if (defaults.length === 1) {
     return [defaults[0]];
   }
-  if (selfCard) {
-    return [selfCard];
+  if (matchingSelf) {
+    return [matchingSelf];
   }
-  if (remote.length > 1 && typeof isPeerReachable === 'function') {
-    const reachable = remote.filter(card => isPeerReachable(card.networkId, card.nodeId) === true);
+  if (matchingRemote.length > 1 && typeof isPeerReachable === 'function') {
+    const reachable = matchingRemote.filter(card => isPeerReachable(card.networkId, card.nodeId) === true);
     if (reachable.length > 0) {
       return reachable;
     }
   }
-  return [...remote];
+  return [...matchingRemote];
 }
 
 interface ObservableTransport extends TransportService {
@@ -608,6 +639,30 @@ export class PeerDirectoryService implements NodeService {
     await this.publish();
   }
 
+  getNetworkDefaultForMember(networkId: string): NetworkDefaultForMemberStatus {
+    if (!this.transport.listMountedNetworks().includes(networkId)) {
+      throw new Error(`Network not mounted: ${networkId}`);
+    }
+    const selfCard = this.getSelfCard(networkId);
+    const member = selfCard.identity.member;
+    const remote = this.listPeers({ networkId, member });
+    const { defaults, conflict } = classifyMemberDefaultsForNetwork(member, remote, selfCard);
+    return {
+      networkId,
+      member,
+      nodeId: selfCard.nodeId,
+      nodeName: selfCard.identity.nodeName,
+      defaultForMember: selfCard.defaultForMember === true,
+      defaultNodes: defaults.map(card => ({
+        nodeId: card.nodeId,
+        member: card.identity.member,
+        nodeName: card.identity.nodeName,
+        self: card.nodeId === selfCard.nodeId,
+      })),
+      conflict,
+    };
+  }
+
   private mountedPeerDirectories(networkId?: string): [string, Map<string, PeerRecord>][] {
     const mounted = this.transport.listMountedNetworks();
     return [...this.peers].filter(([id]) => mounted.includes(id) && (!networkId || id === networkId));
@@ -629,7 +684,7 @@ export class PeerDirectoryService implements NodeService {
       .flatMap(([networkId, directory]) => this.activeNetworkCards(networkId, directory))
       .filter(
         card =>
-          (!filter.member || card.identity.member === filter.member) &&
+          (filter.member === undefined || card.identity.member === filter.member) &&
           (!filter.skillTag ||
             card.capabilities.skills.some(
               s => s.id === filter.skillTag || s.tags?.includes(filter.skillTag!),
@@ -705,6 +760,9 @@ export class PeerDirectoryService implements NodeService {
   }
 
   private resolveMemberTarget(member: string, networkId?: string): readonly NodeCard[] {
+    if (!member.trim()) {
+      return [];
+    }
     const reachability =
       typeof this.transport.isPeerReachable === 'function'
         ? (netId: string, nodeId: string) => this.transport.isPeerReachable!(netId, nodeId) === true

@@ -376,6 +376,20 @@ export interface ConflictingDefaultMemberNode {
   readonly nodeName: string;
 }
 
+export interface DefaultMemberNodeEntry extends ConflictingDefaultMemberNode {
+  readonly self: boolean;
+}
+
+export interface NetworkDefaultForMemberStatus {
+  readonly networkId: string;
+  readonly member: string;
+  readonly nodeId: string;
+  readonly nodeName: string;
+  readonly defaultForMember: boolean;
+  readonly defaultNodes: readonly DefaultMemberNodeEntry[];
+  readonly conflict: boolean;
+}
+
 /** Multiple nodes in the same network claim `defaultForMember` for the same member. */
 export class AmbiguousDefaultMemberNodeError extends Error {
   readonly code = 'ambiguous_default_member_node';
@@ -588,6 +602,7 @@ export interface NodeService {
     }>,
   ): Promise<void>;
   updateNetworkDefaultForMember?(networkId: string, enabled: boolean): Promise<void>;
+  getNetworkDefaultForMember?(networkId: string): NetworkDefaultForMemberStatus;
   listPeers(filter?: {
     networkId?: string;
     member?: string;
