@@ -2520,6 +2520,167 @@ test('Lark wake-fence alerting honors grace window, in-flight suppression, filte
     await new Promise(resolve => setTimeout(resolve, 70));
     assert.equal(stopCalls.length, 0, 'stop() must cancel pending wake-fence grace timer');
   }
+
+  // 6. Accepted wake-fence send followed by response loss / restart reuses the exact persisted idempotency key.
+  {
+    const dir = join(root, 'restart-idempotency');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:idempotent-fence', 'send timed out');
+    let nowMs = 500_000;
+    const keys: string[] = [];
+    let loseResponse = true;
+    const makeNotifier = () =>
+      new LarkMailboxNotifier({
+        store,
+        stateDir: dir,
+        localNodeId: 'local',
+        localMember: 'bob',
+        now: () => nowMs,
+        onError: () => {},
+        config: { enabled: true, target: { chatId: 'idem-chat' }, wakeFenceGraceMs: 60_000, retryBaseMs: 60_000 },
+        commandRunner: async call => {
+          keys.push(argument(call, '--idempotency-key'));
+          if (loseResponse) throw new Error('socket hang up after Lark accepted send');
+          return { stdout: JSON.stringify({ data: { message_id: 'idem-msg-1' } }) };
+        },
+      });
+
+    const first = makeNotifier();
+    t.after(() => first.stop());
+    first.start();
+    await first.flush();
+    assert.equal(keys.length, 0);
+    nowMs += 60_000;
+    first.notifyWakeTargetChange();
+    await first.flush();
+    assert.equal(keys.length, 1, 'initial send attempt must cross external boundary once grace elapses');
+    const reservedState = JSON.parse(readFileSync(join(dir, 'lark-notify.json'), 'utf8'));
+    assert.equal(reservedState.activeWakeFences['stream:idempotent-fence'].delivered, false);
+    await first.stop();
+
+    // Restart later with a completely different clock value -> MUST reuse the exact persisted idempotency key.
+    nowMs += 300_000;
+    loseResponse = false;
+    const restarted = makeNotifier();
+    t.after(() => restarted.stop());
+    restarted.start();
+    await restarted.flush();
+    assert.equal(keys.length, 2);
+    assert.equal(keys[1], keys[0], 'restarted notifier must reuse the persisted idempotency key after response loss');
+    const committedState = JSON.parse(readFileSync(join(dir, 'lark-notify.json'), 'utf8'));
+    assert.equal(committedState.activeWakeFences['stream:idempotent-fence'].delivered, undefined);
+    await restarted.stop();
+  }
+
+  // 7. Clear-and-refence with identical (bindingRevision, attemptCount, lastWakeError) while another Lark send
+  //    is in flight preserves BOTH the promised [wake · unfenced] reply and the recurring [wake · fenced] alert.
+  {
+    const dir = join(root, 'clear-and-refence-during-send');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:flap', 'Orca prompt turn not observed');
+    const nowMs = 900_000;
+    const calls: CommandRequest[] = [];
+    let releaseBlocker: (() => void) | undefined;
+    let blockerEntered!: () => void;
+    const waitBlockerEntered = new Promise<void>(resolve => { blockerEntered = resolve; });
+
+    const notifier = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      now: () => nowMs,
+      config: { enabled: true, target: { chatId: 'flap-chat' }, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls.push(call);
+        if (argument(call, '--markdown').includes('blocker-mail')) {
+          blockerEntered();
+          await new Promise<void>(resolve => { releaseBlocker = resolve; });
+        }
+        return { stdout: JSON.stringify({ data: { message_id: `flap-msg-${calls.length}` } }) };
+      },
+    });
+    t.after(() => notifier.stop());
+    notifier.start();
+    await notifier.flush();
+    assert.equal(calls.length, 1);
+    assert.ok(argument(calls[0], '--markdown').includes('**[wake · fenced] stream:flap**'));
+
+    // Start an unrelated Lark send and hold it in flight.
+    store.enqueue([envelope('blocker-mail', { subject: 'blocker-mail' })]);
+    await waitBlockerEntered;
+
+    // While that send is awaited, clear the fence and immediately re-fence with the exact same error & binding.
+    store.clearWakeFence({ mailboxId: 'stream:flap' });
+    store.parkWakeDelivery('stream:flap', 'Orca prompt turn not observed');
+
+    releaseBlocker!();
+    await notifier.flush();
+
+    // Expect: [0] initial fenced alert, [1] blocker-mail, [2] in-thread unfence reply to [0], [3] new fenced root!
+    assert.equal(calls.length, 4, `expected 4 Lark calls, got ${calls.length}`);
+    assert.ok(calls[2].args.includes('--reply-in-thread'));
+    assert.equal(argument(calls[2], '--message-id'), 'flap-msg-1');
+    assert.ok(argument(calls[2], '--markdown').includes('**[wake · unfenced] stream:flap**'));
+    assert.equal(calls[3].args.includes('--reply-in-thread'), false);
+    assert.ok(argument(calls[3], '--markdown').includes('**[wake · fenced] stream:flap**'));
+    assert.notEqual(
+      argument(calls[3], '--idempotency-key'),
+      argument(calls[0], '--idempotency-key'),
+      'recurring episode even at identical timestamp must use a distinct idempotency key',
+    );
+  }
+
+  // 8. Replacing the notifier with excludeMailboxes or mailboxes:[] suppresses recovery unfence replies
+  //    for previously persisted activeWakeFences while cleaning up the stale state entry.
+  for (const replacementFilter of [
+    { label: 'excludeMailboxes', patch: { excludeMailboxes: ['stream:later-excluded'] } },
+    { label: 'empty-mailboxes', patch: { mailboxes: [] as string[] } },
+  ]) {
+    const dir = join(root, `filtered-unfence-${replacementFilter.label}`);
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:later-excluded', 'stuck');
+    const calls1: CommandRequest[] = [];
+    const notifier1 = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'filter-chat' }, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls1.push(call);
+        return { stdout: '{"data":{"message_id":"orig-fence-root"}}' };
+      },
+    });
+    notifier1.start();
+    await notifier1.flush();
+    assert.equal(calls1.length, 1);
+    await notifier1.stop();
+
+    const calls2: CommandRequest[] = [];
+    const notifier2 = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'filter-chat' }, ...replacementFilter.patch, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls2.push(call);
+        return { stdout: '{"data":{"message_id":"must-not-send"}}' };
+      },
+    });
+    t.after(() => notifier2.stop());
+    notifier2.start();
+    await notifier2.flush();
+    store.clearWakeFence({ mailboxId: 'stream:later-excluded' });
+    await notifier2.flush();
+    assert.equal(calls2.length, 0, `${replacementFilter.label} must suppress unfence reply after notifier replacement`);
+    const cleaned = JSON.parse(readFileSync(join(dir, 'lark-notify.json'), 'utf8'));
+    assert.equal(Object.hasOwn(cleaned, 'activeWakeFences'), false, 'filtered cleared fence entry must be cleaned up');
+  }
 });
 
 test('DealerNodeRuntime notifies Lark on wake-fence transitions after both flushMailbox and claim release', async t => {

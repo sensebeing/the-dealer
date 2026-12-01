@@ -576,7 +576,7 @@ export class DealerNodeRuntime {
         onTransition: event => {
           console.error(`[dealer:wakeup] ${JSON.stringify(event)}`);
           if (event.state === 'fenced' || event.state === 'unfenced') {
-            this.larkNotifier?.notifyWakeTargetChange();
+            this.larkNotifier?.notifyWakeTargetChange(event.mailboxId, event.state);
           }
         },
         canInheritSlotTarget: (mailboxId, baseMailboxId) => this.slotInheritsBaseWakeTarget(mailboxId, baseMailboxId),

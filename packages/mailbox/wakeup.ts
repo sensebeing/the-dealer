@@ -358,12 +358,15 @@ export class WakeupRedriveService {
   async probeSlot(mailboxId: string, options: { outbox?: OutboxStore } = {}): Promise<SlotProbeResult> {
     const id = normalizeMailboxId(mailboxId);
     if (this.stopped) return { busy: false, ready: false, reason: 'Wakeup service stopped' };
-    if (this.inFlight.has(id) || this.claims.has(id)) {
+    if (this.isWakeInFlight(id)) {
       return { busy: true, ready: false, reason: 'wakeup_in_flight' };
     }
     const target = this.store.getWakeTarget(id) ?? this.inheritSlotTarget(id);
     const driver = target ? this.drivers.get(target.driver) : undefined;
     const sessionMailboxId = target ? driver?.sessionMailboxIdFor?.(target) : undefined;
+    if (sessionMailboxId && this.isWakeInFlight(sessionMailboxId)) {
+      return { busy: true, ready: false, reason: 'wakeup_in_flight' };
+    }
     const obligations = this.store.inspectSlotObligations(id, { sessionMailboxId, outbox: options.outbox });
     if (obligations.immediateBusyReason) {
       return {

@@ -1554,7 +1554,14 @@ test('slot probe answers from the ledger without invoking Orca when there is no 
     busy: true, ready: false, reason: 'session_reply_pending',
   });
   store.ack(store.check({ mailboxId: replyMailbox }).deliveryId!, replyMailbox);
+  // A live claim or in-flight wake on the pinned session mailbox must report wakeup_in_flight
+  // on the owning rotating stream rather than prematurely reporting session_wake_fenced.
+  const sessionClaim = service.claim(replyMailbox);
   store.beginWakeDelivery(replyMailbox);
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'wakeup_in_flight',
+  });
+  sessionClaim.dispose();
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: true, ready: false, fenced: true, reason: 'session_wake_fenced',
   });
