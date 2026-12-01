@@ -70,7 +70,7 @@ export function createTeamRegistryRouterPlugin(config: {
   const name = config.name ?? 'team-registry-router';
   return {
     name,
-    inject: ['router'],
+    inject: ['router', 'node'],
     apply(ctx) {
       const registry = parseTeamRegistry(config.registry ?? readFileSync(resolve(config.projectRoot ?? process.cwd(), config.registryPath ?? 'build_docs/_team.yaml'), 'utf8'));
       ctx.on('emitter/prepare', async (envelope, next) => {
@@ -93,6 +93,15 @@ export function createTeamRegistryRouterPlugin(config: {
           const members = [...new Set(selectors.flatMap(selector => resolveTeamRegistryMembers(registry, selector)))];
           const eligible = candidates.filter(card => card.networkId === envelope.networkId && card.admissionMode !== 'closed' && card.runtimeState.load !== 'overloaded');
           const matched = members.flatMap(member => {
+            // Delegate member default resolution to NodeService so conflict errors and
+            // default-node pinning share one authoritative rule across explicit and judge routes.
+            const resolved = ctx.services.node
+              .resolveTarget(`member:${member}`, envelope.networkId)
+              .filter(card => card.networkId === envelope.networkId);
+            const defaultCard = resolved.length === 1 && resolved[0].defaultForMember === true ? resolved[0] : undefined;
+            if (defaultCard) {
+              return eligible.filter(card => card.nodeId === defaultCard.nodeId);
+            }
             const nodes = eligible.filter(card => card.identity.member === member);
             const idle = nodes.filter(card => card.runtimeState.load === 'idle');
             return idle.length ? idle : nodes;

@@ -10,7 +10,7 @@ import { findExecutable } from '../subprocess/index.ts';
 import type { AgentConversationMode } from '../core-types/index.ts';
 import type { SupportedAgentHost } from '../plugins-agent-host/index.ts';
 import { assertValidCodexOptions } from '../plugins-agent-host/index.ts';
-import { normalizeConversationModeInput } from '../core-types/index.ts';
+import { DEFAULT_TOPIC_BINDING_KEY, normalizeConversationModeInput } from '../core-types/index.ts';
 
 export { AGENT_HOST_DESCRIPTORS as AGENT_HOST_CATALOG } from '../plugins-agent-host/hosts.ts';
 import { AGENT_HOST_DESCRIPTORS as AGENT_HOST_CATALOG } from '../plugins-agent-host/hosts.ts';
@@ -48,7 +48,7 @@ export function probeDealerSetup(options: {
       ...(project.onboarding?.bootstrapPeers !== undefined ? { bootstrapPeers: project.onboarding.bootstrapPeers } : {}),
       requireLarkCli: Boolean(project.onboarding?.requireLarkCli),
       notifyLark: Boolean(project.onboarding?.notifyLark),
-      defaultTopic: project.onboarding?.defaultTopic ?? 'collab.request.v4',
+      defaultTopic: project.onboarding?.defaultTopic ?? DEFAULT_TOPIC_BINDING_KEY,
       defaultConversationMode: project.onboarding?.defaultConversationMode ?? 'fixed',
       ...(project.onboarding?.teamRegistryPath ? { teamRegistryPath: project.onboarding.teamRegistryPath } : {}),
     } : null,
@@ -135,7 +135,8 @@ export function buildAgentBindingPreset(options: {
     assertValidCodexOptions({ agentProfile: options.agentProfile });
   }
   const managed = entry.managedWorkspace;
-  const topic = options.topic ?? 'collab.request.v4';
+  const topic = options.topic ?? DEFAULT_TOPIC_BINDING_KEY;
+  const defaultStreamName = topic === DEFAULT_TOPIC_BINDING_KEY ? 'inbox' : topic;
   const executor = mode === 'inbox-only' ? 'inbox' : resolveHostExecutor(host);
   const autoCreateWorkspace = resolveOrcaManagedAutoCreateWorkspace({
     explicitAutoCreate: undefined,
@@ -145,7 +146,7 @@ export function buildAgentBindingPreset(options: {
   const binding: TopicBindingConfig = {
     executor, mode,
     agent: entry.acceptsBindingAgent ? options.agent ?? entry.defaultBindingAgent : entry.defaultBindingAgent,
-    ...(mode !== 'spawn' ? { mailboxId: `stream:${topic}` } : {}),
+    ...(mode !== 'spawn' ? { mailboxId: `stream:${defaultStreamName}` } : {}),
     ...(options.projectId ? { projectId: options.projectId } : {}),
     ...(options.workspacePath ? { workspacePath: resolve(options.workspacePath) } : {}),
     ...(options.agentProfile ? { agentProfile: options.agentProfile } : {}),

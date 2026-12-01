@@ -1,7 +1,6 @@
 import { normalizeOrcaWorktreeId, reconcileCallerOrcaWakeTarget, sameOrcaWorktreeId } from '../plugins-orca/index.ts';
 import type { CallerOrcaIdentity } from '../plugins-orca/index.ts';
 import { pinOrcaTerminalSessionMailbox } from '../plugins-orca/index.ts';
-import { toMailboxTopicBinding } from './config.ts';
 import { randomBytes } from 'node:crypto';
 import { probeDealerSetup, buildOnboardingPrompts, resolveAgentBindingPreset, readAgentPresetContext } from './setup.ts';
 import type { SupportedAgentHost } from '../plugins-agent-host/index.ts';
@@ -36,7 +35,7 @@ export * from './config.ts';
 export * from './setup.ts';
 export * from './auto-update.ts';
 
-const booleanFlags = ['json', 'quiet', 'force', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable'] as const;
+const booleanFlags = ['json', 'quiet', 'force', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable', 'default-for-member'] as const;
 const stringFlags = [
   'host', 'mode', 'workspace-path', 'agent', 'agent-profile', 'target-bot', 'session-id', 'peer-member',
   'thread', 'idempotency-key',
@@ -1313,7 +1312,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     if (v.help === true || group === 'help') {
       stdout(JSON.stringify({
         ok: true,
-        usage: 'dealer <send|reply|ask|settle|inbox|queue|thread|outbox|peers|gate|worktree|node|project|setup|route|source> [options]',
+        usage: 'dealer <send|reply|ask|settle|inbox|queue|thread|outbox|peers|network|gate|worktree|node|project|setup|route|source> [options]',
         commands: {
           send: 'dealer send --network <id> --topic <topic> (--to <node> | --auto-route) --subject <text> --body <text> [--thread <id>] [--idempotency-key <key>] [--attach <path>] [--json]',
           reply: 'dealer reply <messageId> --body <text> [--ack <leaseId>] [--attach <path>] [--json]',
@@ -1324,6 +1323,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
           thread: 'dealer thread <show|list|prune> [<threadId>] [--force] [--json]',
           outbox: 'dealer outbox <list|flush|requeue|drop> [--network <id>] [--status queued|delivered|failed|all] [--id <messageId>] [--node <nodeId>] [--reason <text>] [--force] [--json]',
           peers: 'dealer peers <list|resolve|prune> [--network <id>] [--node <nodeId>] [--unreachable] [--json]',
+          network: 'dealer network <mount|unmount|list|invite|default> [<networkId>] [on|off] [--default-for-member] [--json]',
           gate: 'dealer gate <mode|list|approve|reject|drain|trusted|trust|untrust> [<target>] [--network <id>] [--trust-sender] [--reason <text>] [--json]',
           source: 'dealer source <add|list|wake> [<name>] [--json]',
         },
@@ -1539,12 +1539,16 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         if (!(error instanceof MailboxMigrationRequiredError)) throw error;
         queues = { ...compactQueueSummary(), migrationRequired: true };
       }
+      const defaultForMemberNetworks = (config.networks ?? [])
+        .filter((n: { defaultForMember?: boolean }) => n.defaultForMember === true)
+        .map((n: { networkId: string }) => n.networkId);
       stdout(
         JSON.stringify({
           running: false,
           profile: config.profile,
           member: config.member,
           networks: (config.networks ?? []).map((n: { networkId: string }) => n.networkId),
+          ...(defaultForMemberNetworks.length > 0 ? { defaultForMemberNetworks } : {}),
           queues,
         }),
       );
@@ -1689,8 +1693,24 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
           ...(v.seed ? { bootstrapPeers: String(v.seed).split(',') } : {}),
           ...(v.gate ? { admissionMode: admissionMode(String(v.gate)) } : {}),
           ...(v.role ? { role: String(v.role) } : {}),
+          ...(v['default-for-member'] === true ? { defaultForMember: true } : {}),
         });
-        result = { mounted: invite.networkId };
+        result = {
+          mounted: invite.networkId,
+          ...(runtime.config.networks.find(n => n.networkId === invite.networkId)?.defaultForMember === true
+            ? { defaultForMember: true }
+            : {}),
+        };
+      } else if (action === 'default') {
+        const networkId = required(target, 'networkId');
+        const setting = p[3];
+        if (setting === undefined) {
+          result = runtime.getNetworkDefaultForMember(networkId);
+        } else if (setting === 'on' || setting === 'off') {
+          result = await runtime.setNetworkDefaultForMember(networkId, setting === 'on');
+        } else {
+          throw new Error('Use dealer network default <networkId> [on|off] [--json]');
+        }
       } else if (action === 'unmount') {
         await runtime.unmountNetwork(required(target, 'networkId'));
         result = { unmounted: target };
@@ -1793,8 +1813,9 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       const payload = payloadFromBody(body);
       const streamKey = typeof payload.streamKey === 'string' ? payload.streamKey : undefined;
       const resolvedTopic = group === 'send' ? runtime.resolveTopicBinding(topic, streamKey) : undefined;
-      const boundTopicMailbox = resolvedTopic
-        ? resolveBoundMailboxId(resolveTopicAddress(topic, streamKey).kind, toMailboxTopicBinding(resolvedTopic.binding, runtime.config.executorConfig))
+      const boundTopicBinding = group === 'send' ? runtime.resolveTopicMailboxBinding(topic, streamKey) : undefined;
+      const boundTopicMailbox = boundTopicBinding
+        ? resolveBoundMailboxId(resolveTopicAddress(topic, streamKey).kind, boundTopicBinding)
         : undefined;
       const callerMatchesBoundTopic = Boolean(
         callerBinding && resolvedTopic && (

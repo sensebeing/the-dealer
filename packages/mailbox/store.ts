@@ -374,6 +374,8 @@ export interface MailboxTopicBinding {
   conversationMode?: AgentConversationMode;
   /** Receiver-owned addressing policy independent of the delivery driver. */
   stream?: boolean;
+  /** True when resolved from the generic catch-all binding (`*`), not a topic-specific rule. */
+  fallback?: boolean;
 }
 
 export function resolveEffectiveConversationMode(options: {
@@ -414,7 +416,7 @@ export function resolveBoundMailboxId(kind: string, binding: MailboxTopicBinding
   if (binding.mailboxId !== undefined) return normalizeMailboxId(binding.mailboxId);
   if (!isStreamConversationBinding(binding, fallbackMode)) return 'default';
   const { streamKey: kindStreamKey } = resolveTopicAddress(kind);
-  if (kindStreamKey !== undefined && binding.streamKey !== undefined && baseStreamKeyOf(kindStreamKey) === binding.streamKey) {
+  if (binding.fallback !== true && kindStreamKey !== undefined && binding.streamKey !== undefined && baseStreamKeyOf(kindStreamKey) === binding.streamKey) {
     return normalizeMailboxId(`stream:${kindStreamKey}`);
   }
   return normalizeMailboxId(`stream:${binding.streamKey ?? kindStreamKey ?? kind}`);
@@ -494,9 +496,11 @@ export function resolveMailboxId(
     typeof payload?.streamKey === 'string' ? payload.streamKey : undefined,
   );
   const control = ['question', 'reply', 'settle'].includes(semantic?.type ?? '');
-  // Control frames follow the topic binding only when the sender named no destination.
-  if (binding && control && (semantic?.targetMailbox === undefined || semantic.targetMailbox === 'default')) {
-    const bound = resolveBoundMailboxId(bindingKind, binding, fallbackMode);
+  // Control frames follow a topic-specific binding only when the sender named no destination;
+  // a catch-all fallback (`*`) never hijacks untargeted replies, questions, or settlements.
+  const effectiveBinding = control && binding?.fallback === true ? undefined : binding;
+  if (effectiveBinding && control && (semantic?.targetMailbox === undefined || semantic.targetMailbox === 'default')) {
+    const bound = resolveBoundMailboxId(bindingKind, effectiveBinding, fallbackMode);
     if (bound !== 'default') {
       return bound;
     }
@@ -510,17 +514,17 @@ export function resolveMailboxId(
   if (isNonEmptyString(explicit)) {
     return normalizeMailboxId(explicit, 'payload mailbox');
   }
-  const mode = resolveEffectiveConversationMode({ binding, payload, fallbackMode });
-  if (binding && !control && !isNonEmptyString(payload?.executor)) {
-    if (isStreamConversationBinding(binding, fallbackMode) && topic === envelope.kind && streamKey !== undefined && binding.mailboxId === undefined) {
+  const mode = resolveEffectiveConversationMode({ binding: effectiveBinding, payload, fallbackMode });
+  if (effectiveBinding && !control && !isNonEmptyString(payload?.executor)) {
+    if (effectiveBinding.fallback !== true && isStreamConversationBinding(effectiveBinding, fallbackMode) && topic === envelope.kind && streamKey !== undefined && effectiveBinding.mailboxId === undefined) {
       return normalizeMailboxId(`stream:${streamKey}`);
     }
-    if (binding.mailboxId !== undefined || isStreamConversationBinding(binding, fallbackMode) || mode !== 'spawn') {
-      return resolveBoundMailboxId(bindingKind, binding, fallbackMode);
+    if (effectiveBinding.mailboxId !== undefined || isStreamConversationBinding(effectiveBinding, fallbackMode) || mode !== 'spawn') {
+      return resolveBoundMailboxId(bindingKind, effectiveBinding, fallbackMode);
     }
   }
-  if (mode === 'wave' || binding?.stream === true) {
-    return normalizeMailboxId(`stream:${streamKey ?? binding?.streamKey ?? envelope.kind}`, 'stream mailbox');
+  if (mode === 'wave' || effectiveBinding?.stream === true) {
+    return normalizeMailboxId(`stream:${streamKey ?? effectiveBinding?.streamKey ?? envelope.kind}`, 'stream mailbox');
   }
   if (mode === 'spawn') {
     return resolveSpawnMailboxId(envelope.id);

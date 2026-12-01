@@ -119,10 +119,15 @@ For `not_configured`, run `lark-cli config init --new`. If not logged in or
 expired, run `lark-cli auth login --recommend`, then repeat the status command.
 Use the project's `defaultTopic` and `defaultConversationMode` when supplied.
 
-Generate a preset with `dealer setup binding-preset --host orca --mode spawn
---topic task --project <id> --workspace-path <receiver-repo> --agent codex --json`.
+Generate a preset with `dealer setup binding-preset --host orca --mode fixed
+--project <id> --workspace-path <receiver-repo> --agent codex --json` (omitting
+`--topic` defaults to the generic catch-all `'*'` mapped to `stream:inbox` for
+`fixed`/`wave`/`inbox-only`, or pass `--topic <name>` for a dedicated topic binding;
+`spawn` mode requires no `mailboxId`/`streamKey`).
 This prints a proposal. Apply it with `dealer setup apply-preset` and the same
-options. Include `--notify-lark` when the project requests notifications; this
+options. Dedicated `topicBindings` entries always take precedence over `'*'`, and
+`'*'` never hijacks `reply`/`question`/`settle` control frames or explicit/thread
+mailboxes. Include `--notify-lark` when the project requests notifications; this
 enables both `binding.notifyLark` and node-level `larkNotify.enabled`.
 For Orca, spawn creates a child worktree; fixed uses an idle-gated workspace.
 Managed fixed presets default to `rotateAfterWaves: 1`, so each wave opens a new
@@ -200,10 +205,11 @@ or `dealer gate mode approval_required` when approval is required. `orca`, `clau
 
 ```sh
 dealer node up --profile codex-dev --json
-dealer setup apply-preset --host codex --mode fixed --topic collab.request.v4 --session-id <thread> --set-default --json
+dealer setup apply-preset --host codex --mode fixed --session-id <thread> --set-default --json
 ```
 
-`apply-preset` persists the topic binding, enables required executors and merges
+`apply-preset` persists the topic binding (defaulting to the catch-all `'*'` →
+`stream:inbox` unless `--topic <name>` is passed), enables required executors and merges
 executor settings. It works offline or through the running daemon, taking effect
 without a restart. Omit `--set-default` to preserve the node's current default.
 `--mode inbox-only` selects durable manual intake. Supported selectors include

@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { homedir, hostname } from 'node:os';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server } from 'node:http';
-import { generateNodeKeyPair, canonicalJson } from '../core-types/index.ts';
+import { DEFAULT_TOPIC_BINDING_KEY, generateNodeKeyPair, canonicalJson } from '../core-types/index.ts';
 import type { AdmissionMode, Disposable, ExecutorPlugin, MessageEnvelope, NetworkMountConfig, SourceDescriptor, SourcePlugin } from '../core-types/index.ts';
 import { Kernel } from '../kernel/index.ts';
 import type { Plugin } from '../kernel/index.ts';
@@ -943,7 +943,8 @@ export class DealerNodeRuntime {
                      manifest.onboarding?.bootstrapPeers?.length) {
             // Linking or restoring a project adds newly published project seeds to
             // an already-mounted network instead of requiring a manual remount.
-            const current = this.transport.getNetworkConfig(onboardingNetworkId);
+            const current = this.config.networks.find(entry => entry.networkId === onboardingNetworkId)
+              ?? this.transport.getNetworkConfig(onboardingNetworkId);
             const mergedSeeds = [...new Set([...(current?.bootstrapPeers ?? []), ...manifest.onboarding.bootstrapPeers])];
             if (current && current.passphrase === onboardingPassphrase && mergedSeeds.length > (current.bootstrapPeers?.length ?? 0)) {
               await this.mountNetwork({ ...current, bootstrapPeers: mergedSeeds });
@@ -1049,16 +1050,18 @@ export class DealerNodeRuntime {
     };
   }
 
-  resolveTopicBinding(kind: string, streamKey?: string): { binding: TopicBindingConfig; projectRoot?: string } | undefined {
+  resolveTopicBinding(kind: string, streamKey?: string): { binding: TopicBindingConfig; projectRoot?: string; fallback: boolean } | undefined {
     if (typeof kind !== 'string') return undefined;
     const { address, baseStream, match } = this.resolveTopicBindingMatch(kind, streamKey);
     if (!match) return undefined;
+    const fallback = match.key === DEFAULT_TOPIC_BINDING_KEY;
     const { binding, projectRoot } = match;
     return {
-      binding: binding.mailboxId === undefined && binding.streamKey !== undefined && baseStream === binding.streamKey
+      binding: !fallback && binding.mailboxId === undefined && binding.streamKey !== undefined && baseStream === binding.streamKey
         ? { ...binding, streamKey: address.streamKey }
         : binding,
       projectRoot,
+      fallback,
     };
   }
 
@@ -1069,6 +1072,7 @@ export class DealerNodeRuntime {
     const keys = [address.kind];
     if (baseStream !== undefined) keys.push(`${topic}:${baseStream}`);
     if (keys[0] !== topic) keys.push(topic);
+    if (keys.at(-1) !== DEFAULT_TOPIC_BINDING_KEY) keys.push(DEFAULT_TOPIC_BINDING_KEY);
 
     const result = (key: string, binding: TopicBindingConfig, projectRoot?: string) => ({
       address, baseStream, match: { key, binding, projectRoot },
@@ -1116,10 +1120,12 @@ export class DealerNodeRuntime {
     }
     const topics = new Set<string>();
     for (const [key] of bindings) {
+      if (key === DEFAULT_TOPIC_BINDING_KEY) continue;
       const { topic } = resolveTopicAddress(key);
       const { match } = this.resolveTopicBindingMatch(topic, baseStream);
       if (
         match !== undefined &&
+        match.key !== DEFAULT_TOPIC_BINDING_KEY &&
         match.binding.mailboxId === undefined &&
         resolveBoundMailboxId(
           match.key,
@@ -1134,6 +1140,7 @@ export class DealerNodeRuntime {
       const { address, match } = this.resolveTopicBindingMatch(topic, slotStreamKey);
       if (
         match === undefined ||
+        match.key === DEFAULT_TOPIC_BINDING_KEY ||
         match.key === address.kind ||
         match.binding.mailboxId !== undefined ||
         resolveBoundMailboxId(
@@ -1150,13 +1157,22 @@ export class DealerNodeRuntime {
   private executorTopicBinding = (kind: string, streamKey?: string) => {
     const resolved = this.resolveTopicBinding(kind, streamKey);
     if (!resolved) return undefined;
-    const addressing = this.registry.toMailboxBinding(resolved.binding, this.config.executorConfig);
-    return { ...resolved.binding, defaultMode: addressing.mode, stream: addressing.stream, repoRoot: resolved.projectRoot };
+    const { binding, projectRoot, fallback } = resolved;
+    const addressing = this.registry.toMailboxBinding(binding, this.config.executorConfig);
+    return {
+      ...binding,
+      defaultMode: addressing.mode,
+      stream: addressing.stream,
+      ...(fallback ? { fallback: true } : {}),
+      repoRoot: projectRoot,
+    };
   };
 
-  private resolveTopicMailboxBinding = (kind: string, streamKey?: string) => {
-    const binding = this.resolveTopicBinding(kind, streamKey)?.binding;
-    return binding ? this.registry.toMailboxBinding(binding, this.config.executorConfig) : undefined;
+  resolveTopicMailboxBinding = (kind: string, streamKey?: string, payload?: Record<string, unknown>) => {
+    const resolved = this.resolveTopicBinding(kind, streamKey);
+    if (!resolved) return undefined;
+    const addressing = this.registry.toMailboxBinding(resolved.binding, this.config.executorConfig, payload);
+    return resolved.fallback ? { ...addressing, fallback: true } : addressing;
   };
 
   private resolveTopicLarkNotify(kind: string, streamKey?: string): { bound: boolean; notifyLark: boolean } {
@@ -1165,7 +1181,7 @@ export class DealerNodeRuntime {
     const explicit = match?.binding.notifyLark;
     if (explicit !== undefined) return { bound: true, notifyLark: explicit };
     // An implicit numbered slot inherits a top-level binding's default only for its own stream.
-    const inheritsBaseDefault = match?.key === topic && baseStream !== undefined && match.binding.mailboxId === undefined &&
+    const inheritsBaseDefault = match?.key === topic && match.key !== DEFAULT_TOPIC_BINDING_KEY && baseStream !== undefined && match.binding.mailboxId === undefined &&
       resolveBoundMailboxId(topic, this.registry.toMailboxBinding(match.binding, this.config.executorConfig)) === `stream:${baseStream}`;
     const notifyLark = (address.kind === topic || inheritsBaseDefault) && ![...this.loadedProjects.values()].some(({ manifest }) =>
       this.registry.executor(manifest.topics?.[topic]?.defaultExecutor ?? '')?.interactiveAgent === true);
@@ -1255,7 +1271,7 @@ export class DealerNodeRuntime {
     for (const kind of kinds) {
       const resolved = this.resolveTopicBinding(kind)!;
       const baseMailboxId = syncBinding(kind, resolved);
-      if (resolved.binding.mailboxId !== undefined || !baseMailboxId?.startsWith('stream:')) continue;
+      if (kind === DEFAULT_TOPIC_BINDING_KEY || resolved.binding.mailboxId !== undefined || !baseMailboxId?.startsWith('stream:')) continue;
       const { topic } = resolveTopicAddress(kind);
       for (const target of wakeTargets) {
         if (baseStreamKeyOf(target.mailboxId) !== baseMailboxId) continue;
@@ -1305,9 +1321,10 @@ export class DealerNodeRuntime {
     ));
     if (sessionMailbox !== undefined) {
       const resolved = this.resolveTopicBinding(envelope.kind, streamKey);
-      const boundMailboxId = resolved ? resolveBoundMailboxId(
+      const mailboxBinding = this.resolveTopicMailboxBinding(envelope.kind, streamKey, envelope.payload);
+      const boundMailboxId = mailboxBinding ? resolveBoundMailboxId(
         resolveTopicAddress(envelope.kind, streamKey).kind,
-        this.registry.toMailboxBinding(resolved.binding, this.config.executorConfig, envelope.payload),
+        mailboxBinding,
       ) : 'default';
       if (sessionMailbox !== boundMailboxId) return 'inbox';
       if (resolved) return resolved.binding.executor;
@@ -1344,11 +1361,11 @@ export class DealerNodeRuntime {
 
   private describeInboundMailbox(envelope: MessageEnvelope): string {
     const streamKey = typeof envelope.payload?.streamKey === 'string' ? envelope.payload.streamKey : undefined;
-    const binding = this.resolveTopicBinding(envelope.kind, streamKey)?.binding;
+    const binding = this.resolveTopicMailboxBinding(envelope.kind, streamKey, envelope.payload);
     // The registry handles queued mode hints without validating execution prematurely.
     return resolveMailboxId(
       { ...envelope, payload: { ...envelope.payload, mode: undefined, conversationMode: undefined } },
-      binding ? this.registry.toMailboxBinding(binding, this.config.executorConfig, envelope.payload) : undefined,
+      binding,
       this.mailbox.resolveThreadLocalMailbox(envelope.semantic?.threadId, envelope.networkId, {
         excludeInboundMessageId: envelope.id,
       }),
@@ -1390,12 +1407,12 @@ export class DealerNodeRuntime {
           }
         });
         ctx.on('emitter/prepare', (envelope, next) => {
-          if (envelope.semantic?.replyMailbox !== undefined) return next(envelope);
+          if (envelope.semantic?.replyMailbox !== undefined || typeof envelope.kind !== 'string') return next(envelope);
           const streamKey = typeof envelope.payload?.streamKey === 'string' ? envelope.payload.streamKey : undefined;
-          const resolved = this.resolveTopicBinding(envelope.kind, streamKey);
-          if (!resolved) return next(envelope);
+          const { match } = this.resolveTopicBindingMatch(envelope.kind, streamKey);
+          if (!match || match.key === DEFAULT_TOPIC_BINDING_KEY) return next(envelope);
           const { kind: bindingKind } = resolveTopicAddress(envelope.kind, streamKey);
-          const replyMailbox = resolveBoundMailboxId(bindingKind, this.registry.toMailboxBinding(resolved.binding, this.config.executorConfig));
+          const replyMailbox = resolveBoundMailboxId(bindingKind, this.registry.toMailboxBinding(match.binding, this.config.executorConfig));
           return next(replyMailbox === 'default' ? envelope : {
             ...envelope, semantic: { ...(envelope.semantic ?? { type: 'message' as const, threadId: envelope.id }), replyMailbox },
           });
@@ -1515,11 +1532,18 @@ export class DealerNodeRuntime {
     if (network.admissionMode) {
       admissionMode(network.admissionMode);
     }
+    if (network.defaultForMember !== undefined && typeof network.defaultForMember !== 'boolean') {
+      throw new Error('Network defaultForMember must be a boolean');
+    }
     const existing = this.config.networks.find(n => n.networkId === network.networkId);
-    const resolved = {
-      ...network,
+    const defaultForMember =
+      network.defaultForMember !== undefined ? network.defaultForMember : existing?.defaultForMember;
+    const { defaultForMember: _ignoredDefault, ...networkRest } = network;
+    const resolved: NetworkMountConfig & { role?: string } = {
+      ...networkRest,
       ...(network.admissionMode ?? existing?.admissionMode ? { admissionMode: network.admissionMode ?? existing?.admissionMode } : {}),
       ...(network.role ?? existing?.role ? { role: network.role ?? existing?.role } : {}),
+      ...(defaultForMember === true ? { defaultForMember: true } : {}),
     };
     const previous = this.transport.getNetworkConfig(network.networkId);
     if (previous) await this.transport.unmountNetwork(network.networkId);
@@ -1533,9 +1557,63 @@ export class DealerNodeRuntime {
       await this.gate.setNetworkMode(resolved.networkId, resolved.admissionMode);
       await this.node.updateNetworkAdmissionMode(resolved.networkId, resolved.admissionMode);
     }
+    await this.node.updateNetworkDefaultForMember(
+      resolved.networkId,
+      resolved.defaultForMember === true,
+    );
     this.config.networks = this.config.networks.filter(n => n.networkId !== resolved.networkId);
     this.config.networks.push(structuredClone(resolved));
     this.persist();
+  }
+
+  getNetworkDefaultForMember(networkId: string) {
+    const network = this.config.networks.find(n => n.networkId === networkId);
+    if (!network || !this.transport.listMountedNetworks().includes(networkId)) {
+      throw new Error(`Network not mounted: ${networkId}`);
+    }
+    const selfCard = this.node.getSelfCard(networkId);
+    const member = selfCard.identity.member;
+    const remoteDefaults = this.node
+      .listPeers({ networkId, member })
+      .filter(card => card.defaultForMember === true);
+    const defaultNodes = [
+      ...(selfCard.defaultForMember === true ? [selfCard] : []),
+      ...remoteDefaults,
+    ]
+      .sort((a, b) => a.identity.nodeName.localeCompare(b.identity.nodeName) || a.nodeId.localeCompare(b.nodeId))
+      .map(card => ({
+        nodeId: card.nodeId,
+        member: card.identity.member,
+        nodeName: card.identity.nodeName,
+        self: card.nodeId === selfCard.nodeId,
+      }));
+    return {
+      networkId,
+      member,
+      nodeId: selfCard.nodeId,
+      nodeName: selfCard.identity.nodeName,
+      defaultForMember: selfCard.defaultForMember === true,
+      defaultNodes,
+      conflict: defaultNodes.length > 1,
+    };
+  }
+
+  async setNetworkDefaultForMember(networkId: string, enabled: boolean) {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('defaultForMember must be a boolean');
+    }
+    const network = this.config.networks.find(n => n.networkId === networkId);
+    if (!network || !this.transport.listMountedNetworks().includes(networkId)) {
+      throw new Error(`Network not mounted: ${networkId}`);
+    }
+    await this.node.updateNetworkDefaultForMember(networkId, enabled);
+    if (enabled) {
+      network.defaultForMember = true;
+    } else {
+      delete network.defaultForMember;
+    }
+    this.persist();
+    return this.getNetworkDefaultForMember(networkId);
   }
 
   async unmountNetwork(id: string): Promise<void> {
@@ -1649,6 +1727,9 @@ export class DealerNodeRuntime {
   }
 
   status() {
+    const defaultForMemberNetworks = this.config.networks
+      .filter(n => n.defaultForMember === true)
+      .map(n => n.networkId);
     return {
       running: this.started,
       supervised: this.supervised,
@@ -1658,6 +1739,7 @@ export class DealerNodeRuntime {
       name: this.config.name,
       endpoint: this.transport.endpointAddr,
       networks: this.transport.listMountedNetworks(),
+      ...(defaultForMemberNetworks.length > 0 ? { defaultForMemberNetworks } : {}),
       gateMode: this.gate.getMode(),
       lastError: this.lastError,
       outbox: { queuedCount: this.outbox ? this.outbox.list({ status: 'queued' }).length : 0 },

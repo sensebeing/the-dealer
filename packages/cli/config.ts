@@ -9,7 +9,7 @@ export type { LarkNotifyConfig } from '../plugins-lark-notifier/index.ts';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
-import { isValidMailboxId } from '../core-types/index.ts';
+import { DEFAULT_TOPIC_BINDING_KEY, isValidMailboxId } from '../core-types/index.ts';
 import type { AdmissionMode, NetworkMountConfig, AgentConversationMode } from '../core-types/index.ts';
 import { CONVERSATION_MODES, isStreamConversationBinding } from '../mailbox/index.ts';
 import { normalizeConversationModeInput } from '../core-types/index.ts';
@@ -283,7 +283,19 @@ export function validateTopicBindings(bindings: unknown, enabledExecutors: reado
         throw new Error(`Invalid topic binding: ${kind}`);
       }
     }
-    if (!nonempty(kind) || (kind.includes(':') && (!nonempty(kind.slice(0, kind.indexOf(':'))) || !nonempty(kind.slice(kind.indexOf(':') + 1)))) || !isRecord(binding) || !enabledExecutors.includes(binding.executor) ||
+    const mailboxBinding = isRecord(binding)
+      ? registry.toMailboxBinding(binding as unknown as TopicBindingConfig)
+      : undefined;
+    const isWildcardKey = kind === DEFAULT_TOPIC_BINDING_KEY;
+    const wildcardStreamMissingTarget =
+      isWildcardKey &&
+      mailboxBinding !== undefined &&
+      (isStreamConversationBinding(mailboxBinding) || mailboxBinding.mode !== 'spawn') &&
+      binding.mailboxId === undefined &&
+      binding.streamKey === undefined;
+    if (!nonempty(kind) ||
+        (kind.includes('*') && !isWildcardKey) ||
+        (kind.includes(':') && (!nonempty(kind.slice(0, kind.indexOf(':'))) || !nonempty(kind.slice(kind.indexOf(':') + 1)))) || !isRecord(binding) || !enabledExecutors.includes(binding.executor) ||
         Object.keys(binding).some(key => !allowed.has(key)) ||
         (binding.metadata !== undefined && (!isRecord(binding.metadata) || Object.entries(binding.metadata).some(([key, value]) => !isPluginName(key) || !nonempty(value)))) ||
         strings.some(key => binding[key] !== undefined && !nonempty(binding[key])) ||
@@ -293,7 +305,8 @@ export function validateTopicBindings(bindings: unknown, enabledExecutors: reado
         (binding.rotateAfterMs !== undefined && (!Number.isSafeInteger(binding.rotateAfterMs) || binding.rotateAfterMs < 1)) ||
         (binding.mailboxId !== undefined && !isValidMailboxId(binding.mailboxId)) ||
         (binding.streamKey !== undefined && !isValidMailboxId(`stream:${binding.streamKey}`)) ||
-        (isStreamConversationBinding(registry.toMailboxBinding(binding as unknown as TopicBindingConfig)) && binding.mailboxId === undefined && !isValidMailboxId(`stream:${binding.streamKey ?? (kind.includes(':') ? kind.slice(kind.indexOf(':') + 1) : kind)}`)) ||
+        wildcardStreamMissingTarget ||
+        (mailboxBinding !== undefined && isStreamConversationBinding(mailboxBinding) && binding.mailboxId === undefined && !isValidMailboxId(`stream:${binding.streamKey ?? (kind.includes(':') ? kind.slice(kind.indexOf(':') + 1) : kind)}`)) ||
         (binding.projectId !== undefined && !validProjectId(binding.projectId))) {
       throw new Error(`Invalid topic binding: ${kind}`);
     }
@@ -445,6 +458,9 @@ export function validateConfig(config: RuntimeConfig, options: { executorOverrid
     }
     if (network.admissionMode) {
       admissionMode(network.admissionMode);
+    }
+    if (network.defaultForMember !== undefined && typeof network.defaultForMember !== 'boolean') {
+      throw new Error('Network defaultForMember must be a boolean');
     }
   }
 }
