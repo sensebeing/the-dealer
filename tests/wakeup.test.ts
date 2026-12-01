@@ -1527,18 +1527,38 @@ test('slot probe answers from the ledger without invoking Orca when there is no 
   const { store, service, state } = slotProbeFixture(t, { wave: true });
   assert.deepEqual(await service.probeSlot('stream:alert-wave:2'), { busy: false, ready: true });
   const claim = service.claim(probeMailbox);
+  assert.equal(service.isWakeInFlight(probeMailbox), true);
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'wakeup_in_flight',
+  });
+  // A fence written while an in-process claim is active still reports wakeup_in_flight (not fenced).
+  store.beginWakeDelivery(probeMailbox);
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: true, ready: false, reason: 'wakeup_in_flight',
   });
   claim.dispose();
-  store.beginWakeDelivery(probeMailbox);
-  assert.equal((await service.probeSlot(probeMailbox)).reason, 'wakeup_pending');
+  assert.equal(service.isWakeInFlight(probeMailbox), false);
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, fenced: true, reason: 'wake_fenced',
+  });
   const [wave] = store.check({ mailboxId: probeMailbox }).items;
   store.completeWakeDelivery(probeMailbox, wave.sequence);
+  store.upsertWakeTarget(probeMailbox, { pendingWake: true, earliestWakeAt: Date.now() + 60_000 });
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'wakeup_pending',
+  });
+  store.upsertWakeTarget(probeMailbox, { pendingWake: false, earliestWakeAt: 0 });
   const replyMailbox = `terminal:${probeTerminal.handle}`;
   store.enqueue([alert('session-reply')], { mailboxId: replyMailbox });
-  assert.equal((await service.probeSlot(probeMailbox)).reason, 'session_reply_pending');
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'session_reply_pending',
+  });
   store.ack(store.check({ mailboxId: replyMailbox }).deliveryId!, replyMailbox);
+  store.beginWakeDelivery(replyMailbox);
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, fenced: true, reason: 'session_wake_fenced',
+  });
+  store.clearWakeFence({ mailboxId: replyMailbox });
   const targetMailbox = 'stream:prod-release';
   const release = alert('release', {
     kind: 'release.prod.v1', semantic: { type: 'message', threadId: 'release', replyMailbox, targetMailbox },
@@ -7626,7 +7646,7 @@ console.log(JSON.stringify({ ok: true, result }));
   assert.equal(calls('terminal list'), 3);
 });
 
-for (const scenario of ['behind', 'dirty', 'ahead', 'sibling', 'unrelated sibling', 'dirty after fetch', 'sibling after fetch', 'fetch failure', 'terminal alias', 'orca run', 'other driver', 'active unclaimed tab', 'activity after fetch'] as const) {
+for (const scenario of ['behind', 'dirty', 'ahead', 'sibling', 'fenced sibling', 'unrelated sibling', 'dirty after fetch', 'sibling after fetch', 'fetch failure', 'terminal alias', 'orca run', 'other driver', 'active unclaimed tab', 'activity after fetch'] as const) {
   test(`standing worktree rotation preserves custody and checks Git safety when ${scenario}`, async t => {
     const root = directory(t);
     const upstream = join(root, 'upstream');
@@ -7674,6 +7694,12 @@ for (const scenario of ['behind', 'dirty', 'ahead', 'sibling', 'unrelated siblin
     if (scenario === 'sibling' || scenario === 'unrelated sibling') {
       bindSibling(scenario === 'sibling' ? workspacePath : upstream);
     }
+    if (scenario === 'fenced sibling') {
+      store.upsertWakeTarget('stream:alert-wave:2', {
+        driver: 'orca-terminal', coalesceMs: 60_000, driverConfig: { workspacePath, terminalHandle: 'sibling' },
+      });
+      store.parkWakeDelivery('stream:alert-wave:2', 'Orca prompt turn not observed');
+    }
     if (scenario === 'terminal alias') {
       fake.state.terminals.push({ ...probeTerminal, handle: 'independent' });
       store.upsertWakeTarget('terminal:independent', {
@@ -7712,7 +7738,7 @@ for (const scenario of ['behind', 'dirty', 'ahead', 'sibling', 'unrelated siblin
     }
     if (scenario === 'dirty') assert.deepEqual(actions, ['symbolic-ref', 'status']);
     if (scenario === 'ahead') assert.deepEqual(actions, ['symbolic-ref', 'status', 'symbolic-ref', 'fetch', 'rev-list']);
-    if (['sibling', 'terminal alias', 'orca run', 'other driver', 'active unclaimed tab'].includes(scenario)) {
+    if (['sibling', 'fenced sibling', 'terminal alias', 'orca run', 'other driver', 'active unclaimed tab'].includes(scenario)) {
       assert.deepEqual(actions, []);
     }
     if (scenario === 'fetch failure') {

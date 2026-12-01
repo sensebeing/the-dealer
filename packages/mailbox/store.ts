@@ -234,7 +234,14 @@ export interface MailboxCheckResult {
 
 export interface SlotObligationSnapshot {
   hasPendingWave: boolean;
-  immediateBusyReason?: 'wakeup_pending' | 'session_reply_pending' | 'local_outbound_pending' | 'outbound_thread_open';
+  fenced?: boolean;
+  immediateBusyReason?:
+    | 'wake_fenced'
+    | 'session_wake_fenced'
+    | 'wakeup_pending'
+    | 'session_reply_pending'
+    | 'local_outbound_pending'
+    | 'outbound_thread_open';
 }
 
 export interface MailboxWaitOptions extends MailboxCheckOptions {
@@ -2140,10 +2147,16 @@ export class MailboxStore {
   private readSlotObligations(id: string, sessionId?: string, outboxStore?: OutboxStore): SlotObligationSnapshot {
     const target = this.db.wakeTarget(id);
     const sessionTarget = sessionId && sessionId !== id ? this.db.wakeTarget(sessionId) : undefined;
-    if (target?.pendingWake || target?.deliveryInDoubt) {
+    if (target?.deliveryInDoubt) {
+      return { hasPendingWave: this.db.hasUnackedItems(id), fenced: true, immediateBusyReason: 'wake_fenced' };
+    }
+    if (target?.pendingWake) {
       return { hasPendingWave: this.db.hasUnackedItems(id), immediateBusyReason: 'wakeup_pending' };
     }
-    if (sessionTarget?.pendingWake || sessionTarget?.deliveryInDoubt || (sessionId && sessionId !== id && this.db.hasUnackedItems(sessionId))) {
+    if (sessionTarget?.deliveryInDoubt) {
+      return { hasPendingWave: this.db.hasUnackedItems(id), fenced: true, immediateBusyReason: 'session_wake_fenced' };
+    }
+    if (sessionTarget?.pendingWake || (sessionId && sessionId !== id && this.db.hasUnackedItems(sessionId))) {
       return { hasPendingWave: this.db.hasUnackedItems(id), immediateBusyReason: 'session_reply_pending' };
     }
     const ownedMailboxes = new Set(sessionId ? [id, sessionId] : [id]);

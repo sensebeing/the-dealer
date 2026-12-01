@@ -267,17 +267,44 @@ test('slot obligations prioritize fenced wakeups and then session replies', t =>
   store.upsertWakeTarget(waveSlot, { pendingWake: true });
   const inspect = () => store.inspectSlotObligations(waveSlot, { sessionMailboxId: slotSession });
 
-  assert.equal(inspect().immediateBusyReason, 'wakeup_pending');
+  assert.deepEqual(inspect(), {
+    hasPendingWave: false,
+    immediateBusyReason: 'wakeup_pending',
+  });
   store.beginWakeDelivery(waveSlot);
-  assert.equal(inspect().immediateBusyReason, 'wakeup_pending');
-  store.completeWakeDelivery(waveSlot, 0);
+  assert.deepEqual(inspect(), {
+    hasPendingWave: false,
+    fenced: true,
+    immediateBusyReason: 'wake_fenced',
+  });
+  // Queued mail arriving on an already-fenced slot sets pendingWake too, but deliveryInDoubt wins.
+  store.enqueue([envelope('while-fenced')], { mailboxId: waveSlot });
+  assert.deepEqual(inspect(), {
+    hasPendingWave: true,
+    fenced: true,
+    immediateBusyReason: 'wake_fenced',
+  });
+  const fencedLease = store.check({ mailboxId: waveSlot });
+  store.ack(fencedLease.deliveryId!, waveSlot);
+  store.completeWakeDelivery(waveSlot, fencedLease.items[0].sequence);
   assert.deepEqual(inspect(), {
     hasPendingWave: false,
     immediateBusyReason: 'session_reply_pending',
   });
   store.ack(store.check({ mailboxId: slotSession }).deliveryId!, slotSession);
   store.beginWakeDelivery(slotSession);
-  assert.equal(inspect().immediateBusyReason, 'session_reply_pending');
+  assert.deepEqual(inspect(), {
+    hasPendingWave: false,
+    fenced: true,
+    immediateBusyReason: 'session_wake_fenced',
+  });
+  // Session pendingWake alongside deliveryInDoubt still reports session_wake_fenced.
+  store.upsertWakeTarget(slotSession, { pendingWake: true });
+  assert.deepEqual(inspect(), {
+    hasPendingWave: false,
+    fenced: true,
+    immediateBusyReason: 'session_wake_fenced',
+  });
 });
 
 test('slot obligations follow local downstream mail through acknowledgement', t => {

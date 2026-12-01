@@ -573,7 +573,12 @@ export class DealerNodeRuntime {
         ],
         flushIntervalMs: this.config.wave?.flushIntervalMs ?? 1_000,
         onError: error => { this.lastError = String(error); },
-        onTransition: event => { console.error(`[dealer:wakeup] ${JSON.stringify(event)}`); },
+        onTransition: event => {
+          console.error(`[dealer:wakeup] ${JSON.stringify(event)}`);
+          if (event.state === 'fenced' || event.state === 'unfenced') {
+            this.larkNotifier?.notifyWakeTargetChange();
+          }
+        },
         canInheritSlotTarget: (mailboxId, baseMailboxId) => this.slotInheritsBaseWakeTarget(mailboxId, baseMailboxId),
       });
       const keyPath = join(this.stateDir, 'identity.json');
@@ -1177,6 +1182,7 @@ export class DealerNodeRuntime {
     const options: LarkMailboxNotifierOptions = {
       store: this.mailbox, config: this.config.larkNotify, stateDir: this.stateDir,
       localNodeId: this.transport.localNodeId, localMember: this.config.member,
+      isWakeInFlight: id => this.wakeups?.isWakeInFlight(id) ?? false,
       acceptsDefaultItem: ({ envelope, mailboxId }) => {
         const streamKey = typeof envelope.payload?.streamKey === 'string' ? envelope.payload.streamKey : undefined;
         const { bound, notifyLark } = this.resolveTopicLarkNotify(envelope.kind, streamKey);
