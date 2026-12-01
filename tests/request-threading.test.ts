@@ -3,6 +3,7 @@ import { createFakeCodexAppServer } from './helpers/fake-codex-app-server.ts';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -141,10 +142,15 @@ test('linked bindings override defaults, validate conflicts and refresh on unlin
   assert.throws(() => validateTopicBindings({ request: { executor: 'inbox', autoCreateWorkspace: 'yes' } }, ['inbox']));
   assert.throws(() => validateLarkNotify({ enabled: true, target: { chatId: 'a', userId: 'b' } }));
   assert.throws(() => validateLarkNotify({ enabled: true, includeKinds: [3] }));
-  for (const option of ['notifyGateApprovals', 'mirrorOutboundThreads']) {
+  for (const option of ['notifyGateApprovals', 'mirrorOutboundThreads', 'notifyWakeFences']) {
     assert.throws(() => validateLarkNotify({ enabled: true, [option]: 'yes' }));
     assert.doesNotThrow(() => validateLarkNotify({ enabled: true, [option]: false }));
   }
+  assert.throws(() => validateLarkNotify({ enabled: true, wakeFenceGraceMs: -1 }));
+  assert.throws(() => validateLarkNotify({ enabled: true, wakeFenceGraceMs: 1.5 }));
+  assert.throws(() => validateLarkNotify({ enabled: true, wakeFenceGraceMs: '100' }));
+  assert.doesNotThrow(() => validateLarkNotify({ enabled: true, wakeFenceGraceMs: 0 }));
+  assert.doesNotThrow(() => validateLarkNotify({ enabled: true, wakeFenceGraceMs: 60_000 }));
 });
 
 test('fixed workspaces bootstrap once and orphaned terminals neither block nor win resolution', async t => {
@@ -2186,4 +2192,581 @@ test('Lark session links: inline ready, pending onWakeTarget follow-up, rotation
     await notifier3.flush();
     assert.equal(calls.length, callsBeforeFinalRestart);
   }
+});
+
+test('Lark wake-fence alerting honors grace window, in-flight suppression, filters, restart dedup, pruning, and unfence replies', async t => {
+  const root = directory(t);
+
+  // 1. Transient wake fence clearing within wakeFenceGraceMs produces zero Lark messages and no state rewrite.
+  {
+    const dir = join(root, 'transient-grace');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    const calls: CommandRequest[] = [];
+    let nowMs = 10_000;
+    const notifier = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      now: () => nowMs,
+      acceptsDefaultItem: () => false,
+      config: { enabled: true, target: { chatId: 'ops-chat' }, wakeFenceGraceMs: 60_000 },
+      commandRunner: async call => {
+        calls.push(call);
+        return { stdout: JSON.stringify({ data: { message_id: `wf-${calls.length}` } }) };
+      },
+    });
+    t.after(() => notifier.stop());
+    notifier.start();
+    await notifier.flush();
+    assert.equal(existsSync(join(dir, 'lark-notify.json')), false, 'idle drain must not write state');
+
+    store.enqueue([envelope('transient-wave', { subject: 'Transient alert' })], {
+      mailboxId: 'stream:tools-alert-prod',
+      wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath: '/ws/alert', terminalHandle: 'term_1' } },
+    });
+    const preview = store.check({ mailboxId: 'stream:tools-alert-prod', peek: true });
+    store.beginWakeDelivery('stream:tools-alert-prod', undefined, { deliveredSequence: preview.items[0].sequence });
+    store.parkWakeDelivery('stream:tools-alert-prod', 'Orca prompt turn not observed');
+    await notifier.flush();
+    assert.equal(calls.length, 0, 'must stay silent during grace window');
+
+    // Consumer confirms inside grace window (at +30s) -> fence auto-clears with zero Lark messages.
+    nowMs += 30_000;
+    store.check({ mailboxId: 'stream:tools-alert-prod' });
+    await notifier.flush();
+    nowMs += 60_000;
+    notifier.notifyWakeTargetChange();
+    await notifier.flush();
+    assert.equal(calls.length, 0, 'auto-unfenced transient wake fence must send 0 Lark messages');
+  }
+
+  // 2. Full lifecycle: in-flight suppression -> grace expiry -> actionable alert (even when acceptsDefaultItem=false)
+  //    -> restart dedup + steady-state mtime -> in-thread unfence reply + activeWakeFences cleanup -> recurring fence.
+  {
+    const dir = join(root, 'full-lifecycle');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    const calls: CommandRequest[] = [];
+    let nowMs = 100_000;
+    let inFlight = true;
+    const makeNotifier = () =>
+      new LarkMailboxNotifier({
+        store,
+        stateDir: dir,
+        localNodeId: 'local',
+        localMember: 'bob',
+        now: () => nowMs,
+        isWakeInFlight: id => id === 'stream:tools-alert-prod' && inFlight,
+        acceptsDefaultItem: () => false,
+        config: { enabled: true, target: { chatId: 'ops-chat' }, wakeFenceGraceMs: 60_000 },
+        commandRunner: async call => {
+          calls.push(call);
+          return { stdout: JSON.stringify({ data: { message_id: `wf-msg-${calls.length}` } }) };
+        },
+      });
+
+    store.enqueue([
+      envelope('wave-1', { subject: 'Oldest alert wave' }),
+      envelope('wave-2', { subject: 'Newer alert wave' }),
+    ], {
+      mailboxId: 'stream:tools-alert-prod',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        driverConfig: { workspacePath: '/ws/tools-alert-prod', terminalHandle: 'term_9befb3ea' },
+      },
+    });
+    store.parkWakeDelivery('stream:tools-alert-prod', 'Orca prompt turn not observed');
+
+    const notifier = makeNotifier();
+    t.after(() => notifier.stop());
+    notifier.start();
+    await notifier.flush();
+    // While in-flight, even advancing clock past graceMs must not alert.
+    nowMs += 120_000;
+    notifier.notifyWakeTargetChange();
+    await notifier.flush();
+    assert.equal(calls.length, 0, 'in-flight wake must suppress wake-fence alert');
+
+    // In-flight clears -> grace clock starts at current nowMs (220_000).
+    inFlight = false;
+    notifier.notifyWakeTargetChange();
+    await notifier.flush();
+    assert.equal(calls.length, 0, 'first observation after in-flight clears must wait grace window');
+
+    // Advance past graceMs -> actionable alert fires even though acceptsDefaultItem returned false.
+    nowMs += 60_000;
+    notifier.notifyWakeTargetChange();
+    await notifier.flush();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].args.includes('--reply-in-thread'), false);
+    const alertMarkdown = argument(calls[0], '--markdown');
+    assert.ok(alertMarkdown.includes('**[wake · fenced] stream:tools-alert-prod**'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('`orca-terminal`'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('/ws/tools-alert-prod'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('term_9befb3ea'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('Queued: `2`'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('Oldest alert wave'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('Orca prompt turn not observed'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('dealer queue status --mailbox stream:tools-alert-prod --json'), alertMarkdown);
+    assert.ok(alertMarkdown.includes('dealer queue unfence --mailbox stream:tools-alert-prod --json'), alertMarkdown);
+
+    const statePath = join(dir, 'lark-notify.json');
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.ok(persisted.activeWakeFences?.['stream:tools-alert-prod']);
+    const firstThreadId = persisted.activeWakeFences['stream:tools-alert-prod'].threadId;
+    const mtimeBeforeRestart = statSync(statePath).mtimeMs;
+
+    // Restart with same fence -> zero duplicates and steady-state drain does not rewrite lark-notify.json.
+    await notifier.stop();
+    const restarted = makeNotifier();
+    t.after(() => restarted.stop());
+    restarted.start();
+    await restarted.flush();
+    assert.equal(calls.length, 1, 'restarted notifier must deduplicate already-notified fence');
+    assert.equal(statSync(statePath).mtimeMs, mtimeBeforeRestart, 'steady-state drain must not rewrite lark-notify.json');
+
+    // Clear wake fence -> replies in-thread with [wake · unfenced] and deletes empty activeWakeFences.
+    store.clearWakeFence({ mailboxId: 'stream:tools-alert-prod' });
+    await restarted.flush();
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].args.includes('--reply-in-thread'));
+    assert.equal(argument(calls[1], '--message-id'), 'wf-msg-1');
+    assert.ok(argument(calls[1], '--markdown').includes('**[wake · unfenced] stream:tools-alert-prod**'));
+    const afterUnfence = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(Object.hasOwn(afterUnfence, 'activeWakeFences'), false, 'empty activeWakeFences must be omitted');
+
+    // Recurring fence with identical (bindingRevision, attemptCount, lastWakeError) re-notifies cleanly in a new thread.
+    nowMs += 5_000;
+    store.parkWakeDelivery('stream:tools-alert-prod', 'Orca prompt turn not observed');
+    await restarted.flush();
+    assert.equal(calls.length, 2);
+    nowMs += 60_000;
+    restarted.notifyWakeTargetChange();
+    await restarted.flush();
+    assert.equal(calls.length, 3, 'recurring fence after unfence must notify again');
+    assert.equal(calls[2].args.includes('--reply-in-thread'), false);
+    const afterRecur = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.notEqual(afterRecur.activeWakeFences['stream:tools-alert-prod'].threadId, firstThreadId);
+    await restarted.stop();
+  }
+
+  // 3. Filter flags: notifyWakeFences=false, excludeMailboxes, explicit mailboxes, and readState validation.
+  {
+    const dir = join(root, 'filters');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:a', 'err-a');
+    store.parkWakeDelivery('stream:b', 'err-b');
+
+    const disabledCalls: CommandRequest[] = [];
+    const disabled = new LarkMailboxNotifier({
+      store,
+      stateDir: join(dir, 'disabled'),
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'c' }, notifyWakeFences: false, wakeFenceGraceMs: 0 },
+      commandRunner: async call => { disabledCalls.push(call); return { stdout: '{"message_id":"x"}' }; },
+    });
+    t.after(() => disabled.stop());
+    disabled.start();
+    await disabled.flush();
+    assert.equal(disabledCalls.length, 0);
+
+    const excludedCalls: CommandRequest[] = [];
+    const excluded = new LarkMailboxNotifier({
+      store,
+      stateDir: join(dir, 'excluded'),
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'c' }, excludeMailboxes: ['stream:a'], wakeFenceGraceMs: 0 },
+      commandRunner: async call => { excludedCalls.push(call); return { stdout: '{"message_id":"y"}' }; },
+    });
+    t.after(() => excluded.stop());
+    excluded.start();
+    await excluded.flush();
+    assert.equal(excludedCalls.length, 1);
+    assert.ok(argument(excludedCalls[0], '--markdown').includes('stream:b'));
+
+    const badStatePath = join(dir, 'bad-state.json');
+    writeFileSync(badStatePath, JSON.stringify({
+      schema: 'the-dealer-lark-notify/v1',
+      cursorSequence: -1,
+      deliveredItems: {},
+      threadRoots: {},
+      activeWakeFences: { 'stream:a': { fenceKey: '', threadId: 't', notifiedAt: '2026-01-01T00:00:00.000Z' } },
+    }));
+    assert.throws(() => new LarkMailboxNotifier({
+      store, stateDir: dir, localNodeId: 'local', localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'c' }, statePath: badStatePath },
+    }), /Invalid Lark notifier state/);
+  }
+
+  // 4. persist() preserves activeWakeFences threadRoots across the 1,024 settled cap so later unfence replies in-thread.
+  {
+    const dir = join(root, 'prune-fence-roots');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:long-fence', 'stuck');
+    const targetKey = JSON.stringify(['', '', '--chat-id', 'prune-fence-chat']);
+    const fenceThreadId = 'wake-fence:stream:long-fence:1000';
+    const seededRoots: Record<string, Record<string, unknown>> = {
+      [fenceThreadId]: {
+        messageId: 'fence-root-msg',
+        targetKey,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    };
+    for (let i = 1; i <= 1030; i += 1) {
+      seededRoots[`settled-${i}`] = {
+        messageId: `settled-msg-${i}`,
+        targetKey,
+        updatedAt: new Date(Date.UTC(2026, 0, 2, 0, 0, i)).toISOString(),
+      };
+    }
+    const fenceKey = createHash('sha256').update(JSON.stringify([0, 1, 'stuck'])).digest('hex').slice(0, 16);
+    const statePath = join(dir, 'lark-notify.json');
+    writeFileSync(statePath, JSON.stringify({
+      schema: 'the-dealer-lark-notify/v1',
+      cursorSequence: -1,
+      deliveredItems: {},
+      threadRoots: seededRoots,
+      activeWakeFences: {
+        'stream:long-fence': { fenceKey, threadId: fenceThreadId, notifiedAt: '2026-01-01T00:00:00.000Z' },
+      },
+    }));
+
+    const calls: CommandRequest[] = [];
+    const notifier = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'prune-fence-chat' }, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls.push(call);
+        return { stdout: JSON.stringify({ data: { message_id: `prune-fence-${calls.length}` } }) };
+      },
+    });
+    t.after(() => notifier.stop());
+    notifier.start();
+    // Trigger persist() with a normal message while 1,030 settled roots exist.
+    store.enqueue([envelope('normal-trigger')]);
+    await notifier.flush();
+    const afterPrune = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(afterPrune.threadRoots[fenceThreadId]?.messageId, 'fence-root-msg', 'active wake-fence root must survive pruning');
+    assert.equal(afterPrune.threadRoots['settled-1'], undefined);
+
+    // Unfencing later still replies in-thread to fence-root-msg.
+    store.clearWakeFence({ mailboxId: 'stream:long-fence' });
+    await notifier.flush();
+    const unfenceCall = calls.at(-1)!;
+    assert.ok(unfenceCall.args.includes('--reply-in-thread'));
+    assert.equal(argument(unfenceCall, '--message-id'), 'fence-root-msg');
+    assert.ok(argument(unfenceCall, '--markdown').includes('**[wake · unfenced] stream:long-fence**'));
+  }
+
+  // 5. Real timer firing after short grace window and stop() timer cancellation.
+  {
+    const dir = join(root, 'real-timer');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    const calls: CommandRequest[] = [];
+    let notified!: () => void;
+    const waitNotified = new Promise<void>(resolve => { notified = resolve; });
+    const notifier = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'timer-chat' }, wakeFenceGraceMs: 30 },
+      commandRunner: async call => {
+        calls.push(call);
+        notified();
+        return { stdout: '{"message_id":"timer-msg"}' };
+      },
+    });
+    t.after(() => notifier.stop());
+    notifier.start();
+    store.parkWakeDelivery('stream:timer-test', 'delayed failure');
+    await notifier.flush();
+    assert.equal(calls.length, 0);
+    let timeoutHandle: ReturnType<typeof setTimeout>;
+    await Promise.race([
+      waitNotified,
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('Wake-fence grace timer never fired')), 2_000);
+      }),
+    ]);
+    clearTimeout(timeoutHandle!);
+    await notifier.flush();
+    assert.equal(calls.length, 1);
+    await notifier.stop();
+
+    // Verify stop() cancels pending wakeFenceTimer so no send fires afterward.
+    const stopCalls: CommandRequest[] = [];
+    const stopper = new LarkMailboxNotifier({
+      store,
+      stateDir: join(dir, 'stop-cancel'),
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'timer-chat' }, wakeFenceGraceMs: 40 },
+      commandRunner: async call => { stopCalls.push(call); return { stdout: '{"message_id":"should-not-send"}' }; },
+    });
+    stopper.start();
+    await stopper.flush();
+    await stopper.stop();
+    await new Promise(resolve => setTimeout(resolve, 70));
+    assert.equal(stopCalls.length, 0, 'stop() must cancel pending wake-fence grace timer');
+  }
+
+  // 6. Accepted wake-fence send followed by response loss / restart reuses the exact persisted idempotency key.
+  {
+    const dir = join(root, 'restart-idempotency');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:idempotent-fence', 'send timed out');
+    let nowMs = 500_000;
+    const keys: string[] = [];
+    let loseResponse = true;
+    const makeNotifier = () =>
+      new LarkMailboxNotifier({
+        store,
+        stateDir: dir,
+        localNodeId: 'local',
+        localMember: 'bob',
+        now: () => nowMs,
+        onError: () => {},
+        config: { enabled: true, target: { chatId: 'idem-chat' }, wakeFenceGraceMs: 60_000, retryBaseMs: 60_000 },
+        commandRunner: async call => {
+          keys.push(argument(call, '--idempotency-key'));
+          if (loseResponse) throw new Error('socket hang up after Lark accepted send');
+          return { stdout: JSON.stringify({ data: { message_id: 'idem-msg-1' } }) };
+        },
+      });
+
+    const first = makeNotifier();
+    t.after(() => first.stop());
+    first.start();
+    await first.flush();
+    assert.equal(keys.length, 0);
+    nowMs += 60_000;
+    first.notifyWakeTargetChange();
+    await first.flush();
+    assert.equal(keys.length, 1, 'initial send attempt must cross external boundary once grace elapses');
+    const reservedState = JSON.parse(readFileSync(join(dir, 'lark-notify.json'), 'utf8'));
+    assert.equal(reservedState.activeWakeFences['stream:idempotent-fence'].delivered, false);
+    await first.stop();
+
+    // Restart later with a completely different clock value -> MUST reuse the exact persisted idempotency key.
+    nowMs += 300_000;
+    loseResponse = false;
+    const restarted = makeNotifier();
+    t.after(() => restarted.stop());
+    restarted.start();
+    await restarted.flush();
+    assert.equal(keys.length, 2);
+    assert.equal(keys[1], keys[0], 'restarted notifier must reuse the persisted idempotency key after response loss');
+    const committedState = JSON.parse(readFileSync(join(dir, 'lark-notify.json'), 'utf8'));
+    assert.equal(committedState.activeWakeFences['stream:idempotent-fence'].delivered, undefined);
+    await restarted.stop();
+  }
+
+  // 7. Clear-and-refence with identical (bindingRevision, attemptCount, lastWakeError) while another Lark send
+  //    is in flight preserves BOTH the promised [wake · unfenced] reply and the recurring [wake · fenced] alert.
+  {
+    const dir = join(root, 'clear-and-refence-during-send');
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:flap', 'Orca prompt turn not observed');
+    const nowMs = 900_000;
+    const calls: CommandRequest[] = [];
+    let releaseBlocker: (() => void) | undefined;
+    let blockerEntered!: () => void;
+    const waitBlockerEntered = new Promise<void>(resolve => { blockerEntered = resolve; });
+
+    const notifier = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      now: () => nowMs,
+      config: { enabled: true, target: { chatId: 'flap-chat' }, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls.push(call);
+        if (argument(call, '--markdown').includes('blocker-mail')) {
+          blockerEntered();
+          await new Promise<void>(resolve => { releaseBlocker = resolve; });
+        }
+        return { stdout: JSON.stringify({ data: { message_id: `flap-msg-${calls.length}` } }) };
+      },
+    });
+    t.after(() => notifier.stop());
+    notifier.start();
+    await notifier.flush();
+    assert.equal(calls.length, 1);
+    assert.ok(argument(calls[0], '--markdown').includes('**[wake · fenced] stream:flap**'));
+
+    // Start an unrelated Lark send and hold it in flight.
+    store.enqueue([envelope('blocker-mail', { subject: 'blocker-mail' })]);
+    await waitBlockerEntered;
+
+    // While that send is awaited, clear the fence and immediately re-fence with the exact same error & binding.
+    store.clearWakeFence({ mailboxId: 'stream:flap' });
+    store.parkWakeDelivery('stream:flap', 'Orca prompt turn not observed');
+
+    releaseBlocker!();
+    await notifier.flush();
+
+    // Expect: [0] initial fenced alert, [1] blocker-mail, [2] in-thread unfence reply to [0], [3] new fenced root!
+    assert.equal(calls.length, 4, `expected 4 Lark calls, got ${calls.length}`);
+    assert.ok(calls[2].args.includes('--reply-in-thread'));
+    assert.equal(argument(calls[2], '--message-id'), 'flap-msg-1');
+    assert.ok(argument(calls[2], '--markdown').includes('**[wake · unfenced] stream:flap**'));
+    assert.equal(calls[3].args.includes('--reply-in-thread'), false);
+    assert.ok(argument(calls[3], '--markdown').includes('**[wake · fenced] stream:flap**'));
+    assert.notEqual(
+      argument(calls[3], '--idempotency-key'),
+      argument(calls[0], '--idempotency-key'),
+      'recurring episode even at identical timestamp must use a distinct idempotency key',
+    );
+  }
+
+  // 8. Replacing the notifier with excludeMailboxes or mailboxes:[] suppresses recovery unfence replies
+  //    for previously persisted activeWakeFences while cleaning up the stale state entry.
+  for (const replacementFilter of [
+    { label: 'excludeMailboxes', patch: { excludeMailboxes: ['stream:later-excluded'] } },
+    { label: 'empty-mailboxes', patch: { mailboxes: [] as string[] } },
+  ]) {
+    const dir = join(root, `filtered-unfence-${replacementFilter.label}`);
+    const store = new MailboxStore(join(dir, 'mailbox.json'));
+    t.after(() => store.close());
+    store.parkWakeDelivery('stream:later-excluded', 'stuck');
+    const calls1: CommandRequest[] = [];
+    const notifier1 = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'filter-chat' }, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls1.push(call);
+        return { stdout: '{"data":{"message_id":"orig-fence-root"}}' };
+      },
+    });
+    notifier1.start();
+    await notifier1.flush();
+    assert.equal(calls1.length, 1);
+    await notifier1.stop();
+
+    const calls2: CommandRequest[] = [];
+    const notifier2 = new LarkMailboxNotifier({
+      store,
+      stateDir: dir,
+      localNodeId: 'local',
+      localMember: 'bob',
+      config: { enabled: true, target: { chatId: 'filter-chat' }, ...replacementFilter.patch, wakeFenceGraceMs: 0 },
+      commandRunner: async call => {
+        calls2.push(call);
+        return { stdout: '{"data":{"message_id":"must-not-send"}}' };
+      },
+    });
+    t.after(() => notifier2.stop());
+    notifier2.start();
+    await notifier2.flush();
+    store.clearWakeFence({ mailboxId: 'stream:later-excluded' });
+    await notifier2.flush();
+    assert.equal(calls2.length, 0, `${replacementFilter.label} must suppress unfence reply after notifier replacement`);
+    const cleaned = JSON.parse(readFileSync(join(dir, 'lark-notify.json'), 'utf8'));
+    assert.equal(Object.hasOwn(cleaned, 'activeWakeFences'), false, 'filtered cleared fence entry must be cleaned up');
+  }
+});
+
+test('DealerNodeRuntime notifies Lark on wake-fence transitions after both flushMailbox and claim release', async t => {
+  const root = directory(t);
+  const larkCalls: CommandRequest[] = [];
+  let onLarkCall: (() => void) | undefined;
+  let failSend = true;
+  const waitNextLarkCall = () => {
+    let timer: ReturnType<typeof setTimeout>;
+    return Promise.race([
+      new Promise<void>(resolve => { onLarkCall = () => { clearTimeout(timer); resolve(); }; }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Expected Lark wake-fence notification never arrived')), 5_000);
+      }),
+    ]);
+  };
+
+  const runtime = await new DealerNodeRuntime({
+    stateDir: join(root, 'state'),
+    member: 'alice',
+    profile: 'personal-dev',
+    wakeupIdleCheck: async () => ({ idle: true }),
+    commandRunner: async call => {
+      if (call.command === 'lark-cli') {
+        larkCalls.push(call);
+        onLarkCall?.();
+        onLarkCall = undefined;
+        return { stdout: JSON.stringify({ data: { message_id: `rt-lark-${larkCalls.length}` } }) };
+      }
+      if (call.args[0] === 'terminal' && call.args[1] === 'send' && failSend) {
+        throw new Error('Orca prompt turn not observed');
+      }
+      return { stdout: '{"ok":true}' };
+    },
+    patch: {
+      gateMode: 'open',
+      larkNotify: { enabled: true, command: 'lark-cli', target: { chatId: 'rt-chat' }, wakeFenceGraceMs: 0 },
+    },
+  }).start();
+  t.after(() => runtime.stop());
+
+  // Path A: flushMailbox parks a wake fence while inFlight is held; onTransition('fenced') after
+  // inFlight.delete(id) triggers LarkMailboxNotifier immediately.
+  const firstAlert = waitNextLarkCall();
+  runtime.mailbox.enqueue([envelope('rt-flush-wave', { subject: 'Alert wave via flush' })], {
+    mailboxId: 'stream:rt-flush',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      driverConfig: { workspacePath: '/ws/rt-flush', terminalHandle: 'term_flush' },
+    },
+  });
+  await runtime.wakeups.flushMailbox('stream:rt-flush', { force: true });
+  await firstAlert;
+  await runtime.larkNotifier!.flush();
+  assert.equal(larkCalls.length, 1);
+  assert.ok(argument(larkCalls[0], '--markdown').includes('**[wake · fenced] stream:rt-flush**'));
+  assert.ok(argument(larkCalls[0], '--markdown').includes('Orca prompt turn not observed'));
+
+  failSend = false;
+  const unfenceReply = waitNextLarkCall();
+  runtime.mailbox.clearWakeFence({ mailboxId: 'stream:rt-flush' });
+  await unfenceReply;
+  await runtime.wakeups.waitUntilIdle();
+  await runtime.larkNotifier!.flush();
+  assert.equal(larkCalls.length, 2);
+  assert.ok(larkCalls[1].args.includes('--reply-in-thread'));
+  assert.equal(argument(larkCalls[1], '--message-id'), 'rt-lark-1');
+  assert.ok(argument(larkCalls[1], '--markdown').includes('**[wake · unfenced] stream:rt-flush**'));
+
+  // Path B: orca-spawn claim() suppresses during beginWakeDelivery/parkWakeDelivery, then
+  // claim.dispose() emits onTransition('fenced') and immediately wakes LarkMailboxNotifier.
+  runtime.mailbox.upsertWakeTarget('task:rt-claim', {
+    driver: 'orca-terminal',
+    driverConfig: { workspacePath: '/ws/rt-claim', terminalHandle: 'term_claim' },
+  });
+  const claim = runtime.wakeups.claim('task:rt-claim');
+  runtime.mailbox.beginWakeDelivery('task:rt-claim');
+  runtime.mailbox.parkWakeDelivery('task:rt-claim', 'Spawn send timed out');
+  await runtime.larkNotifier!.flush();
+  assert.equal(larkCalls.length, 2, 'active claim must suppress wake-fence notification');
+
+  const claimAlert = waitNextLarkCall();
+  claim.dispose();
+  await claimAlert;
+  await runtime.larkNotifier!.flush();
+  assert.equal(larkCalls.length, 3);
+  assert.ok(argument(larkCalls[2], '--markdown').includes('**[wake · fenced] task:rt-claim**'));
+  assert.ok(argument(larkCalls[2], '--markdown').includes('Spawn send timed out'));
 });

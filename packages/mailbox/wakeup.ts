@@ -7,6 +7,7 @@ import type { OutboxStore } from './outbox.ts';
 export interface SlotProbeResult {
   readonly busy: boolean;
   readonly ready: boolean;
+  readonly fenced?: boolean;
   readonly reason?: string;
 }
 
@@ -348,18 +349,32 @@ export class WakeupRedriveService {
     }
   }
 
+  /** Whether this process currently owns an in-flight wake delivery or active claim for the mailbox. */
+  isWakeInFlight(mailboxId: string): boolean {
+    const id = normalizeMailboxId(mailboxId);
+    return this.inFlight.has(id) || this.claims.has(id);
+  }
+
   async probeSlot(mailboxId: string, options: { outbox?: OutboxStore } = {}): Promise<SlotProbeResult> {
     const id = normalizeMailboxId(mailboxId);
     if (this.stopped) return { busy: false, ready: false, reason: 'Wakeup service stopped' };
-    if (this.inFlight.has(id) || this.claims.has(id)) {
+    if (this.isWakeInFlight(id)) {
       return { busy: true, ready: false, reason: 'wakeup_in_flight' };
     }
     const target = this.store.getWakeTarget(id) ?? this.inheritSlotTarget(id);
     const driver = target ? this.drivers.get(target.driver) : undefined;
     const sessionMailboxId = target ? driver?.sessionMailboxIdFor?.(target) : undefined;
+    if (sessionMailboxId && this.isWakeInFlight(sessionMailboxId)) {
+      return { busy: true, ready: false, reason: 'wakeup_in_flight' };
+    }
     const obligations = this.store.inspectSlotObligations(id, { sessionMailboxId, outbox: options.outbox });
     if (obligations.immediateBusyReason) {
-      return { busy: true, ready: false, reason: obligations.immediateBusyReason };
+      return {
+        busy: true,
+        ready: false,
+        ...(obligations.fenced ? { fenced: true } : {}),
+        reason: obligations.immediateBusyReason,
+      };
     }
     const { hasPendingWave } = obligations;
     if (!target || target.driver === 'passive') {

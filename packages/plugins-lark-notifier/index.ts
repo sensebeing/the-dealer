@@ -5,9 +5,11 @@ import { join } from 'node:path';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
 import type { Disposable, MessageEnvelope, PendingApprovalItem, SessionLinkResolution } from '../core-types/index.ts';
 import type { Plugin } from '../kernel/index.ts';
-import type { MailboxItem, MailboxStore } from '../mailbox/store.ts';
-import { findExecutable, checkedCommand, runCommand } from '../subprocess/index.ts';
+import type { MailboxItem, MailboxStore, WakeTargetState } from '../mailbox/store.ts';
+import { findExecutable, checkedCommand, runCommand, singleLine } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
+
+const DEFAULT_WAKE_FENCE_GRACE_MS = 60_000;
 
 declare module '../kernel/index.ts' {
   interface Services { larkNotifier: LarkMailboxNotifier; }
@@ -23,11 +25,20 @@ interface ThreadRootState {
   lastSessionUrl?: string;
 }
 
+interface ActiveWakeFenceState {
+  fenceKey: string;
+  threadId: string;
+  notifiedAt: string;
+  /** False while a pre-send reservation awaits confirmed external delivery; omitted once delivered. */
+  delivered?: boolean;
+}
+
 interface NotifyState {
   schema: 'the-dealer-lark-notify/v1';
   cursorSequence: number;
   deliveredItems: Record<string, { larkMessageId?: string; deliveredAt: string }>;
   threadRoots: Record<string, ThreadRootState>;
+  activeWakeFences?: Record<string, ActiveWakeFenceState>;
 }
 interface Target {
   flag: '--chat-id' | '--user-id';
@@ -44,6 +55,8 @@ export interface LarkMailboxNotifierOptions {
   defaultBoundMailboxes?: string[];
   acceptsDefaultItem?: (item: MailboxItem) => boolean;
   resolveSessionLink?: (mailboxId: string, itemSequence?: number) => SessionLinkResolution | undefined;
+  isWakeInFlight?: (mailboxId: string) => boolean;
+  now?: () => number;
   commandRunner?: CommandRunner;
   onError?: (error: unknown) => void;
 }
@@ -66,7 +79,15 @@ function readState(path: string): NotifyState {
         (root.itemSequence !== undefined && (!Number.isSafeInteger(root.itemSequence) || root.itemSequence < 0)) ||
         (root.awaitingSessionLink !== undefined && typeof root.awaitingSessionLink !== 'boolean') ||
         (root.lastSessionUrl !== undefined && !nonempty(root.lastSessionUrl))
-      )) {
+      ) ||
+      (state.activeWakeFences !== undefined && (
+        !record(state.activeWakeFences) ||
+        Object.entries(state.activeWakeFences).some(([mailboxId, fence]) =>
+          !isValidMailboxId(mailboxId) || !record(fence) ||
+          !nonempty(fence.fenceKey) || !nonempty(fence.threadId) || !nonempty(fence.notifiedAt) ||
+          (fence.delivered !== undefined && typeof fence.delivered !== 'boolean')
+        )
+      ))) {
     throw new Error('Invalid Lark notifier state');
   }
   return state as unknown as NotifyState;
@@ -91,7 +112,7 @@ export function readLarkConsumedSequence(stateDir: string, config?: LarkNotifyCo
 function prune<T>(
   entries: Record<string, T>,
   timestamp: (value: T) => string,
-  preserve?: (value: T) => boolean,
+  preserve?: (value: T, key: string) => boolean,
 ): Record<string, T> {
   const ordered = Object.entries(entries)
     .reverse()
@@ -99,8 +120,15 @@ function prune<T>(
   if (!preserve) return Object.fromEntries(ordered.slice(0, 1024));
   let settledKept = 0;
   return Object.fromEntries(
-    ordered.filter(([, value]) => preserve(value) || ++settledKept <= 1024),
+    ordered.filter(([key, value]) => preserve(value, key) || ++settledKept <= 1024),
   );
+}
+
+function wakeFenceKey(target: WakeTargetState): string {
+  return createHash('sha256')
+    .update(JSON.stringify([target.bindingRevision ?? 0, target.attemptCount, target.lastWakeError ?? '']))
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /** One serialized mirror consumer for mailbox arrivals, gate knocks, and outbound thread events. */
@@ -113,6 +141,9 @@ export class LarkMailboxNotifier {
   private wakeTargetSubscription?: Disposable;
   private active?: Promise<void>;
   private retry?: ReturnType<typeof setTimeout>;
+  private wakeFenceTimer?: ReturnType<typeof setTimeout>;
+  private readonly wakeFenceObservedAt = new Map<string, { fenceKey: string; observedAt: number }>();
+  private readonly clearedWakeFenceThreads = new Set<string>();
   private attempts = 0;
   private stopped = true;
   private dirty = false;
@@ -131,12 +162,19 @@ export class LarkMailboxNotifier {
   setDefaultBoundMailboxes(mailboxes: readonly string[]): void {
     this.boundMailboxes = [...mailboxes];
   }
+  notifyWakeTargetChange(mailboxId?: string, transition?: 'fenced' | 'unfenced'): void {
+    if (mailboxId !== undefined) {
+      this.observeWakeTargetEvent(mailboxId, transition);
+    } else {
+      this.kick();
+    }
+  }
   start(): void {
     if (!this.stopped || !this.options.config.enabled) return;
     this.stopped = false;
     this.controller = new AbortController();
     this.mailSubscription = this.options.store.onMail(() => this.kick());
-    this.wakeTargetSubscription = this.options.store.onWakeTarget(() => this.kick());
+    this.wakeTargetSubscription = this.options.store.onWakeTarget(mailboxId => this.observeWakeTargetEvent(mailboxId));
     this.kick();
   }
   async stop(): Promise<void> {
@@ -147,6 +185,9 @@ export class LarkMailboxNotifier {
     this.wakeTargetSubscription = undefined;
     if (this.retry) clearTimeout(this.retry);
     this.retry = undefined;
+    this.clearWakeFenceTimer();
+    this.wakeFenceObservedAt.clear();
+    this.clearedWakeFenceThreads.clear();
     this.controller.abort();
     await this.active;
   }
@@ -283,7 +324,201 @@ export class LarkMailboxNotifier {
         this.pendingOutbound.delete(envelope.id);
         if (this.dirty) break;
       }
+      if (this.dirty) continue;
+      await this.reconcileWakeFences();
     } while (this.dirty && !this.stopped);
+  }
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+  private clearWakeFenceTimer(): void {
+    if (this.wakeFenceTimer) {
+      clearTimeout(this.wakeFenceTimer);
+      this.wakeFenceTimer = undefined;
+    }
+  }
+  private observeWakeTargetEvent(mailboxId: string, transition?: 'fenced' | 'unfenced'): void {
+    if (this.stopped) return;
+    const isUnfenced = transition === 'unfenced' ||
+      (transition !== 'fenced' && this.options.store.getWakeTarget(mailboxId)?.deliveryInDoubt !== true);
+    if (isUnfenced) {
+      this.wakeFenceObservedAt.delete(mailboxId);
+      const active = this.state.activeWakeFences && Object.hasOwn(this.state.activeWakeFences, mailboxId)
+        ? this.state.activeWakeFences[mailboxId] : undefined;
+      if (active) this.clearedWakeFenceThreads.add(active.threadId);
+    }
+    this.kick();
+  }
+  private mintWakeFenceThreadId(mailboxId: string, observedAt: number, fenceKey: string): string {
+    const base = `wake-fence:${mailboxId}:${observedAt}`;
+    let candidate = base;
+    let suffix = 1;
+    while (
+      Object.hasOwn(this.state.threadRoots, candidate) ||
+      Object.hasOwn(this.state.deliveredItems, `wake-fence:${candidate}:${fenceKey}`) ||
+      Object.hasOwn(this.state.deliveredItems, `wake-unfence:${candidate}`)
+    ) {
+      candidate = `${base}:${suffix++}`;
+    }
+    return candidate;
+  }
+  private acceptsWakeFenceMailbox(mailboxId: string): boolean {
+    const config = this.options.config;
+    if (config.notifyWakeFences === false) return false;
+    if (config.mailboxes !== undefined && !config.mailboxes.includes(mailboxId)) return false;
+    return !config.excludeMailboxes?.includes(mailboxId);
+  }
+  private async reconcileWakeFences(): Promise<void> {
+    if (this.options.config.notifyWakeFences === false) {
+      this.clearWakeFenceTimer();
+      this.wakeFenceObservedAt.clear();
+      this.clearedWakeFenceThreads.clear();
+      return;
+    }
+    const targets = this.options.store.listWakeTargets();
+    const targetsByMailbox = new Map(targets.map(target => [target.mailboxId, target]));
+    const activeFences = this.state.activeWakeFences ? Object.entries(this.state.activeWakeFences) : [];
+    for (const [mailboxId, entry] of activeFences) {
+      if (this.stopped) return;
+      const current = targetsByMailbox.get(mailboxId);
+      const cleared = current?.deliveryInDoubt !== true || this.clearedWakeFenceThreads.has(entry.threadId);
+      if (!cleared) continue;
+      this.wakeFenceObservedAt.delete(mailboxId);
+      const next = structuredClone(this.state);
+      const key = `wake-unfence:${entry.threadId}`;
+      const shouldNotifyUnfence =
+        entry.delivered !== false &&
+        this.acceptsWakeFenceMailbox(mailboxId) &&
+        !Object.hasOwn(next.deliveredItems, key);
+      if (shouldNotifyUnfence) {
+        await this.deliver(next, key, entry.threadId, () => this.renderWakeUnfenced(mailboxId, current));
+      }
+      if (next.activeWakeFences) {
+        delete next.activeWakeFences[mailboxId];
+        if (Object.keys(next.activeWakeFences).length === 0) delete next.activeWakeFences;
+      }
+      this.persist(next);
+      this.state = next;
+      this.attempts = 0;
+      this.clearedWakeFenceThreads.delete(entry.threadId);
+      if (this.dirty) return;
+    }
+
+    const graceMs = this.options.config.wakeFenceGraceMs ?? DEFAULT_WAKE_FENCE_GRACE_MS;
+    const currentFencedIds = new Set<string>();
+    let earliestRemainingMs: number | undefined;
+    for (const target of targets) {
+      if (this.stopped) return;
+      const mailboxId = target.mailboxId;
+      if (target.deliveryInDoubt !== true) continue;
+      if (!this.acceptsWakeFenceMailbox(mailboxId)) continue;
+      if (this.options.isWakeInFlight?.(mailboxId) === true) continue;
+      const fenceKey = wakeFenceKey(target);
+      const existing = this.state.activeWakeFences && Object.hasOwn(this.state.activeWakeFences, mailboxId)
+        ? this.state.activeWakeFences[mailboxId] : undefined;
+      if (existing?.fenceKey === fenceKey && existing.delivered !== false) {
+        this.wakeFenceObservedAt.delete(mailboxId);
+        continue;
+      }
+      let threadId: string;
+      if (existing?.fenceKey === fenceKey && existing.delivered === false) {
+        // Reuse the durably persisted notification identity across retries and restarts.
+        threadId = existing.threadId;
+        this.wakeFenceObservedAt.delete(mailboxId);
+      } else {
+        currentFencedIds.add(mailboxId);
+        const now = this.now();
+        const prev = this.wakeFenceObservedAt.get(mailboxId);
+        const observedAt = prev?.fenceKey === fenceKey ? prev.observedAt : now;
+        if (prev?.fenceKey !== fenceKey) {
+          this.wakeFenceObservedAt.set(mailboxId, { fenceKey, observedAt });
+        }
+        const elapsedMs = Math.max(0, now - observedAt);
+        if (elapsedMs < graceMs) {
+          const remainingMs = graceMs - elapsedMs;
+          earliestRemainingMs = earliestRemainingMs === undefined ? remainingMs : Math.min(earliestRemainingMs, remainingMs);
+          continue;
+        }
+        // Persist a stable notification identity before crossing the external Lark boundary so
+        // response loss or post-send persistence failure reuses the exact idempotency key on restart.
+        threadId = this.mintWakeFenceThreadId(mailboxId, observedAt, fenceKey);
+        const reserved = structuredClone(this.state);
+        reserved.activeWakeFences = { ...(reserved.activeWakeFences ?? {}) };
+        Object.defineProperty(reserved.activeWakeFences, mailboxId, {
+          value: { fenceKey, threadId, notifiedAt: new Date(this.now()).toISOString(), delivered: false },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        this.persist(reserved);
+        this.state = reserved;
+        this.wakeFenceObservedAt.delete(mailboxId);
+        currentFencedIds.delete(mailboxId);
+      }
+      const key = `wake-fence:${threadId}:${fenceKey}`;
+      const next = structuredClone(this.state);
+      if (!Object.hasOwn(next.deliveredItems, key)) {
+        await this.deliver(next, key, threadId, () => this.renderWakeFenced(target));
+      }
+      const notifiedAt = new Date(this.now()).toISOString();
+      next.activeWakeFences = { ...(next.activeWakeFences ?? {}) };
+      Object.defineProperty(next.activeWakeFences, mailboxId, {
+        value: { fenceKey, threadId, notifiedAt },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      this.persist(next);
+      this.state = next;
+      this.attempts = 0;
+      if (this.dirty) return;
+    }
+
+    for (const mailboxId of this.wakeFenceObservedAt.keys()) {
+      if (!currentFencedIds.has(mailboxId)) this.wakeFenceObservedAt.delete(mailboxId);
+    }
+    this.clearWakeFenceTimer();
+    if (earliestRemainingMs !== undefined && !this.stopped) {
+      this.wakeFenceTimer = setTimeout(() => {
+        this.wakeFenceTimer = undefined;
+        this.kick();
+      }, Math.max(1, earliestRemainingMs));
+      this.wakeFenceTimer.unref();
+    }
+  }
+  private renderWakeFenced(target: WakeTargetState): string {
+    const { mailboxId, driver, driverConfig, lastWakeError } = target;
+    const workspacePath = nonempty(driverConfig?.workspacePath) ? driverConfig.workspacePath : undefined;
+    const terminalHandle = nonempty(driverConfig?.terminalHandle) ? driverConfig.terminalHandle : undefined;
+    const listed = this.options.store.list({ mailboxId });
+    const oldestQueued = listed.items.filter(item => item.status === 'queued').at(-1);
+    const lines = [
+      `**[wake · fenced] ${mailboxId}**`,
+      `- Driver: \`${driver}\``,
+    ];
+    if (workspacePath) lines.push(`- Workspace: \`${workspacePath}\``);
+    if (terminalHandle) lines.push(`- Terminal: \`${terminalHandle}\``);
+    if (listed.queuedCount > 0) {
+      const oldestSubject = oldestQueued?.envelope.subject ? ` (oldest: \`${singleLine(oldestQueued.envelope.subject)}\`)` : '';
+      lines.push(`- Queued: \`${listed.queuedCount}\`${oldestSubject}`);
+    } else if (listed.leasedCount > 0) {
+      lines.push(`- Queued: \`0\` (leased: \`${listed.leasedCount}\`)`);
+    } else {
+      lines.push(`- Queued: \`0\``);
+    }
+    if (nonempty(lastWakeError)) {
+      lines.push(`- Reason: ${singleLine(lastWakeError)}`);
+    }
+    lines.push(`- Inspect: \`dealer queue status --mailbox ${mailboxId} --json\``);
+    lines.push(`- Unfence: \`dealer queue unfence --mailbox ${mailboxId} --json\``);
+    return lines.join('\n');
+  }
+  private renderWakeUnfenced(mailboxId: string, target?: WakeTargetState): string {
+    const lines = [`**[wake · unfenced] ${mailboxId}**`];
+    if (target) {
+      lines.push(`- Driver: \`${target.driver}\` | Pending wake: \`${target.pendingWake}\``);
+    }
+    return lines.join('\n');
   }
   private async deliver(next: NotifyState, key: string, threadId: string, render: (followup: boolean) => string): Promise<void> {
     const target = await this.resolveTarget();
@@ -378,11 +613,17 @@ export class LarkMailboxNotifier {
     return markdown + this.attachments(envelope) + linkSuffix;
   }
   private persist(state: NotifyState): void {
+    if (state.activeWakeFences && Object.keys(state.activeWakeFences).length === 0) {
+      delete state.activeWakeFences;
+    }
+    const activeWakeFenceThreads = state.activeWakeFences
+      ? new Set(Object.values(state.activeWakeFences).map(fence => fence.threadId))
+      : undefined;
     state.deliveredItems = prune(state.deliveredItems, item => item.deliveredAt);
     state.threadRoots = prune(
       state.threadRoots,
       item => item.updatedAt,
-      item => item.awaitingSessionLink === true,
+      (item, key) => item.awaitingSessionLink === true || Boolean(activeWakeFenceThreads?.has(key)),
     );
     writeFileAtomically(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
   }
@@ -420,6 +661,8 @@ export interface LarkNotifyConfig {
   skipSelfMessages?: boolean;
   notifyGateApprovals?: boolean;
   mirrorOutboundThreads?: boolean;
+  notifyWakeFences?: boolean;
+  wakeFenceGraceMs?: number;
   statePath?: string;
   retryBaseMs?: number;
 }
@@ -427,15 +670,16 @@ export interface LarkNotifyConfig {
 export function validateLarkNotify(config: unknown): asserts config is LarkNotifyConfig {
   const strings = ['command', 'profile', 'statePath'];
   const arrays = ['mailboxes', 'excludeMailboxes', 'includeKinds', 'excludeKinds'];
-  const booleans = ['skipSelfMessages', 'notifyGateApprovals', 'mirrorOutboundThreads'];
-  const allowed = new Set(['enabled', 'as', 'target', 'retryBaseMs', ...booleans, ...strings, ...arrays]);
+  const booleans = ['skipSelfMessages', 'notifyGateApprovals', 'mirrorOutboundThreads', 'notifyWakeFences'];
+  const allowed = new Set(['enabled', 'as', 'target', 'retryBaseMs', 'wakeFenceGraceMs', ...booleans, ...strings, ...arrays]);
   if (!record(config) || typeof config.enabled !== 'boolean' ||
       Object.keys(config).some(key => !allowed.has(key)) ||
       strings.some(key => config[key] !== undefined && !nonempty(config[key])) ||
       arrays.some(key => config[key] !== undefined && (!Array.isArray(config[key]) || config[key].some((value: unknown) => !nonempty(value)))) ||
       (config.as !== undefined && !['bot', 'user'].includes(config.as)) ||
       booleans.some(key => config[key] !== undefined && typeof config[key] !== 'boolean') ||
-      (config.retryBaseMs !== undefined && (!Number.isSafeInteger(config.retryBaseMs) || config.retryBaseMs < 1))) {
+      (config.retryBaseMs !== undefined && (!Number.isSafeInteger(config.retryBaseMs) || config.retryBaseMs < 1)) ||
+      (config.wakeFenceGraceMs !== undefined && (!Number.isSafeInteger(config.wakeFenceGraceMs) || config.wakeFenceGraceMs < 0))) {
     throw new Error('Invalid larkNotify');
   }
   if (config.target !== undefined && (!record(config.target) ||
