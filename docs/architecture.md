@@ -746,6 +746,10 @@ new wave starts a fresh conversation even if the retiring tab is read-only. Defa
 `orca agent launch --agent <agent> --worktree <selector> --surface terminal --prompt <pointer> --json`,
 validating `result.outcome.kind === 'terminal'`, a non-empty `result.outcome.handle`, and a confirmed
 `result.prompt.outcome` (`handed-to-terminal` or `journaled`) without falling back to `terminal create`.
+Native launches use a launch fence (omitting `pendingDelivery`) so a consumer batch `check()`/`ack()`
+cannot clear an unresolved terminal creation before its handle, rotation retirement, and session pin commit,
+and rotation settlement subtracts only the launch snapshot's retiring wave count so acknowledgements
+committed while the launch receipt was pending are preserved.
 Custom `interactiveCommand` / `resumeCommand` configurations and `sessionId` continuations retain the
 `terminal create --command` + `waitFreshOrcaTabIdle` + `terminal send --wait-submit 15` path, and live
 terminal reuse continues using `terminal send --enter --wait-submit 15` with composer/draft protection.

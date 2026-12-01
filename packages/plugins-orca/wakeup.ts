@@ -241,13 +241,16 @@ function orcaWakeTargetPatch(patch: Partial<OrcaWakeTarget>): Partial<WakeTarget
 export function buildLaunchedOrcaWakeTargetPatch(
   _mailboxId: string,
   current: WakeTargetState,
-  options: { handle: string; resetCompletedWaves?: boolean },
+  options: { handle: string; resetCompletedWaves?: boolean; retiredCompletedWaves?: number },
 ): Partial<WakeTargetState> {
   const binding = readOrcaDriverConfig(current);
+  const completedWaves = options.resetCompletedWaves
+    ? Math.max(0, current.completedWaves - (options.retiredCompletedWaves ?? current.completedWaves))
+    : undefined;
   return orcaWakeTargetPatch({
     terminalHandle: options.handle, paneKey: undefined,
     ...(options.resetCompletedWaves ? {
-      completedWaves: 0, sessionId: undefined,
+      completedWaves, sessionId: undefined,
       retiredSessionId: binding.sessionId ?? binding.configuredSessionId ?? binding.retiredSessionId,
       // Rotation commits the replacement and the tab it replaces together, so a failed close can be
       // retried from durable state instead of leaking a second live terminal into the slot.
@@ -638,12 +641,13 @@ export async function launchAndDeliverFencedOrcaAgent(
 > {
   const now = options.now ?? Date.now();
   const expectedRevision = options.expectedRevision ?? store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
-  const fenced = store.beginWakeDelivery(mailboxId, expectedRevision, {
-    deliveredSequence: options.deliveredSequence,
-  });
+  // Launch fence omits deliveredSequence so a consumer batch claim/ack cannot auto-clear an
+  // unresolved terminal creation before its handle, rotation retirement, and session pin commit.
+  const fenced = store.beginWakeDelivery(mailboxId, expectedRevision);
   if (!fenced) {
     return { committed: false, reason: 'Wake launch superseded by a newer binding' };
   }
+  const retiredCompletedWaves = fenced.completedWaves;
   options.onDeliveryBegun?.();
   let launched: { handle: string; raw: unknown };
   try {
@@ -664,7 +668,7 @@ export async function launchAndDeliverFencedOrcaAgent(
       return {
         committed: false,
         reason: current?.bindingRevision === expectedRevision
-          ? 'Wake delivery already confirmed by consumer'
+          ? 'Wake fence already cleared'
           : 'Wake launch superseded by a newer binding',
       };
     }
@@ -685,6 +689,7 @@ export async function launchAndDeliverFencedOrcaAgent(
       buildLaunchedOrcaWakeTargetPatch(mailboxId, lockedCurrent, {
         handle: launched.handle,
         resetCompletedWaves: options.resetCompletedWaves,
+        retiredCompletedWaves,
       }),
     pinnedSession,
     expectedRevision,

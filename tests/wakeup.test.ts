@@ -8184,7 +8184,192 @@ test('launchOrcaAgentWithPrompt refusal defers cleanly while unconfirmed prompt 
     } else {
       assert.equal(target.deliveryInDoubt, true);
       assert.equal(target.pendingWake, false);
-      assert.ok(target.pendingDelivery, 'unconfirmed native launch retains pendingDelivery witness for consumer reconciliation');
+      assert.equal(
+        target.pendingDelivery,
+        undefined,
+        'unconfirmed native launch uses a launch fence without pendingDelivery so batch claims cannot clear it',
+      );
     }
   }
+});
+
+test('unresolved native agent launch stays fenced across consumer check/ack and store restart', async t => {
+  const root = directory(t);
+  const store = new MailboxStore(join(root, 'mailbox.json'));
+  const { runner: baseRunner, state } = fakeOrcaWorkspace(root, [
+    { handle: 'term-old', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ' },
+  ]);
+  let launchStarted!: () => void;
+  const started = new Promise<void>(resolve => {
+    launchStarted = resolve;
+  });
+  let releaseLaunch!: (result: { stdout: string; exitCode?: number }) => void;
+  const launchGate = new Promise<{ stdout: string; exitCode?: number }>(resolve => {
+    releaseLaunch = resolve;
+  });
+  let launchCalls = 0;
+  const runner: CommandRunner = async request => {
+    if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+      launchCalls += 1;
+      state.calls.push(request);
+      launchStarted();
+      return launchGate;
+    }
+    return baseRunner(request);
+  };
+  const service = new WakeupRedriveService({
+    store,
+    flushIntervalMs: 100_000,
+    drivers: createTestWakeupDrivers({ commandRunner: runner }),
+  });
+  t.after(() => service.stop());
+  const mailboxId = 'stream:launch-fence';
+
+  store.upsertWakeTarget(mailboxId, {
+    driver: 'orca-terminal',
+    coalesceMs: 0,
+    rotateAfterWaves: 1,
+    completedWaves: 1,
+    driverConfig: { workspacePath: root, terminalHandle: 'term-old', agent: 'antigravity' },
+  });
+  store.enqueue([alert('wave-2')], { mailboxId });
+
+  const flushPromise = service.flushMailbox(mailboxId, { force: true });
+  await started;
+
+  // Consumer claims and acks the queued batch while the native launch receipt is still pending.
+  const inflightTarget = store.getWakeTarget(mailboxId)!;
+  assert.equal(inflightTarget.deliveryInDoubt, true);
+  assert.equal(inflightTarget.pendingDelivery, undefined);
+  const lease = store.check({ mailboxId });
+  assert.equal(lease.items.length, 1);
+  store.ack(lease.deliveryId!, mailboxId);
+
+  const afterConsumerAck = store.getWakeTarget(mailboxId)!;
+  assert.equal(afterConsumerAck.deliveryInDoubt, true, 'consumer batch check/ack must not clear an unresolved launch fence');
+  assert.equal(afterConsumerAck.pendingDelivery, undefined);
+  assert.equal(afterConsumerAck.driverConfig?.terminalHandle, 'term-old');
+
+  // Native launch receipt is lost/malformed (uncertain outcome with operationId).
+  releaseLaunch({
+    exitCode: 1,
+    stdout: JSON.stringify({ ok: false, error: { code: 'reply_lost', data: { operationId: 'op-lost-1' } } }),
+  });
+  const flushed = await flushPromise;
+  assert.equal(flushed.woke, false);
+
+  const parked = store.getWakeTarget(mailboxId)!;
+  assert.equal(parked.deliveryInDoubt, true);
+  assert.equal(parked.pendingDelivery, undefined);
+  assert.equal(parked.pendingWake, false);
+  assert.equal(parked.driverConfig?.terminalHandle, 'term-old');
+  assert.equal(store.getWakeTarget('terminal:term-new-1'), undefined);
+
+  // Simulated daemon restart must preserve the unresolved launch fence and block subsequent launches.
+  const restartedStore = new MailboxStore(store.path);
+  const restartedTarget = restartedStore.getWakeTarget(mailboxId)!;
+  assert.equal(restartedTarget.deliveryInDoubt, true);
+  assert.equal(restartedTarget.pendingDelivery, undefined);
+  assert.equal(restartedTarget.pendingWake, false);
+
+  const restartedService = new WakeupRedriveService({
+    store: restartedStore,
+    flushIntervalMs: 100_000,
+    drivers: createTestWakeupDrivers({ commandRunner: runner }),
+  });
+  t.after(() => restartedService.stop());
+  restartedStore.enqueue([alert('wave-3')], { mailboxId });
+  const afterRestartFlush = await restartedService.flushMailbox(mailboxId, { force: true });
+  assert.equal(afterRestartFlush.woke, false);
+  assert.equal(launchCalls, 1, 'subsequent mail after restart must not launch a duplicate tab while launch fence is unresolved');
+});
+
+test('delayed native agent launch receipt preserves post-launch ack and still rotates on the next wave', async t => {
+  const root = directory(t);
+  const store = new MailboxStore(join(root, 'mailbox.json'));
+  const { runner: baseRunner, state } = fakeOrcaWorkspace(root, [
+    { handle: 'term-old', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ' },
+  ]);
+  let firstLaunchStarted!: () => void;
+  const started = new Promise<void>(resolve => {
+    firstLaunchStarted = resolve;
+  });
+  let releaseFirstLaunch!: () => void;
+  const firstLaunchGate = new Promise<void>(resolve => {
+    releaseFirstLaunch = resolve;
+  });
+  let firstLaunchSeen = false;
+  let retiredHandleAtClose: string | undefined;
+  let terminalHandleAtClose: string | undefined;
+  let completedWavesAtClose: number | undefined;
+  const mailboxId = 'stream:delayed-rotate';
+
+  const runner: CommandRunner = async request => {
+    if (request.args[0] === 'agent' && request.args[1] === 'launch' && !firstLaunchSeen) {
+      firstLaunchSeen = true;
+      firstLaunchStarted();
+      await firstLaunchGate;
+      return baseRunner(request);
+    }
+    if (request.args[0] === 'terminal' && request.args[1] === 'close' && retiredHandleAtClose === undefined) {
+      const targetAtClose = store.getWakeTarget(mailboxId)!;
+      retiredHandleAtClose = targetAtClose.driverConfig?.retiredTerminalHandle as string | undefined;
+      terminalHandleAtClose = targetAtClose.driverConfig?.terminalHandle as string | undefined;
+      completedWavesAtClose = targetAtClose.completedWaves;
+    }
+    return baseRunner(request);
+  };
+  const service = new WakeupRedriveService({
+    store,
+    flushIntervalMs: 100_000,
+    drivers: createTestWakeupDrivers({ commandRunner: runner }),
+  });
+  t.after(() => service.stop());
+
+  store.upsertWakeTarget(mailboxId, {
+    driver: 'orca-terminal',
+    coalesceMs: 0,
+    rotateAfterWaves: 1,
+    completedWaves: 1,
+    driverConfig: { workspacePath: root, terminalHandle: 'term-old', agent: 'antigravity' },
+  });
+  const wave2Message = alert('wave-2');
+  store.enqueue([wave2Message], { mailboxId });
+
+  const firstRotatePromise = service.flushMailbox(mailboxId, { force: true });
+  await started;
+
+  // Fast consumer in the newly launched tab claims and acknowledges wave-2 before launch RPC returns.
+  const lease = store.check({ mailboxId });
+  assert.equal(lease.items.length, 1);
+  store.ack(lease.deliveryId!, mailboxId);
+  assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, true);
+  assert.equal(store.getWakeTarget(mailboxId)?.completedWaves, 2);
+
+  releaseFirstLaunch();
+  const firstRotated = await firstRotatePromise;
+  assert.equal(firstRotated.woke, true, firstRotated.reason);
+  assert.equal(firstRotated.rotated, true);
+
+  // Rotation settlement committed handle, retirement, session pinning, and preserved the post-launch ack.
+  assert.equal(terminalHandleAtClose, 'term-new-1');
+  assert.equal(retiredHandleAtClose, 'term-old');
+  assert.equal(completedWavesAtClose, 1);
+
+  const settled = store.getWakeTarget(mailboxId)!;
+  assert.equal(settled.driverConfig?.terminalHandle, 'term-new-1');
+  assert.equal(settled.driverConfig?.retiredTerminalHandle, undefined);
+  assert.equal(settled.completedWaves, 1, 'post-launch ack must be preserved instead of reset to 0');
+  assert.equal(settled.deliveryInDoubt, undefined);
+  assert.equal(store.getWakeTarget('terminal:term-new-1')?.driverConfig?.terminalHandle, 'term-new-1');
+
+  // Next queued wave must rotate again instead of reusing term-new-1.
+  store.enqueue([alert('wave-3')], { mailboxId });
+  const secondRotated = await service.flushMailbox(mailboxId, { force: true });
+  assert.equal(secondRotated.woke, true, secondRotated.reason);
+  assert.equal(secondRotated.rotated, true);
+  assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, 'term-new-2');
+  assert.equal(store.getWakeTarget(mailboxId)?.completedWaves, 0);
+  assert.equal(agentLaunches(state.calls).length, 2);
+  assert.equal(terminalSends(state.calls).length, 0);
 });
