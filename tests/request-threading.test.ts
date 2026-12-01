@@ -225,17 +225,18 @@ test('default Antigravity launcher invokes native agy and never the retired Magp
   assert.equal(defaultAntigravityLaunchCommand(), 'agy --dangerously-skip-permissions');
 });
 
-test('spawned terminals wait for idle before a prefixed pointer is injected', async t => {
+test('spawned terminals with custom command wait for idle before a prefixed pointer is injected', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   let idleCalls = 0;
   const calls: CommandRequest[] = [];
   let spawned = false;
+  const customCmd = 'agy --model custom';
   const runner: CommandRunner = async call => {
     calls.push(call);
     if (call.args[1] === 'list') return { stdout: JSON.stringify({ ok: true, result: { terminals: spawned ? [{ handle: 'new', connected: true, writable: true }] : [] } }) };
     if (call.args[0] === 'terminal' && call.args[1] === 'create') {
-      assert.deepEqual(call.args, ['terminal', 'create', '--worktree', `path:${call.cwd}`, '--command', defaultAntigravityLaunchCommand(), '--json']);
+      assert.deepEqual(call.args, ['terminal', 'create', '--worktree', `path:${call.cwd}`, '--command', customCmd, '--json']);
       spawned = true;
       return { stdout: JSON.stringify({ ok: true, result: { handle: 'new' } }) };
     }
@@ -255,7 +256,7 @@ test('spawned terminals wait for idle before a prefixed pointer is injected', as
     wakeTarget: {
       driver: 'orca-terminal',
       wakeupPrefix: 'Read guide\nthen handle',
-      driverConfig: { workspacePath: '/fixed' },
+      driverConfig: { workspacePath: '/fixed', interactiveCommand: customCmd },
     },
   });
   const first = await service.flushMailbox('stream:fixed');
@@ -407,25 +408,30 @@ test('control frames cannot override inbox using an explicit spawn executor', as
   assert.deepEqual(item.envelope.payload.localAttachments, []);
 });
 
-test('native bootstrap stores canonical path and blocks newborn TUI until authoritative idle', async t => {
+test('native bootstrap stores canonical path and launches natively with initial prompt', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const path = join(root, 'canonical');
   const calls: CommandRequest[] = [];
   let spawned = false;
-  let ready = false;
   const runner: CommandRunner = async call => {
     calls.push(call);
     if (call.args[0] === 'worktree' && call.args[1] === 'list') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }) };
     if (call.args[0] === 'worktree' && call.args[1] === 'create') return { stdout: JSON.stringify({ ok: true, result: { path } }) };
     if (call.args[1] === 'ps') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [{ path, worktreeId: 'fixed', agents: [], unverifiableTerminalCount: 0 }] } }) };
     if (call.args[1] === 'list') return { stdout: JSON.stringify({ ok: true, result: { terminals: spawned ? [{ handle: 'term', connected: true, writable: true }] : [] } }) };
-    if (call.args[0] === 'terminal' && call.args[1] === 'create') {
-      assert.deepEqual(call.args, ['terminal', 'create', '--worktree', `path:${call.cwd}`, '--command', defaultAntigravityLaunchCommand(), '--json']);
+    if (call.args[0] === 'agent' && call.args[1] === 'launch') {
       spawned = true;
-      return { stdout: '{"ok":true,"result":{"handle":"term"}}' };
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle: 'term' },
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+          },
+        }),
+      };
     }
-    if (call.args[1] === 'wait') return { stdout: JSON.stringify({ ok: ready }) };
     return { stdout: '{"ok":true}' };
   };
   const service = new WakeupRedriveService({ store, flushIntervalMs: 60000, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
@@ -436,13 +442,17 @@ test('native bootstrap stores canonical path and blocks newborn TUI until author
       driverConfig: { workspacePath: join(root, 'desired'), repoRoot: root, autoCreateWorkspace: true },
     },
   });
-  await service.flushMailbox('default');
+  const flushed = await service.flushMailbox('default');
+  assert.equal(flushed.woke, true, flushed.reason);
   assert.equal(store.getWakeTarget('default')?.driverConfig?.workspacePath, path);
-  assert.ok(calls.some(call => call.args.includes('25000')));
-  assert.equal(calls.some(call => call.args[1] === 'send'), false);
-  ready = true;
-  await service.flushMailbox('default', { force: true });
-  assert.equal(calls.filter(call => call.args[1] === 'send').length, 1);
+  assert.equal(store.getWakeTarget('default')?.driverConfig?.terminalHandle, 'term');
+  const launch = calls.find(call => call.args[0] === 'agent' && call.args[1] === 'launch')!;
+  assert.ok(launch);
+  assert.equal(argument(launch, '--agent'), 'antigravity');
+  assert.equal(argument(launch, '--surface'), 'terminal');
+  assert.match(argument(launch, '--prompt'), /You have 1 Dealer message\(s\) in default/);
+  assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
+  assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'send'), false);
 });
 
 test('Lark filtering honors explicit empty mailboxes, kinds, self and notification overrides', async t => {

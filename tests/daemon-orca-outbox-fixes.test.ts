@@ -346,6 +346,17 @@ test('buildOrcaWorktreeSelector and Orca operations use id:<worktreeId> across l
     if (cmd === 'worktree create') {
       return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: 'wt-spawn-42' } } }) };
     }
+    if (cmd === 'agent launch') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle: 'term-spawn-42' },
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+          },
+        }),
+      };
+    }
     if (cmd === 'terminal create') {
       return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-spawn-42' } } }) };
     }
@@ -374,9 +385,11 @@ test('buildOrcaWorktreeSelector and Orca operations use id:<worktreeId> across l
   await executor.execute([env], { networkId: 'team', localNodeId: sender.nodeId }, {});
   const target = store.getWakeTarget('task:spawn-wt-id');
   assert.equal(target?.driverConfig?.worktreeId, 'wt-spawn-42');
-  assert.ok(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create' && c.args.includes('id:wt-spawn-42')));
+  assert.equal(target?.driverConfig?.terminalHandle, 'term-spawn-42');
+  assert.ok(spawnCalls.some(c => c.args[0] === 'agent' && c.args[1] === 'launch' && c.args.includes('id:wt-spawn-42')));
   assert.ok(spawnCalls.some(c => c.args[0] === 'worktree' && c.args[1] === 'set' && c.args.includes('id:wt-spawn-42')));
-  assert.ok(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'list' && c.args.includes('id:wt-spawn-42')));
+  assert.equal(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
+  assert.equal(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'send'), false);
 });
 
 test('Orca advisory probe cache isolates distinct worktreeIds sharing one path', async t => {
@@ -511,7 +524,7 @@ test('Orca terminal create selector_ambiguous clears launch fence and disarms wi
     if (cmd === 'terminal list') {
       return { stdout: JSON.stringify({ ok: true, result: { terminals: [] } }) };
     }
-    if (cmd === 'terminal create') {
+    if (cmd === 'agent launch' || cmd === 'terminal create') {
       throw Object.assign(new Error(`orca exited 1: ${ambiguousJson}`), {
         stdout: ambiguousJson,
         stderr: '',
@@ -1574,6 +1587,20 @@ test('standing worktree Git sync blocks when an idle selected worktreeId shares 
         };
       }
       return { stdout: JSON.stringify({ ok: true, result: { terminals: selectedTerminals } }) };
+    }
+    if (cmd === 'agent launch') {
+      created += 1;
+      const handle = `term-rot-${created}`;
+      selectedTerminals.push({ handle, connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: handle, leafId: 'root' });
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle },
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+          },
+        }),
+      };
     }
     if (cmd === 'terminal create') {
       created += 1;

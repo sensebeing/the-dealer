@@ -562,6 +562,17 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     if (request.args[0] === 'worktree' && request.args[1] === 'create') {
       return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: dir } } }) };
     }
+    if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle: 'term-agy' },
+            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+          },
+        }),
+      };
+    }
     if (request.args[0] === 'terminal' && request.args[1] === 'create') {
       return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-agy' } } }) };
     }
@@ -591,25 +602,17 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
   );
   assert.deepEqual(commandNames(), [
     'worktree create',
-    'terminal create',
+    'agent launch',
     'worktree set',
-    'terminal wait',
-    'worktree ps',
-    'terminal list',
-    'terminal wait',
-    'terminal send',
   ]);
-  assert.equal(flagValue(requests[1].args, '--command'), 'agy --dangerously-skip-permissions');
-  assert.equal(flagValue(requests[2].args, '--comment'), 'dealer: antigravity');
-  assert.equal(flagValue(requests[3].args, '--timeout-ms'), '25000');
-  assert.equal(flagValue(requests[7].args, '--terminal'), 'term-agy');
+  assert.equal(flagValue(requests[1].args, '--agent'), 'antigravity');
+  assert.equal(flagValue(requests[1].args, '--surface'), 'terminal');
   assert.equal(
-    flagValue(requests[7].args, '--text'),
+    flagValue(requests[1].args, '--prompt'),
     buildTaskPreamble(`task:${first.id}`, first.id, undefined, first.body || first.subject),
   );
-  assert.ok(flagValue(requests[7].args, '--text').startsWith('Details — Dealer Task dispatched to mailbox '));
-  assert.ok(requests[7].args.includes('--enter'));
-  assert.equal(flagValue(requests[7].args, '--wait-submit'), '15');
+  assert.ok(flagValue(requests[1].args, '--prompt').startsWith('Details — Dealer Task dispatched to mailbox '));
+  assert.equal(flagValue(requests[2].args, '--comment'), 'dealer: antigravity');
   const trusted = JSON.parse(await readFile(settingsPath, 'utf8')).trustedWorkspaces;
   assert.ok(trusted.includes(dir));
 
@@ -630,7 +633,7 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     { agySettingsPath: untrustedSettings },
   );
   assert.equal(existsSync(untrustedSettings), false);
-  assert.deepEqual(commandNames(), ['worktree create', 'terminal create', 'terminal wait']);
+  assert.deepEqual(commandNames(), ['worktree create', 'agent launch']);
 
   requests.length = 0;
   await executor.execute([envelope({ payload: {} })], context, {});
