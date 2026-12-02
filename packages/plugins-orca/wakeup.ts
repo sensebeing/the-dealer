@@ -29,7 +29,7 @@ import {
   tryFastForwardCleanWorktree,
 } from './workspace.ts';
 import { orcaMutationRunner } from './inventories.ts';
-import type { OrcaIdleResult, SupportedOrcaAgent } from './workspace.ts';
+import type { OrcaAgentLaunchResult, OrcaIdleResult, SupportedOrcaAgent } from './workspace.ts';
 import { buildOrcaAgentLaunchCommand, isOrcaLaunchConfigCompatible } from './workspace.ts';
 import { checkedCommand, CommandNotStartedError, isCommandNotFoundError, runCommand } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
@@ -615,8 +615,11 @@ export async function launchFencedOrcaWorkspaceTerminal(
 
 /**
  * Single atomic fence boundary for native `orca agent launch --surface terminal --prompt`.
- * Launches a fresh agent tab and delivers its initial wakeup pointer in one call, committing the
- * new handle, rotation state, and session pinning atomically via `completeWakeDelivery`.
+ * Launches a fresh agent tab and attempts to deliver its initial wakeup pointer in one call:
+ * confirmed prompt delivery settles atomically via `completeWakeDelivery`, while an explicit
+ * `not-delivered` receipt with a valid terminal handle half-commits the handle via
+ * `commitWakeLaunch` (clearing the launch fence and retaining `pendingWake: true`) so the
+ * caller can hand off to idle-wait + `orca terminal send` / redrive on that same terminal.
  */
 export async function launchAndDeliverFencedOrcaAgent(
   store: MailboxStore,
@@ -637,7 +640,7 @@ export async function launchAndDeliverFencedOrcaAgent(
   },
 ): Promise<
   | { committed: false; reason: string }
-  | { committed: true; handle: string; raw: unknown; target: OrcaWakeTarget }
+  | { committed: true; promptDelivered: boolean; handle: string; raw: unknown; target: OrcaWakeTarget }
 > {
   const now = options.now ?? Date.now();
   const expectedRevision = options.expectedRevision ?? store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
@@ -649,7 +652,7 @@ export async function launchAndDeliverFencedOrcaAgent(
   }
   const retiredCompletedWaves = fenced.completedWaves;
   options.onDeliveryBegun?.();
-  let launched: { handle: string; raw: unknown };
+  let launched: OrcaAgentLaunchResult;
   try {
     launched = await launchOrcaAgentWithPrompt(
       runner,
@@ -681,6 +684,24 @@ export async function launchAndDeliverFencedOrcaAgent(
     }
     throw new SettledWakeLaunchError(error instanceof Error ? error.message : String(error), { cause: error });
   }
+  if (!launched.promptDelivered) {
+    const settled = store.commitWakeLaunch(mailboxId, expectedRevision, lockedCurrent =>
+      buildLaunchedOrcaWakeTargetPatch(mailboxId, lockedCurrent, {
+        handle: launched.handle,
+        resetCompletedWaves: options.resetCompletedWaves,
+        retiredCompletedWaves,
+      }));
+    if (!settled.committed) {
+      return { committed: false, reason: 'Wake launch superseded by a newer binding' };
+    }
+    return {
+      committed: true,
+      promptDelivered: false,
+      handle: launched.handle,
+      raw: launched.raw,
+      target: readOrcaWakeTarget(settled.target),
+    };
+  }
   const pinnedSession = pinnedOrcaDeliverySession(readOrcaWakeTarget(fenced), launched.handle);
   const completed = store.completeWakeDelivery(
     mailboxId,
@@ -699,6 +720,7 @@ export async function launchAndDeliverFencedOrcaAgent(
   }
   return {
     committed: true,
+    promptDelivered: true,
     handle: launched.handle,
     raw: launched.raw,
     target: readOrcaWakeTarget(completed),
@@ -1071,7 +1093,7 @@ class OrcaWakeDelivery {
       }
       return await this.deliver(mailboxId, target, preview, {
         plan: idle.plan, dedicatedTab, excludedHandles, signal: context.signal,
-        onDeliveryBegun: () => { deliveryBegun = true; },
+        setDeliveryBegun: (begun: boolean) => { deliveryBegun = begun; },
       }, revision => { activeRevision = revision; });
     } catch (error) {
       if (error instanceof SettledWakeLaunchError) throw error;
@@ -1385,7 +1407,7 @@ class OrcaWakeDelivery {
       dedicatedTab: boolean;
       excludedHandles: ReadonlySet<string>;
       signal?: AbortSignal;
-      onDeliveryBegun: () => void;
+      setDeliveryBegun: (begun: boolean) => void;
     },
     setActiveRevision: (revision: number) => void,
   ): Promise<WakeupDriverOutcome> {
@@ -1433,7 +1455,7 @@ class OrcaWakeDelivery {
     const deliverViaNativeLaunch = async (
       workspacePath: string,
       resetCompletedWaves: boolean,
-    ): Promise<WakeupDriverOutcome> => {
+    ): Promise<WakeupDriverOutcome | undefined> => {
       const pointer = buildWakeupPointer(
         mailboxId,
         resetCompletedWaves ? { ...target, completedWaves: 0 } : target,
@@ -1455,7 +1477,7 @@ class OrcaWakeDelivery {
         resetCompletedWaves,
         signal: options.signal,
         now: this.now(),
-        onDeliveryBegun: options.onDeliveryBegun,
+        onDeliveryBegun: () => options.setDeliveryBegun(true),
       });
       if (!launched.committed) {
         return { kind: 'noop', reason: launched.reason };
@@ -1465,6 +1487,26 @@ class OrcaWakeDelivery {
       activeRevision = target.bindingRevision ?? 0;
       setActiveRevision(activeRevision);
       rotated = resetCompletedWaves;
+      if (!launched.promptDelivered) {
+        // Launch fence is cleanly settled via commitWakeLaunch; reset deliveryBegun before
+        // idle waiting so transient probe failures defer instead of looking consumer-confirmed.
+        options.setDeliveryBegun(false);
+        const retirement = await attemptRetirement();
+        if (retirement.parked) return { kind: 'noop', reason: retirement.parked.message };
+        const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
+        if (!idle.idle) {
+          const deferred = this.defer(
+            mailboxId,
+            target,
+            idle.reason ?? (resetCompletedWaves
+              ? 'Session rotated; prompt not delivered on launch; waiting for tui-idle before wakeup'
+              : 'Agent launched with prompt not delivered; waiting for tui-idle before wakeup'),
+          );
+          return resetCompletedWaves ? { ...deferred, rotated: true } : deferred;
+        }
+        checkedTerminal = true;
+        return undefined;
+      }
       const retirement = await attemptRetirement();
       if (retirement.parked) appendWarning(retirement.parked.message);
       await updateWorkspaceComment();
@@ -1513,39 +1555,41 @@ class OrcaWakeDelivery {
           sessionId: needsRotation ? undefined : target.sessionId,
         })
       ) {
-        return await deliverViaNativeLaunch(workspacePath, needsRotation);
+        const nativeOutcome = await deliverViaNativeLaunch(workspacePath, needsRotation);
+        if (nativeOutcome) return nativeOutcome;
+      } else {
+        const spawned = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
+          command,
+          workspacePath,
+          worktreeId: target.worktreeId,
+          agent: target.agent,
+          interactiveCommand: target.interactiveCommand, resumeCommand: target.resumeCommand, sessionId: target.sessionId, expectedRevision: activeRevision,
+          now: this.now(),
+          resetCompletedWaves: needsRotation,
+        });
+        if (!spawned.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+        terminalHandle = spawned.handle;
+        target = spawned.target;
+        activeRevision = target.bindingRevision ?? 0;
+        setActiveRevision(activeRevision);
+        rotated = needsRotation;
+        // One slot keeps at most one live terminal: the replacement is committed, so the retired
+        // tab is closed before the pointer is written. A deterministic refusal parks the target.
+        const retirement = await attemptRetirement();
+        if (retirement.parked) return { kind: 'noop', reason: retirement.parked.message };
+        const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
+        if (!idle.idle) {
+          const deferred = this.defer(
+            mailboxId,
+            target,
+            idle.reason ?? (needsRotation
+              ? 'Session rotated; waiting for tui-idle before wakeup'
+              : 'Terminal spawned; waiting for tui-idle before wakeup'),
+          );
+          return needsRotation ? { ...deferred, rotated: true } : deferred;
+        }
+        checkedTerminal = true;
       }
-      const spawned = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
-        command,
-        workspacePath,
-        worktreeId: target.worktreeId,
-        agent: target.agent,
-        interactiveCommand: target.interactiveCommand, resumeCommand: target.resumeCommand, sessionId: target.sessionId, expectedRevision: activeRevision,
-        now: this.now(),
-        resetCompletedWaves: needsRotation,
-      });
-      if (!spawned.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
-      terminalHandle = spawned.handle;
-      target = spawned.target;
-      activeRevision = target.bindingRevision ?? 0;
-      setActiveRevision(activeRevision);
-      rotated = needsRotation;
-      // One slot keeps at most one live terminal: the replacement is committed, so the retired
-      // tab is closed before the pointer is written. A deterministic refusal parks the target.
-      const retirement = await attemptRetirement();
-      if (retirement.parked) return { kind: 'noop', reason: retirement.parked.message };
-      const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
-      if (!idle.idle) {
-        const deferred = this.defer(
-          mailboxId,
-          target,
-          idle.reason ?? (needsRotation
-            ? 'Session rotated; waiting for tui-idle before wakeup'
-            : 'Terminal spawned; waiting for tui-idle before wakeup'),
-        );
-        return needsRotation ? { ...deferred, rotated: true } : deferred;
-      }
-      checkedTerminal = true;
     } else if (
       ((!terminalHandle && !target.paneKey) || !this.idleCheck) &&
       target.workspacePath &&
@@ -1606,33 +1650,35 @@ class OrcaWakeDelivery {
             sessionId: target.sessionId,
           })
         ) {
-          return await deliverViaNativeLaunch(target.workspacePath, false);
+          const nativeOutcome = await deliverViaNativeLaunch(target.workspacePath, false);
+          if (nativeOutcome) return nativeOutcome;
+        } else {
+          const launched = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
+            command,
+            workspacePath: target.workspacePath,
+            worktreeId: target.worktreeId,
+            agent: target.agent,
+            interactiveCommand: target.interactiveCommand, resumeCommand: target.resumeCommand, sessionId: target.sessionId, expectedRevision: activeRevision,
+            now: this.now(),
+            ...(plan.kind === 'shell' ? { shellTerminalHandle: plan.handle } : {}),
+          });
+          if (!launched.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+          terminalHandle = launched.handle;
+          target = launched.target;
+          activeRevision = target.bindingRevision ?? 0;
+          setActiveRevision(activeRevision);
+          // A close from an earlier rotation may still be pending; retry it before the pointer.
+          // A deterministic refusal parks the target instead of writing a pointer.
+          const pending = await attemptRetirement();
+          if (pending.parked) return { kind: 'noop', reason: pending.parked.message };
+          if (plan.kind === 'shell') {
+            return this.defer(mailboxId, target, 'Terminal spawned; waiting for tui-idle before wakeup');
+          }
+          const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
+          if (!idle.idle)
+            return this.defer(mailboxId, target, idle.reason ?? 'Terminal spawned; waiting for tui-idle before wakeup');
+          checkedTerminal = true;
         }
-        const launched = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
-          command,
-          workspacePath: target.workspacePath,
-          worktreeId: target.worktreeId,
-          agent: target.agent,
-          interactiveCommand: target.interactiveCommand, resumeCommand: target.resumeCommand, sessionId: target.sessionId, expectedRevision: activeRevision,
-          now: this.now(),
-          ...(plan.kind === 'shell' ? { shellTerminalHandle: plan.handle } : {}),
-        });
-        if (!launched.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
-        terminalHandle = launched.handle;
-        target = launched.target;
-        activeRevision = target.bindingRevision ?? 0;
-        setActiveRevision(activeRevision);
-        // A close from an earlier rotation may still be pending; retry it before the pointer.
-        // A deterministic refusal parks the target instead of writing a pointer.
-        const pending = await attemptRetirement();
-        if (pending.parked) return { kind: 'noop', reason: pending.parked.message };
-        if (plan.kind === 'shell') {
-          return this.defer(mailboxId, target, 'Terminal spawned; waiting for tui-idle before wakeup');
-        }
-        const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
-        if (!idle.idle)
-          return this.defer(mailboxId, target, idle.reason ?? 'Terminal spawned; waiting for tui-idle before wakeup');
-        checkedTerminal = true;
       }
     }
     // A retired terminal whose close failed earlier is retried on every wakeup, even when this
@@ -1679,7 +1725,7 @@ class OrcaWakeDelivery {
     const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle);
     const fenced = this.store.beginWakeDelivery(mailboxId, activeRevision, { deliveredSequence, pinnedSession });
     if (!fenced) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
-    options.onDeliveryBegun();
+    options.setDeliveryBegun(true);
     if (target.driver === 'orca-run') {
       const output = await orcaMutationRunner(this.runner)({
         command,
