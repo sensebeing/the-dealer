@@ -8,8 +8,10 @@ import {
 import { writeFileAtomically } from '../fs-atomic/index.ts';
 import type {
   AdmissionMode,
+  DefaultMemberNodeEntry,
   Disposable,
   InboundFrameEvent,
+  MessageEnvelope,
   NetworkDefaultForMemberStatus,
   NetworkMountConfig,
   NodeCard,
@@ -61,6 +63,20 @@ function isNewerPeerCard(a: NodeCard, b: NodeCard): boolean {
   if (aTime !== bTime) return aTime > bTime;
   if (a.revision !== b.revision) return a.revision > b.revision;
   return a.nodeId > b.nodeId;
+}
+
+function parseScopedSelector(
+  selector: string,
+  defaultNetworkId?: string,
+): { networkId?: string; selector: string } {
+  const slash = selector.indexOf('/');
+  if (slash >= 0) {
+    return {
+      networkId: selector.slice(0, slash),
+      selector: selector.slice(slash + 1),
+    };
+  }
+  return { networkId: defaultNetworkId, selector };
 }
 
 interface MemberDefaultClassification {
@@ -800,34 +816,79 @@ export class PeerDirectoryService implements NodeService {
     return results;
   }
 
-  resolveTarget(selector: string, defaultNetworkId?: string): readonly NodeCard[] {
-    let networkId = defaultNetworkId;
-    const slash = selector.indexOf('/');
-    if (slash >= 0) {
-      networkId = selector.slice(0, slash);
-      selector = selector.slice(slash + 1);
+  resolveRemoteDefaultMemberForInbound(
+    envelope: Pick<MessageEnvelope, 'networkId' | 'from' | 'routing'>,
+  ): DefaultMemberNodeEntry | undefined {
+    const { networkId, from, routing } = envelope;
+    if (networkId === 'local' || !this.transport.listMountedNetworks().includes(networkId)) {
+      return undefined;
     }
-    if (selector.startsWith('member:')) {
-      return this.resolveMemberTarget(selector.slice(7), networkId);
+    const selfCard = this.getSelfCard(networkId);
+    if (from.nodeId === selfCard.nodeId || routing.mode === 'broadcast') {
+      return undefined;
+    }
+    const { defaults, conflict } = classifyMemberDefaultsForNetwork(
+      selfCard.identity.member,
+      this.listPeers({ networkId, member: selfCard.identity.member }),
+      selfCard,
+    );
+    if (selfCard.defaultForMember === true || conflict || defaults.length !== 1) {
+      return undefined;
+    }
+    const sole = defaults[0];
+    if (sole.nodeId === selfCard.nodeId) {
+      return undefined;
+    }
+    let targetsSelfMember = false;
+    for (const rawTarget of routing.targets ?? []) {
+      const scoped = parseScopedSelector(rawTarget, networkId);
+      if (scoped.networkId !== networkId) {
+        continue;
+      }
+      if (scoped.selector.startsWith('member:')) {
+        if (this.matchSelector(selfCard, scoped.selector)) {
+          targetsSelfMember = true;
+        }
+        continue;
+      }
+      if (this.matchSelector(selfCard, scoped.selector)) {
+        return undefined;
+      }
+    }
+    if (!targetsSelfMember) {
+      return undefined;
+    }
+    return {
+      nodeId: sole.nodeId,
+      member: sole.identity.member,
+      nodeName: sole.identity.nodeName,
+      self: false,
+    };
+  }
+
+  resolveTarget(selector: string, defaultNetworkId?: string): readonly NodeCard[] {
+    const { networkId, selector: normalized } = parseScopedSelector(selector, defaultNetworkId);
+    if (normalized.startsWith('member:')) {
+      return this.resolveMemberTarget(normalized.slice(7), networkId);
     }
     const selfCard = this.getSelfCard(networkId ?? 'local');
-    if (!selector.startsWith('skill:') && this.matchSelector(selfCard, selector)) {
+    if (!normalized.startsWith('skill:') && this.matchSelector(selfCard, normalized)) {
       return [selfCard];
     }
-    if (selector.startsWith('ed25519:')) {
+    if (normalized.startsWith('ed25519:')) {
       return this.mountedPeerDirectories(networkId)
         .map(([, directory]) => {
-          const record = directory.get(selector);
+          const record = directory.get(normalized);
           return record?.state === 'active' ? record.card : undefined;
         })
         .filter((card): card is NodeCard => card !== undefined && !this.claimsLocalIdentity(card))
         .map(card => structuredClone(card));
     }
-    const remote = this.listPeers({ networkId }).filter(card => this.matchSelector(card, selector));
+    const remote = this.listPeers({ networkId }).filter(card => this.matchSelector(card, normalized));
     if (remote.length > 0) {
       return remote;
     }
-    return this.matchSelector(selfCard, selector) ? [selfCard] : [];
+    return this.matchSelector(selfCard, normalized) ? [selfCard] : [];
   }
 
   async dispose(): Promise<void> {

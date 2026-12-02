@@ -2567,6 +2567,30 @@ export class MailboxStore {
     return this.threadLocalMailbox(threadId, networkId, options?.excludeInboundMessageId);
   }
 
+  /**
+   * True when this node already holds an outbound or committed inbound leg for `threadId`
+   * (covering both `default` and named session mailboxes) on `networkId`.
+   */
+  hasLocalThread(
+    threadId?: string,
+    networkId?: string,
+    options?: { excludeInboundMessageId?: string },
+  ): boolean {
+    if (typeof threadId !== 'string' || threadId.length === 0) {
+      return false;
+    }
+    const excludeInboundMessageId = options?.excludeInboundMessageId;
+    return this.db.read(() =>
+      threadRecordsFor(this.db, threadId).some(record =>
+        (networkId === undefined || record.networkId === networkId) &&
+        !(
+          record.direction === 'inbound' &&
+          (record.messageId === excludeInboundMessageId || record.mailboxCommitted === false)
+        ),
+      ),
+    );
+  }
+
   private threadLocalMailbox(
     threadId?: string,
     networkId?: string,

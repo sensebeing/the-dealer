@@ -284,6 +284,8 @@ export interface NodeService {
   updateSelfProfile(patch: Partial<{ member: string; nodeName: string; capabilities: NodeCard["capabilities"] }>): Promise<void>;
   /** 按网络切换本机 defaultForMember 声明并重签广播 NodeCard */
   updateNetworkDefaultForMember?(networkId: string, enabled: boolean): Promise<void>;
+  /** 接收侧只读判定：当入站信封仅凭 member:<self> 命中本非默认节点且同网络存在唯一远端 defaultForMember 时返回该默认节点 */
+  resolveRemoteDefaultMemberForInbound?(envelope: Pick<MessageEnvelope, "networkId" | "from" | "routing">): DefaultMemberNodeEntry | undefined;
   /** 按 Network 列出已发现的活跃节点名片 */
   listPeers(filter?: { networkId?: string; member?: string; skillTag?: string; onlyAvailable?: boolean }): readonly NodeCard[];
   /** 支持跨网或指定网解析选择器，如 "sensebeing/member:oliver", "ben.xu@mbp", "skill:prod-release" */
@@ -297,7 +299,7 @@ export interface NodeService {
 
 - **已验证目录持久化与防重放裁剪**：配置 `peersPath` 后，每个 `(networkId, nodeId)` 的权威记录（活跃已验签远端名片，或经 `prunePeers` 裁剪后的 `{ networkId, nodeId, revision, signature }` 防重放见证）与本机每网络最后 revision 会原子写入 `peers.json`（临时文件 + `fsync` + `rename` + 父目录 `fsync`，`0600`）。启动时逐张验签并校验裁剪见证，合并同一密钥的重复版本。每个存储的远端记录（无论活跃或已裁剪）均提供该密钥的 revision 与签名下限：旧版本、同 revision 不同签名的分裂名片，以及已裁剪同 revision 的陈旧重放均会被拒绝，跨重启持续生效；仅当同一密钥发布严格更新的已验签 revision 时才会重新恢复为活跃名片。冒用本机 `(member, nodeName)` 的远端名片仍在目录中提供该密钥的 revision 下限，且不参与端点注册、路由或 Gossip。本机只持久化 revision，下一张名片取 `max(持久化/已知 + 1, 当前毫秒时间)`。
 - **名片 Gossip**：`peer.card` 广播可随自身名片携带 `knownCards`（最多 128 张），仅包含当前经 `transport.isPeerReachable` 判定可达的活跃远端名片，防止离线/过期名片在网络中反复扩散。接收端逐张验签并按 revision 单调更新目录，启动时从持久化记录恢复同一目录。内容相同的直连心跳只刷新传输端点。新 revision 触发 `node/peer-updated`，实际重连由 Transport 发出 `transport/peer-reachable`。卸载网络时保留已验签远端目录。
-- **节点身份更新、成员默认收件节点与目标解析**：查询按网络为每个 `(member, nodeName)` 选取一张活跃远端名片（已裁剪记录不参与查询、路由与 Gossip）。优先选可达名片，同等可达性时按更新时间、revision、`nodeId` 依次比较。可达性变化立即影响选择，所有活跃密钥的最新已验签名片保留在目录中，供发现和重启后回退。`listPeers({ onlyAvailable: true })` 返回全部 `open + idle` 活跃名片，不在能力匹配前丢弃离线专家节点；`router` 在完成能力/技能匹配后，若命中集合中存在可达节点则优先路由到可达节点，全部离线时保留离线匹配候选供 outbox 排队。按网络自声明的 `defaultForMember: true` 签入 `NodeCard`（未启用时省略该字段以保持旧版签名兼容）并随 `peer.card` 同步全网；当选择器为 `member:<name>` 时，`PeerDirectoryService.resolveTarget`（及复用同一入口的 `TeamRegistryRouterPlugin`）在目标网络内统一收集本机与远端活跃名片：唯一节点声明 `defaultForMember: true` 时无条件仅返回该默认节点（不按 `isPeerReachable` 过滤，离线时由 outbox 排队，绝不回退到同成员其他在线节点或非默认本机 `selfCard`）；同网络同成员出现多个默认节点时立即抛出 `AmbiguousDefaultMemberNodeError` 拒绝静默多投；未声明默认节点时保持本机优先及多远端可达优先的既有规则。显式 `member@nodeName`、`ed25519:` 选择器与已有线程 `reply`/`ask`/`settle` 不受默认节点规则覆盖，始终精确送达点名节点。未挂载的项目范围使用只读本机名片，`skill:` 优先选择远端。选择器解析和本机名片读取均不写入目录，本机发布维护 `local` 与已挂载网络的名片。
+- **节点身份更新、成员默认收件节点与目标解析**：查询按网络为每个 `(member, nodeName)` 选取一张活跃远端名片（已裁剪记录不参与查询、路由与 Gossip）。优先选可达名片，同等可达性时按更新时间、revision、`nodeId` 依次比较。可达性变化立即影响选择，所有活跃密钥的最新已验签名片保留在目录中，供发现和重启后回退。`listPeers({ onlyAvailable: true })` 返回全部 `open + idle` 活跃名片，不在能力匹配前丢弃离线专家节点；`router` 在完成能力/技能匹配后，若命中集合中存在可达节点则优先路由到可达节点，全部离线时保留离线匹配候选供 outbox 排队。按网络自声明的 `defaultForMember: true` 签入 `NodeCard`（未启用时省略该字段以保持旧版签名兼容）并随 `peer.card` 同步全网；当选择器为 `member:<name>` 时，`PeerDirectoryService.resolveTarget`（及复用同一入口的 `TeamRegistryRouterPlugin`）在目标网络内统一收集本机与远端活跃名片：唯一节点声明 `defaultForMember: true` 时无条件仅返回该默认节点（不按 `isPeerReachable` 过滤，离线时由 outbox 排队，绝不回退到同成员其他在线节点或非默认本机 `selfCard`）；同网络同成员出现多个默认节点时立即抛出 `AmbiguousDefaultMemberNodeError` 拒绝静默多投；未声明默认节点时保持本机优先及多远端可达优先的既有规则。为兼容尚未升级的旧版发送端，`PeerDirectoryService.resolveRemoteDefaultMemberForInbound` 提供与发送端严格对称的接收侧只读判定：同网络存在唯一远端 `defaultForMember: true` 活跃名片（无论该默认节点当前在线或离线，不检查 `isPeerReachable`）且入站信封命中 `member:<self>`、未显式点名本机或本机技能、非本机自发且非 `broadcast` 时返回该唯一远端默认节点；多默认冲突或无默认节点时返回 `undefined`。显式 `member@nodeName`、`ed25519:` 选择器与已有线程 `reply`/`ask`/`settle` 不受默认节点规则覆盖，始终精确送达点名节点。未挂载的项目范围使用只读本机名片，`skill:` 优先选择远端。选择器解析和本机名片读取均不写入目录，本机发布维护 `local` 与已挂载网络的名片。
 
 ---
 
@@ -422,6 +424,8 @@ export interface GateService {
 - **极佳的人机体验**：当队友（比如 Oliver）的 Agent 给你的节点发来一条跨模块协作请求，而你处于 `approval_required` 状态时：
   - 发送方立即收到 `{ status: "admitted_pending_approval" }` 回执（知道消息已安全送达你的机器，正在等你点头）；
   - 你的机器弹出一条通知（或在你当前活跃终端显示提示），你只需运行 `dealer gate approve <id>`（或者对当前 Agent 说一句“同意 Oliver 刚发来的请求”），消息立刻进入 `dispatcher` 自动为你拉起 Orca 隔离工作区并启动 Agent 处理！
+- **非默认成员节点对称接收侧防御（Receiver-Side Default-Member Guard）**：当旧版发送端不识别 `defaultForMember` 而将 `member:<name>` 组播给同一成员的所有在线节点时，`gate.evaluate` 在 `gate/evaluate` 钩子、自定义 `GateRulePlugin`、可信发送方与 `open`/`approval_required`/`dnd` 模式判定之前调用 `node.resolveRemoteDefaultMemberForInbound(envelope)`。若同网络 Peer 目录中存在唯一的远端 `defaultForMember: true` 活跃名片（不检查 `isPeerReachable`，与发送端默认选路严格对称），即无条件返回 `{ status: "reject", code: MEMBER_DEFAULT_NODE_ELSEWHERE, reason }`，并继续走既有 DND/审批托管校验与拒收台账记录；由既有 `dispatcher` 签发 `stage: "rejected"`、`handoff: "unattempted"` 的签名回执，实现零附件拉取、零入箱、零 Orca 唤醒、零 Lark 通知、零审批敲门/DND 积压，且发送端 `emitter/sent` 不会把非默认节点写入反向线程路由。
+  - **严格豁免边界**（满足任一条件即跳过该守卫，继续走既有门禁流程）：`drainDnd` 排空历史托管条目、`networkMode === "closed"`（保持 `gate_closed` 拒收且不泄露远端默认节点名/ID，同时不破坏自定义规则覆盖 `closed`）、`semantic.type` 为 `reply`/`question`/`settle`、显式 `semantic.targetMailbox`、显式 `replyToId`、本机已在 `MailboxStore.hasLocalThread`（覆盖 `default` 与命名会话邮箱的出站及已提交入站记录）持有该线程、`routing.mode === "broadcast"`、本机自发、显式点名本机 `ed25519:`/`member@nodeName` 或命中本机 `skill:`，以及冲突态/无默认节点态。
 
 ---
 

@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
 import {
   APPROVAL_CANCELLED, APPROVAL_CUSTODY_RETAINED, DND_CUSTODY_RETAINED, DND_HANDOFF_PARKED,
-  isConfirmedHandoffReceipt, verifyEnvelope,
+  MEMBER_DEFAULT_NODE_ELSEWHERE, isConfirmedHandoffReceipt, verifyEnvelope,
 } from '../core-types/index.ts';
 import type {
   AdmissionMode,
@@ -11,9 +11,10 @@ import type {
   GateService,
   GateVerdict,
   MessageEnvelope,
+  NodeService,
   PendingApprovalItem,
 } from '../core-types/index.ts';
-import type { Plugin } from '../kernel/index.ts';
+import type { Context, Plugin } from '../kernel/index.ts';
 
 export interface GateConfig {
   mode?: AdmissionMode;
@@ -22,6 +23,8 @@ export interface GateConfig {
   networkModes?: Record<string, AdmissionMode>;
   /** This node's signing identity; lets locally originated envelopes skip approval knocks. */
   localNodeId?: string;
+  /** Read-only check for whether this node already owns a local leg of the envelope's thread. */
+  hasLocalThread?: (envelope: MessageEnvelope) => boolean;
 }
 
 export interface DndQueueItem {
@@ -206,6 +209,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function optionalNodeService(ctx: Context): NodeService | undefined {
+  try {
+    return ctx.services.node;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Service unavailable: node') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 export function createGatePlugin(config: GateConfig = {}): Plugin {
   return {
     name: 'gate',
@@ -285,7 +299,29 @@ export function createGatePlugin(config: GateConfig = {}): Plugin {
       };
       let draining: Promise<void> = Promise.resolve();
       const evaluate = async (envelope: MessageEnvelope, drainEntry?: DndEntry): Promise<GateVerdict> => {
-        let verdict = await ctx.bail('gate/evaluate', envelope);
+        let verdict: GateVerdict | undefined;
+        const skipDefaultMemberGuard =
+          drainEntry !== undefined ||
+          service.getNetworkMode(envelope.networkId) === 'closed' ||
+          envelope.semantic?.type === 'reply' ||
+          envelope.semantic?.type === 'question' ||
+          envelope.semantic?.type === 'settle' ||
+          envelope.semantic?.targetMailbox !== undefined ||
+          envelope.replyToId !== undefined ||
+          config.hasLocalThread?.(envelope) === true;
+        if (!skipDefaultMemberGuard) {
+          const remoteDefault = optionalNodeService(ctx)?.resolveRemoteDefaultMemberForInbound?.(envelope);
+          if (remoteDefault) {
+            verdict = {
+              status: 'reject',
+              code: MEMBER_DEFAULT_NODE_ELSEWHERE,
+              reason: `Default member node for member:${remoteDefault.member} on network ${envelope.networkId} is ${remoteDefault.member}@${remoteDefault.nodeName} (${remoteDefault.nodeId})`,
+            };
+          }
+        }
+        if (!verdict) {
+          verdict = await ctx.bail('gate/evaluate', envelope);
+        }
         if (!verdict) {
           for (const rule of [...rules].sort((a, b) => b.priority - a.priority)) {
             verdict = (await rule.evaluate(envelope)) ?? undefined;

@@ -624,6 +624,10 @@ export class DealerNodeRuntime {
           mode: this.config.gateMode,
           dndQueuePath: join(this.stateDir, 'gate-dnd.json'),
           localNodeId: keyPair.nodeId,
+          hasLocalThread: envelope =>
+            this.mailbox.hasLocalThread(envelope.semantic?.threadId, envelope.networkId, {
+              excludeInboundMessageId: envelope.id,
+            }),
           networkModes: Object.fromEntries(
             this.config.networks
               .filter(n => n.admissionMode)
