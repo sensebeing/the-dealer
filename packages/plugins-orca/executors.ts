@@ -393,13 +393,23 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
                 return { ...receipt, ...enqueued, woke: false, reason: launched.reason };
               }
               const warning = await applyWorkspaceComment();
-              return {
+              const launchReceipt = {
                 ...receipt,
                 ...enqueued,
                 terminal: launched.raw,
                 ...(warning !== undefined ? { warning } : {}),
-                woke: true,
               };
+              if (!launched.promptDelivered) {
+                try {
+                  const delivered = await deliverSpawnedOrcaTerminalWakeup(store, runner, mailboxId, {
+                    signal: context.signal,
+                  });
+                  return { ...launchReceipt, woke: delivered.sent };
+                } catch (error) {
+                  return { ...launchReceipt, woke: false, reason: String(error) };
+                }
+              }
+              return { ...launchReceipt, woke: true };
             } catch (launchError) {
               await applyWorkspaceComment();
               return {

@@ -1217,10 +1217,21 @@ function hasUncertainLaunchOperationId(parsed: Record<string, unknown>): boolean
   );
 }
 
+export type OrcaAgentLaunchResult =
+  | { readonly handle: string; readonly promptDelivered: true; readonly raw: unknown }
+  | {
+      readonly handle: string;
+      readonly promptDelivered: false;
+      readonly promptOutcome: 'not-delivered';
+      readonly raw: unknown;
+    };
+
 /**
  * Launch a fresh agent tab and deliver its initial prompt in one atomic Orca call.
  * Validates the verified Orca 1.4.284 receipt schema (`result.outcome.kind === 'terminal'`,
- * non-empty `result.outcome.handle`, and confirmed `result.prompt.outcome`).
+ * non-empty `result.outcome.handle`, and `result.prompt.outcome`): confirmed delivery returns
+ * `promptDelivered: true`, explicit `not-delivered` preserves the created terminal handle for
+ * idle-wait + `terminal send` redrive, and any unconfirmed/failed/malformed receipt throws.
  * Never silently falls back to `terminal create`.
  */
 export async function launchOrcaAgentWithPrompt(
@@ -1229,7 +1240,7 @@ export async function launchOrcaAgentWithPrompt(
   cwd: string,
   signal?: AbortSignal,
   options: { agent?: SupportedOrcaAgent; worktreeId?: string; prompt: string } = { prompt: '' },
-): Promise<{ handle: string; raw: unknown }> {
+): Promise<OrcaAgentLaunchResult> {
   const agent = options.agent ?? 'antigravity';
   if (!NATIVE_ORCA_AGENTS.has(agent)) {
     throw new OrcaTerminalLaunchRejectedError(`Unsupported native Orca agent: ${String(agent)}`);
@@ -1313,10 +1324,21 @@ export async function launchOrcaAgentWithPrompt(
   }
   const promptReceipt = isRecord(result?.prompt) ? result.prompt : undefined;
   const promptOutcome = promptReceipt?.outcome;
-  if (typeof promptOutcome !== 'string' || !CONFIRMED_ORCA_LAUNCH_PROMPT_OUTCOMES.has(promptOutcome)) {
-    throw new Error(`Orca agent launch did not confirm prompt delivery (outcome=${String(promptOutcome ?? 'missing')})`);
+  if (typeof promptOutcome === 'string' && CONFIRMED_ORCA_LAUNCH_PROMPT_OUTCOMES.has(promptOutcome)) {
+    return { handle: handle.trim(), promptDelivered: true, raw: parsed };
   }
-  return { handle: handle.trim(), raw: parsed };
+  if (promptOutcome === 'not-delivered') {
+    return { handle: handle.trim(), promptDelivered: false, promptOutcome: 'not-delivered', raw: parsed };
+  }
+  const promptDetail =
+    typeof promptReceipt?.detail === 'string' && promptReceipt.detail.trim()
+      ? promptReceipt.detail.trim()
+      : typeof promptReceipt?.reason === 'string' && promptReceipt.reason.trim()
+        ? promptReceipt.reason.trim()
+        : undefined;
+  throw new Error(
+    `Orca agent launch did not confirm prompt delivery (outcome=${String(promptOutcome ?? 'missing')})${promptDetail ? `: ${promptDetail}` : ''}`,
+  );
 }
 
 export async function spawnOrcaWorkspaceTerminal(
