@@ -603,6 +603,9 @@ export interface NodeService {
   ): Promise<void>;
   updateNetworkDefaultForMember?(networkId: string, enabled: boolean): Promise<void>;
   getNetworkDefaultForMember?(networkId: string): NetworkDefaultForMemberStatus;
+  resolveRemoteDefaultMemberForInbound?(
+    envelope: Pick<MessageEnvelope, 'networkId' | 'from' | 'routing'>,
+  ): DefaultMemberNodeEntry | undefined;
   listPeers(filter?: {
     networkId?: string;
     member?: string;
@@ -928,6 +931,7 @@ export const DND_HANDOFF_PARKED = 'dnd_handoff_parked';
 export const DND_CUSTODY_RETAINED = 'dnd_custody_retained';
 export const APPROVAL_CUSTODY_RETAINED = 'approval_custody_retained';
 export const APPROVAL_CANCELLED = 'approval_cancelled';
+export const MEMBER_DEFAULT_NODE_ELSEWHERE = 'member_default_node_elsewhere';
 
 export type GateVerdict =
   | { status: 'allow' }
