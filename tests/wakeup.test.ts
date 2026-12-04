@@ -8985,4 +8985,93 @@ test('native agent launch defers cleanly on fresh-tab idle wait error and respec
       'must not send to superseded launch handle',
     );
   }
+
+  // 3. Concurrent rebind during in-flight native launch followed by confirmed pre-effect failure
+  //    (explicit refusal, CommandNotStartedError, or selector ambiguity) must clear the inherited
+  //    launch fence via revision-aware deferral, preserve the new binding, and immediately deliver.
+  for (const failureKind of ['refusal', 'non-start', 'selector-ambiguous'] as const) {
+    const root = directory(t);
+    const store = new MailboxStore(join(root, 'mailbox.json'));
+    const { runner: baseRunner, state } = fakeOrcaWorkspace(root, [
+      { handle: 'term-rebound', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'rebound', leafId: 'root' },
+    ]);
+    let launchStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+      launchStarted = resolve;
+    });
+    let releaseLaunch!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseLaunch = resolve;
+    });
+    const runner: CommandRunner = async request => {
+      if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+        assert.equal(request.args.includes('--prompt'), false);
+        state.calls.push(request);
+        launchStarted();
+        await gate;
+        if (failureKind === 'non-start') {
+          throw new CommandNotStartedError('ENOENT');
+        }
+        if (failureKind === 'selector-ambiguous') {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({ ok: false, error: { code: 'selector_ambiguous', message: 'multiple worktrees match path' } }),
+          };
+        }
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({ ok: false, error: { code: 'account_gate', message: 'not logged in' } }),
+        };
+      }
+      return baseRunner(request);
+    };
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    const mailboxId = `stream:rebind-${failureKind}`;
+    store.enqueue([alert(`rebind-${failureKind}-1`)], {
+      mailboxId,
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        rotateAfterWaves: 1,
+        driverConfig: { workspacePath: root, agent: 'antigravity' },
+      },
+    });
+
+    const flushPromise = service.flushMailbox(mailboxId, { force: true });
+    await started;
+
+    // Concurrent rebind advances bindingRevision while the launch fence is active.
+    store.upsertWakeTarget(mailboxId, {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      rotateAfterWaves: 1,
+      driverConfig: { workspacePath: root, terminalHandle: 'term-rebound', agent: 'antigravity' },
+    });
+    assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, true);
+
+    releaseLaunch();
+    const outcome = await flushPromise;
+    assert.equal(outcome.woke, false);
+    assert.equal(outcome.reason, 'Wake launch superseded by a newer binding');
+
+    const afterSupersede = store.getWakeTarget(mailboxId)!;
+    assert.equal(afterSupersede.driverConfig?.terminalHandle, 'term-rebound', 'must preserve new binding');
+    assert.equal(afterSupersede.deliveryInDoubt, undefined, `must clear inherited launch fence on ${failureKind}`);
+    assert.equal(afterSupersede.pendingWake, true, `must rearm new binding on ${failureKind}`);
+    assert.equal(afterSupersede.attemptCount, 0);
+    assert.equal(afterSupersede.earliestWakeAt, 0);
+    assert.equal(afterSupersede.lastWakeError, undefined);
+
+    // Subsequent flush delivers immediately on the rebound terminal without launching another tab.
+    const delivered = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(delivered.woke, true, delivered.reason);
+    assert.equal(agentLaunches(state.calls).length, 1);
+    assert.equal(sendsTo(state.calls, 'term-rebound').length, 1);
+  }
 });

@@ -617,7 +617,7 @@ export async function launchFencedOrcaWorkspaceTerminal(
   } catch (error) {
     if (launchFenced) {
       const current = store.getWakeTarget(mailboxId);
-      if (!current?.deliveryInDoubt || (current.bindingRevision ?? 0) !== expectedRevision) {
+      if (!current?.deliveryInDoubt) {
         throw new SettledWakeLaunchError(
           (current?.bindingRevision ?? 0) === expectedRevision
             ? 'Wake fence already cleared'
