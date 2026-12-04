@@ -701,7 +701,6 @@ for (const agent of ['antigravity', 'claude', 'codex'] as SupportedOrcaAgent[]) 
             ok: true,
             result: {
               outcome: { kind: 'terminal', handle: 'term-test' },
-              prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
             },
           }),
         };
@@ -714,7 +713,8 @@ for (const agent of ['antigravity', 'claude', 'codex'] as SupportedOrcaAgent[]) 
     assert.ok(launch);
     assert.equal(launch.args[launch.args.indexOf('--agent') + 1], agent);
     assert.equal(launch.args[launch.args.indexOf('--surface') + 1], 'terminal');
-    assert.ok(launch.args.includes('--prompt'));
+    assert.equal(launch.args.includes('--prompt'), false);
+    assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
     assert.equal(existsSync(settings), agent === 'antigravity');
     assert.equal(new MailboxStore(join(root, 'mailbox.json')).getWakeTarget('task:spawn')?.driverConfig?.agent, agent);
     await createOrcaWaveExecutorPlugin({ store, agent, cwd: root, interactiveCommand: 'custom-agent' }).execute([message('wave')], context, {});

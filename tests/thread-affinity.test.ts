@@ -101,7 +101,6 @@ async function spawnPeers(t: TestContext) {
       });
       case 'agent launch': return reply({
         outcome: { kind: 'terminal', handle: 'term_child' },
-        prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
       });
       case 'terminal create': return reply({ terminal: { handle: 'term_child' } });
       case 'terminal list': return reply({

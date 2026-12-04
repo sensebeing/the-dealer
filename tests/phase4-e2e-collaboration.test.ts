@@ -391,7 +391,6 @@ test('Phase 4: wave streams resolve distinct workspace terminals with single-lin
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
@@ -439,22 +438,21 @@ test('Phase 4: wave streams resolve distinct workspace terminals with single-lin
   await worker.emitter.emit(streamInput(workspaceB, 'B first', 1, 'Wave B in progress'));
 
   const launches = calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch');
-  const promptOf = (call: CommandRequest) => call.args[call.args.indexOf('--prompt') + 1];
   const sends = calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'send');
   const textOf = (call: CommandRequest) => call.args[call.args.indexOf('--text') + 1];
   const handleOf = (call: CommandRequest) => call.args[call.args.indexOf('--terminal') + 1];
-  // `rotateAfterWaves: 1` launches each workspace's first wave natively with its initial prompt;
-  // the second message joins that same wave's live tab via `terminal send`.
+  // `rotateAfterWaves: 1` launches each workspace's first wave natively (without --prompt) and
+  // verifies every prompt delivery through `terminal send --enter --wait-submit 15`.
   assert.equal(launches.length, 2, 'one independent native launch per workspace wave');
-  assert.ok(launches.every(c => !/[\r\n]/.test(promptOf(c))));
-  assert.match(promptOf(launches[0]), /^You have 1 Dealer message\(s\) in stream:/);
-  assert.match(promptOf(launches[1]), /^You have 1 Dealer message\(s\) in stream:/);
+  assert.ok(launches.every(c => !c.args.includes('--prompt')));
   const aSends = sends.filter(c => handleOf(c) === 'term-created-1');
   const bSends = sends.filter(c => handleOf(c) === 'term-created-2');
-  assert.equal(aSends.length, 1);
-  assert.ok(aSends.every(c => !/[\r\n]/.test(textOf(c))));
-  assert.match(textOf(aSends[0]), /^You have 2 Dealer message\(s\) in stream:/);
-  assert.equal(bSends.length, 0);
+  assert.equal(aSends.length, 2);
+  assert.ok(aSends.every(c => !/[\r\n]/.test(textOf(c)) && c.args.includes('--enter') && c.args.includes('--wait-submit')));
+  assert.ok(aSends.some(c => /^You have 1 Dealer message\(s\) in stream:/.test(textOf(c))));
+  assert.ok(aSends.some(c => /^You have 2 Dealer message\(s\) in stream:/.test(textOf(c))));
+  assert.equal(bSends.length, 1);
+  assert.match(textOf(bSends[0]), /^You have 1 Dealer message\(s\) in stream:/);
   assert.equal(calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'create').length, 0);
   assert.equal(sends.some(c => handleOf(c) === 'term-a' || handleOf(c) === 'term-b'), false);
   assert.equal(sends.some(c => textOf(c) === '/new'), false);

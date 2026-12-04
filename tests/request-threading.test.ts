@@ -408,12 +408,13 @@ test('control frames cannot override inbox using an explicit spawn executor', as
   assert.deepEqual(item.envelope.payload.localAttachments, []);
 });
 
-test('native bootstrap stores canonical path and launches natively with initial prompt', async t => {
+test('native bootstrap stores canonical path, launches natively without --prompt, and blocks newborn TUI until authoritative idle', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const path = join(root, 'canonical');
   const calls: CommandRequest[] = [];
   let spawned = false;
+  let ready = false;
   const runner: CommandRunner = async call => {
     calls.push(call);
     if (call.args[0] === 'worktree' && call.args[1] === 'list') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }) };
@@ -427,11 +428,11 @@ test('native bootstrap stores canonical path and launches natively with initial 
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle: 'term' },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
     }
+    if (call.args[1] === 'wait') return { stdout: JSON.stringify({ ok: ready }) };
     return { stdout: '{"ok":true}' };
   };
   const service = new WakeupRedriveService({ store, flushIntervalMs: 60000, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
@@ -442,17 +443,28 @@ test('native bootstrap stores canonical path and launches natively with initial 
       driverConfig: { workspacePath: join(root, 'desired'), repoRoot: root, autoCreateWorkspace: true },
     },
   });
-  const flushed = await service.flushMailbox('default');
-  assert.equal(flushed.woke, true, flushed.reason);
+  const first = await service.flushMailbox('default');
+  assert.equal(first.woke, false);
   assert.equal(store.getWakeTarget('default')?.driverConfig?.workspacePath, path);
   assert.equal(store.getWakeTarget('default')?.driverConfig?.terminalHandle, 'term');
   const launch = calls.find(call => call.args[0] === 'agent' && call.args[1] === 'launch')!;
   assert.ok(launch);
   assert.equal(argument(launch, '--agent'), 'antigravity');
   assert.equal(argument(launch, '--surface'), 'terminal');
-  assert.match(argument(launch, '--prompt'), /You have 1 Dealer message\(s\) in default/);
+  assert.equal(launch.args.includes('--prompt'), false);
   assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
-  assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'send'), false);
+  assert.ok(calls.some(call => call.args.includes('25000')));
+  assert.equal(calls.some(call => call.args[1] === 'send'), false);
+
+  ready = true;
+  const second = await service.flushMailbox('default', { force: true });
+  assert.equal(second.woke, true, second.reason);
+  assert.equal(calls.filter(call => call.args[0] === 'agent' && call.args[1] === 'launch').length, 1);
+  const sends = calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send');
+  assert.equal(sends.length, 1);
+  assert.equal(argument(sends[0], '--terminal'), 'term');
+  assert.equal(argument(sends[0], '--wait-submit'), '15');
+  assert.match(argument(sends[0], '--text'), /You have 1 Dealer message\(s\) in default/);
 });
 
 test('Lark filtering honors explicit empty mailboxes, kinds, self and notification overrides', async t => {

@@ -5,7 +5,7 @@ import { Kernel } from '../packages/kernel/index.ts';
 import { createDispatcherPlugin } from '../packages/dispatcher/index.ts';
 import { createDedupCasPolicyPlugin, DEDUP_CAS_DUPLICATE_DETAIL } from '../packages/plugins-policy/index.ts';
 import type { NodeService } from '../packages/core-types/index.ts';
-import { buildOrcaAgentLaunchCommand, canUseNativeOrcaAgentLaunch, classifyOrcaAgentActivity, launchOrcaAgentWithPrompt, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, isAntigravityModePlaceholder, isOrcaComposerEmpty, probeOrcaTerminalIdle, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
+import { buildOrcaAgentLaunchCommand, canUseNativeOrcaAgentLaunch, classifyOrcaAgentActivity, launchNativeOrcaAgentTerminal, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, isAntigravityModePlaceholder, isOrcaComposerEmpty, probeOrcaTerminalIdle, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
 import { CommandNotStartedError, runCommand } from '../packages/subprocess/index.ts';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -146,10 +146,6 @@ function agentLaunches(calls: readonly CommandRequest[]): CommandRequest[] {
   return calls.filter(call => call.args[0] === 'agent' && call.args[1] === 'launch');
 }
 
-function promptOf(call: CommandRequest): string {
-  return String(call.args[call.args.indexOf('--prompt') + 1]);
-}
-
 interface FakeTerminalRow {
   handle: string;
   connected: boolean;
@@ -232,6 +228,7 @@ function fakeOrcaWorkspace(workspacePath: string, initial: FakeTerminalRow[] = [
       } }) };
     }
     if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+      assert.equal(request.args.includes('--prompt'), false, 'native agent launch must never pass --prompt');
       state.created += 1;
       const handle = `term-new-${state.created}`;
       const agentIdx = request.args.indexOf('--agent');
@@ -243,7 +240,6 @@ function fakeOrcaWorkspace(workspacePath: string, initial: FakeTerminalRow[] = [
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
@@ -447,9 +443,9 @@ test('done historical child worktrees allow slot readiness, rotation and leased-
   const wake = await service.flushMailbox(probeMailbox, { force: true });
   assert.equal(wake.woke, true, wake.reason);
   assert.equal(wake.rotated, true);
-  assert.deepEqual(waitedHandles(), []);
+  assert.deepEqual(waitedHandles(), ['term-new-1', 'term-new-1']);
   assert.equal(agentLaunches(state.calls).length, 1);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
 
   const lease = store.check({ mailboxId: probeMailbox });
   assert.ok(lease.deliveryId);
@@ -777,9 +773,10 @@ test('durable lineage lets an idle slot rotate and wake while sibling follow-ups
   const wake = await service.flushMailbox(probeMailbox, { force: true });
   assert.equal(wake.woke, true, wake.reason);
   assert.equal(wake.rotated, true);
-  assert.equal(worktreeListCalls(state.calls), 2, 'rotation and retirement each prove readiness');
+  assert.equal(worktreeListCalls(state.calls), 3, 'rotation, retirement, and fresh-tab delivery each prove readiness');
   assert.deepEqual(state.terminals.map(terminal => terminal.handle), [sibling.handle, 'term-new-1']);
   assert.equal(agentLaunches(state.calls).length, 1);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
   assert.equal(sendsTo(state.calls, sibling.handle).length, 0);
 });
 
@@ -1210,6 +1207,7 @@ test('a linked standing workspace defaults to provisioning only when the probe p
       })) } }) };
     }
     if (surface === 'agent' && action === 'launch') {
+      assert.equal(request.args.includes('--prompt'), false);
       terminalCount += 1;
       const handle = `term-${terminalCount}`;
       handles.push(handle);
@@ -1218,7 +1216,6 @@ test('a linked standing workspace defaults to provisioning only when the probe p
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
@@ -1275,8 +1272,9 @@ test('a linked standing workspace defaults to provisioning only when the probe p
   assert.equal(delivered.driverConfig?.workspacePath, workspacePath);
   assert.equal(delivered.driverConfig?.terminalHandle, 'term-1');
   assert.equal(delivered.pendingWake, false);
-  const pointers = agentLaunches(calls).filter(call =>
-    promptOf(call).includes(`dealer inbox check --mailbox ${mailboxId} --json`));
+  assert.equal(agentLaunches(calls).length, 1);
+  const pointers = sendsTo(calls, 'term-1').filter(call =>
+    textOf(call).includes(`dealer inbox check --mailbox ${mailboxId} --json`));
   assert.equal(pointers.length, 1);
 
   // A healthy workspace never pays for another `worktree list` inventory.
@@ -1865,10 +1863,12 @@ test('unacked recovery pointer suppresses rotation, and the acknowledged wave op
   assert.equal(launched.args[launched.args.indexOf('--agent') + 1], 'antigravity');
   assert.equal(launched.args[launched.args.indexOf('--worktree') + 1], `path:${workspacePath}`);
   assert.equal(launched.args[launched.args.indexOf('--surface') + 1], 'terminal');
-  assert.match(promptOf(launched), /^You have 1 Dealer message\(s\) in stream:alerts/);
-  assert.equal(/[\r\n]/.test(promptOf(launched)), false);
+  assert.equal(launched.args.includes('--prompt'), false);
   assert.equal(state.calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
-  assert.equal(sendsTo(state.calls, 'term-new-1').length, 0);
+  const freshSends = sendsTo(state.calls, 'term-new-1');
+  assert.equal(freshSends.length, 1);
+  assert.match(textOf(freshSends[0]), /^You have 1 Dealer message\(s\) in stream:alerts/);
+  assert.equal(/[\r\n]/.test(textOf(freshSends[0])), false);
   assert.equal(store.getWakeTarget('stream:alerts')!.driverConfig?.terminalHandle, 'term-new-1');
   assert.equal(store.getWakeTarget('stream:alerts')!.completedWaves, 0);
   // The retained tab keeps its history: it is never reset, cleared or written to again.
@@ -2438,7 +2438,7 @@ test('a pending retirement is still closed after the slot is reconfigured to a f
   );
   assert.equal(store.getWakeTarget(mailboxId)!.driverConfig?.retiredTerminalHandle, undefined);
   assert.equal(agentLaunches(state.calls).length, 1);
-  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 2);
 });
 
 test('a retired terminal already absent from the inventory settles without a warning or defer', async t => {
@@ -2744,7 +2744,9 @@ test('concurrent alert slot wakeups open independent tabs in one workspace', asy
   assert.equal(launches.length, 3);
   for (const [index, result] of results.entries()) {
     assert.equal(result.woke, true, result.reason);
-    assert.ok(launches.some(call => promptOf(call).includes(`dealer inbox check --mailbox ${mailboxes[index]} --json`)));
+    const sends = sendsTo(state.calls, handles[index]);
+    assert.equal(sends.length, 1);
+    assert.ok(textOf(sends[0]).includes(`dealer inbox check --mailbox ${mailboxes[index]} --json`));
   }
 });
 
@@ -3045,7 +3047,8 @@ test('an explicit rotateAfterWaves above one reuses the bound tab until the thre
   assert.equal(state.created, 1);
   assert.equal(store.getWakeTarget('stream:alerts')!.driverConfig?.terminalHandle, 'term-new-1');
   assert.equal(store.getWakeTarget('stream:alerts')!.completedWaves, 0);
-  assert.match(promptOf(agentLaunches(state.calls)[0]), /^You have 1 Dealer message\(s\) in stream:alerts/);
+  assert.equal(agentLaunches(state.calls).length, 1);
+  assert.match(textOf(sendsTo(state.calls, 'term-new-1')[0]), /^You have 1 Dealer message\(s\) in stream:alerts/);
   assert.equal(terminalSends(state.calls).some(call => textOf(call) === '/new'), false);
 });
 
@@ -3105,9 +3108,10 @@ for (const rotateAfterWaves of [1, 2] as const) {
     );
     assert.equal(store.getWakeTarget('stream:retained')!.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(store.getWakeTarget('stream:retained')!.completedWaves, 0);
-    const fresh = agentLaunches(state.calls);
+    assert.equal(agentLaunches(state.calls).length, 1);
+    const fresh = sendsTo(state.calls, 'term-new-1');
     assert.equal(fresh.length, 1);
-    assert.match(promptOf(fresh[0]), /^You have 1 Dealer message\(s\) in stream:retained/);
+    assert.match(textOf(fresh[0]), /^You have 1 Dealer message\(s\) in stream:retained/);
     assert.equal(terminalSends(state.calls).some(call => textOf(call) === '/new'), false);
   });
 }
@@ -4111,8 +4115,9 @@ test('fresh-tab delivery is not blocked by a disconnected retained tab', async t
   assert.equal(delivered.woke, true, delivered.reason);
   assert.equal(state.created, 1);
   assert.equal(sendsTo(state.calls, 'term-dead').length, 0);
-  const pointer = agentLaunches(state.calls)[0];
-  assert.match(promptOf(pointer), /^You have 1 Dealer message\(s\) in stream:fresh-dead/);
+  assert.equal(agentLaunches(state.calls).length, 1);
+  const pointer = sendsTo(state.calls, 'term-new-1')[0];
+  assert.match(textOf(pointer), /^You have 1 Dealer message\(s\) in stream:fresh-dead/);
 });
 
 test('rotation is not blocked by a non-writable retained tab', async t => {
@@ -4158,8 +4163,9 @@ test('rotation is not blocked by a non-writable retained tab', async t => {
     1,
     'the retained tab is never written to again',
   );
-  const pointer = agentLaunches(state.calls)[0];
-  assert.match(promptOf(pointer), /^You have 1 Dealer message\(s\) in stream:rotate-readonly/);
+  assert.equal(agentLaunches(state.calls).length, 1);
+  const pointer = sendsTo(state.calls, 'term-new-1')[0];
+  assert.match(textOf(pointer), /^You have 1 Dealer message\(s\) in stream:rotate-readonly/);
 });
 
 test('refreshTopicBindings keeps a runtime-resolved terminal handle across restarts', async t => {
@@ -6051,10 +6057,11 @@ test('durable spawn survives the account gate and redrives into one dedicated ag
   assert.equal((await service.flushMailbox('task:account-gate', { force: true })).woke, true);
   assert.equal(recovered.getWakeTarget('task:account-gate')!.driverConfig?.terminalHandle, 'term-new-1');
   assert.equal(state.created, 1);
-  assert.equal(launches, 3, 'two failed launches and one native launch delivering the prompt');
+  assert.equal(launches, 3, 'two failed launches and one native launch followed by verified terminal send');
   assert.equal(sendsTo(state.calls, 'bare-shell').length, 0);
-  const launched = agentLaunches(state.calls).at(-1)!;
-  assert.match(promptOf(launched), /Dealer Task dispatched to mailbox task:account-gate/);
+  const sends = sendsTo(state.calls, 'term-new-1');
+  assert.equal(sends.length, 1);
+  assert.match(textOf(sends[0]), /Dealer Task dispatched to mailbox task:account-gate/);
   assert.equal(recovered.getWakeTarget('task:account-gate')!.pendingWake, false);
   assert.ok(state.calls.filter(call => call.args[0] === 'worktree' && call.args[1] === 'set').length >= 2);
 });
@@ -6097,8 +6104,8 @@ test('a named Orca spawn mailbox recovers its own terminal after restart', async
   assert.equal((await wakeup.flushMailbox(mailboxId, { force: true })).woke, true);
   assert.equal(state.calls.filter(call => call.args[0] === 'worktree' && call.args[1] === 'create').length, 1);
   assert.equal(state.created, 1);
-  assert.equal(terminalSends(state.calls).length, 0);
-  assert.match(promptOf(agentLaunches(state.calls).at(-1)!), /dealer inbox check --mailbox named-spawn --json/);
+  assert.equal(terminalSends(state.calls).length, 1);
+  assert.match(textOf(sendsTo(state.calls, 'term-new-1')[0]), /dealer inbox check --mailbox named-spawn --json/);
   assert.equal(recovered.getWakeTarget(mailboxId)?.driverConfig?.dedicatedSpawn, true);
 });
 
@@ -6106,7 +6113,7 @@ test('spawn keeps durable custody through launch, comment and pointer failures',
   // Preparation failures remain retryable; an attempted launch with unknown outcome remains fenced.
   // Neither may turn the already-committed task into a failed dispatcher/CAS handoff.
   const root = directory(t);
-  for (const failure of ['non-start', 'throw', 'rejected', 'rejected-exit1', 'thrown-rejection', 'signal-rejection', 'malformed', 'no-handle', 'unconfirmed-prompt', 'comment']) {
+  for (const failure of ['non-start', 'throw', 'rejected', 'rejected-exit1', 'thrown-rejection', 'signal-rejection', 'malformed', 'no-handle', 'comment', 'send']) {
     const store = new MailboxStore(join(root, `${failure}.json`));
     const calls: CommandRequest[] = [];
     const runner: CommandRunner = async request => {
@@ -6114,6 +6121,7 @@ test('spawn keeps durable custody through launch, comment and pointer failures',
       const operation = request.args.slice(0, 2).join(' ');
       if (operation === 'worktree create') return { stdout: JSON.stringify({ ok: true, result: { path: join(root, failure) } }) };
       if (operation === 'agent launch') {
+        assert.equal(request.args.includes('--prompt'), false);
         assert.equal(new MailboxStore(store.path).getWakeTarget(`task:${failure}`)!.deliveryInDoubt, true,
           'launch uncertainty is durable before the command starts');
         if (failure === 'non-start') throw new CommandNotStartedError('ENOENT');
@@ -6124,19 +6132,18 @@ test('spawn keeps durable custody through launch, comment and pointer failures',
         }
         if (failure === 'malformed') return { stdout: 'broken JSON' };
         if (failure === 'rejected') return { stdout: '{"ok":false}' };
-        if (failure === 'no-handle') return { stdout: '{"ok":true,"result":{"outcome":{"kind":"terminal"},"prompt":{"outcome":"handed-to-terminal"}}}' };
-        if (failure === 'unconfirmed-prompt') return { stdout: '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"task-tab"},"prompt":{"outcome":"failed"}}}' };
+        if (failure === 'no-handle') return { stdout: '{"ok":true,"result":{"outcome":{"kind":"terminal"}}}' };
         return {
           stdout: JSON.stringify({
             ok: true,
             result: {
               outcome: { kind: 'terminal', handle: 'task-tab' },
-              prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
             },
           }),
         };
       }
       if (operation === 'worktree set' && failure === 'comment') throw new Error('comment unavailable');
+      if (operation === 'terminal send' && failure === 'send') throw new Error('send outcome unknown');
       if (operation === 'worktree ps') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [{ path: join(root, failure), worktreeId: failure, unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }] } }) };
       if (operation === 'terminal list') return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'task-tab', connected: true, writable: true, preview: '>', agentIdentity: 'antigravity' }] } }) };
       return { stdout: '{"ok":true}' };
@@ -6192,7 +6199,7 @@ test('task tab disappearing after idle proof is replaced without borrowing anoth
     }
     if (request.args[0] === 'agent' && request.args[1] === 'launch') {
       assert.equal(new MailboxStore(store.path).getWakeTarget('task:race')!.deliveryInDoubt, true);
-      assert.ok(request.args.includes('--prompt'));
+      assert.equal(request.args.includes('--prompt'), false);
     }
     if (request.args[1] === 'wait' && request.args.includes('task-old')) return { stdout: '{"ok":true}' };
     return inventory(request);
@@ -6214,7 +6221,7 @@ test('task tab disappearing after idle proof is replaced without borrowing anoth
   assert.equal(sendsTo(state.calls, 'bare-shell').length, 0);
   assert.equal(sendsTo(state.calls, 'other-agent').length, 0);
   assert.equal(agentLaunches(state.calls).length, 1);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
 });
 
 test('Orca launch classification preserves structured refusal from a real nonzero subprocess', async () => {
@@ -6244,7 +6251,7 @@ test('launch crash and handle persistence failure stay fenced across restart', a
     } else {
       t.mock.method(store, 'commitWakeLaunch', () => { throw new Error('handle persistence failed'); });
       await assert.rejects(launchFencedOrcaWorkspaceTerminal(store, async () => ({
-        stdout: '{"ok":true,"result":{"handle":"created-before-disk-error"}}',
+        stdout: '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"created-before-disk-error"}}}',
       }), mailboxId, { command: 'orca', workspacePath: root }), /persistence failed/);
     }
     const restarted = new MailboxStore(store.path);
@@ -6408,8 +6415,9 @@ test('a claimed Orca terminal still guards its bound conversation until an indep
   const launched = agentLaunches(state.calls)[0]!;
   assert.equal(launched.args[launched.args.indexOf('--agent') + 1], 'antigravity');
   assert.equal(launched.args[launched.args.indexOf('--surface') + 1], 'terminal');
+  assert.equal(launched.args.includes('--prompt'), false);
   assert.equal(sendsTo(state.calls, terminal.handle).length, 0);
-  assert.equal(sendsTo(state.calls, 'term-new-1').length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
   assert.ok(state.terminals.some(row => row.handle === terminal.handle));
 });
 
@@ -6672,9 +6680,10 @@ test('Orca wave rotation opens a fresh conversation when the retiring tab is rea
   const launched = agentLaunches(state.calls)[0]!;
   assert.equal(launched.args[launched.args.indexOf('--agent') + 1], 'antigravity');
   assert.equal(launched.args[launched.args.indexOf('--surface') + 1], 'terminal');
+  assert.equal(launched.args.includes('--prompt'), false);
   assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.retiredSessionId, 'original-session');
   assert.equal(state.terminals.some(row => row.handle === terminal.handle), false);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
 });
 
 for (const [agent, envKey, resumeCommand] of [
@@ -7606,11 +7615,7 @@ for (const kind of ['task', 'stream'] as const) {
       assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, true);
     }
     const promptCommand = (id: string) => {
-      const texts = [
-        ...agentLaunches(fake.state.calls).map(promptOf),
-        ...terminalSends(fake.state.calls).map(textOf),
-      ];
-      const text = texts.reverse().find(text => text.includes(`dealer inbox check --mailbox ${id} --json`));
+      const text = terminalSends(fake.state.calls).map(textOf).reverse().find(text => text.includes(`dealer inbox check --mailbox ${id} --json`));
       assert.ok(text, `missing generated command for ${id}`);
       return text.match(/`(dealer inbox check --mailbox [^`]+)`/)![1].split(' ').slice(1);
     };
@@ -7849,7 +7854,7 @@ test('stale working programStatus older than stateStartedAt or updatedAt does no
   assert.equal(rotated.rotated, true);
   assert.equal(agentLaunches(state.calls).length, 1);
   assert.equal(state.calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
 
   // Confirm equal or newer working observedAt still blocks.
   assert.deepEqual(
@@ -7961,7 +7966,7 @@ test('specific deferral reasons propagate for root busy, stale vs live blocked, 
   });
 });
 
-test('rotate, spawn-unbound, and orca-spawn default launches use native agent launch in one fenced step without terminal create or send', async t => {
+test('rotate, spawn-unbound, and orca-spawn default launches use native agent launch without --prompt and verify delivery via terminal send --wait-submit 15', async t => {
   // 1. Admission predicate sanity checks.
   assert.equal(canUseNativeOrcaAgentLaunch({}), true);
   assert.equal(canUseNativeOrcaAgentLaunch({ agent: 'claude', interactiveCommand: 'claude --dangerously-skip-permissions' }), true);
@@ -8009,32 +8014,42 @@ test('rotate, spawn-unbound, and orca-spawn default launches use native agent la
   for (const call of agentLaunches(state.calls)) {
     assert.equal(call.args[call.args.indexOf('--agent') + 1], 'codex');
     assert.equal(call.args[call.args.indexOf('--surface') + 1], 'terminal');
-    assert.match(promptOf(call), /dealer inbox check --mailbox stream:native --json/);
+    assert.equal(call.args.includes('--prompt'), false);
   }
   assert.equal(state.calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
-  assert.equal(terminalSends(state.calls).length, 0);
+  const sends = terminalSends(state.calls);
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-new-1');
+  assert.equal(sends[1].args[sends[1].args.indexOf('--terminal') + 1], 'term-new-2');
+  for (const send of sends) {
+    assert.ok(send.args.includes('--enter'));
+    assert.equal(send.args[send.args.indexOf('--wait-submit') + 1], '15');
+    assert.match(textOf(send), /dealer inbox check --mailbox stream:native --json/);
+  }
 
   // 3. orca-spawn default interactive launch.
   const spawnPath = join(root, 'spawn-wt');
+  const { runner: spawnWorkspaceRunner, state: spawnState } = fakeOrcaWorkspace(spawnPath);
   const spawnCalls: CommandRequest[] = [];
   const spawnRunner: CommandRunner = async request => {
     spawnCalls.push(request);
     if (request.args[0] === 'worktree' && request.args[1] === 'create') {
-      return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: 'wt-native-spawn' } } }) };
+      return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `repo::${spawnPath}` } } }) };
     }
     if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+      assert.equal(request.args.includes('--prompt'), false);
       assert.equal(new MailboxStore(store.path).getWakeTarget('task:native-spawn')?.deliveryInDoubt, true);
+      spawnState.terminals.push({ handle: 'term-spawn-native', connected: true, writable: true, agentIdentity: 'claude', preview: '> ', tabId: 'term-spawn-native', leafId: 'root' });
       return {
         stdout: JSON.stringify({
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle: 'term-spawn-native' },
-            prompt: { delivery: 'submit', outcome: 'journaled' },
           },
         }),
       };
     }
-    return { stdout: '{"ok":true}' };
+    return spawnWorkspaceRunner(request);
   };
   const spawnReceipt = await createOrcaSpawnExecutorPlugin({
     store,
@@ -8047,8 +8062,13 @@ test('rotate, spawn-unbound, and orca-spawn default launches use native agent la
   assert.equal(spawnReceipt.woke, true);
   assert.equal(store.getWakeTarget('task:native-spawn')?.driverConfig?.terminalHandle, 'term-spawn-native');
   assert.equal(agentLaunches(spawnCalls).length, 1);
+  assert.equal(agentLaunches(spawnCalls)[0].args.includes('--prompt'), false);
   assert.equal(spawnCalls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
-  assert.equal(terminalSends(spawnCalls).length, 0);
+  const spawnSends = terminalSends(spawnCalls);
+  assert.equal(spawnSends.length, 1);
+  assert.equal(spawnSends[0].args[spawnSends[0].args.indexOf('--terminal') + 1], 'term-spawn-native');
+  assert.equal(spawnSends[0].args[spawnSends[0].args.indexOf('--wait-submit') + 1], '15');
+  assert.match(textOf(spawnSends[0]), /task:native-spawn/);
 });
 
 test('custom interactiveCommand and sessionId resume retain terminal create plus terminal send path', async t => {
@@ -8082,10 +8102,32 @@ test('custom interactiveCommand and sessionId resume retain terminal create plus
   }
 });
 
-test('launchOrcaAgentWithPrompt refusal defers cleanly while unconfirmed prompt outcome fences without terminal create fallback', async t => {
-  // 1. Direct unit check on launchOrcaAgentWithPrompt receipt validation.
+test('launchNativeOrcaAgentTerminal classifies valid, refusal, and uncertain/invalid outcomes without terminal create fallback', async t => {
+  // 1. Direct unit checks on launchNativeOrcaAgentTerminal arguments & receipt validation.
+  let observedArgs: readonly string[] = [];
+  const valid = await launchNativeOrcaAgentTerminal(
+    async request => {
+      observedArgs = request.args;
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'terminal', handle: ' term-ok-1 ' } },
+        }),
+      };
+    },
+    'orca',
+    '/workspace',
+    undefined,
+    { agent: 'antigravity' },
+  );
+  assert.equal(valid.handle, 'term-ok-1');
+  assert.deepEqual(observedArgs, [
+    'agent', 'launch', '--agent', 'antigravity', '--worktree', 'path:/workspace', '--surface', 'terminal', '--json',
+  ]);
+  assert.equal(observedArgs.includes('--prompt'), false);
+
   await assert.rejects(
-    launchOrcaAgentWithPrompt(
+    launchNativeOrcaAgentTerminal(
       async () => ({
         stdout: JSON.stringify({ ok: false, error: { code: 'selector_not_found', message: 'missing' } }),
         exitCode: 1,
@@ -8093,13 +8135,13 @@ test('launchOrcaAgentWithPrompt refusal defers cleanly while unconfirmed prompt 
       'orca',
       '/workspace',
       undefined,
-      { agent: 'antigravity', prompt: 'hello' },
+      { agent: 'antigravity' },
     ),
     OrcaTerminalLaunchRejectedError,
   );
   // Uncertain ok:false carrying operationId must NOT be treated as a safe pre-effect refusal.
   await assert.rejects(
-    launchOrcaAgentWithPrompt(
+    launchNativeOrcaAgentTerminal(
       async () => ({
         stdout: JSON.stringify({
           ok: false,
@@ -8110,68 +8152,50 @@ test('launchOrcaAgentWithPrompt refusal defers cleanly while unconfirmed prompt 
       'orca',
       '/workspace',
       undefined,
-      { agent: 'antigravity', prompt: 'hello' },
+      { agent: 'antigravity' },
     ),
     error => !(error instanceof OrcaTerminalLaunchRejectedError) && /uncertain/i.test(String(error)),
   );
+  for (const [stdout, pattern] of [
+    [JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle: '' } } }), /returned no terminal handle/],
+    [JSON.stringify({ ok: true, result: { outcome: { kind: 'chat', handle: 'chat-1' } } }), /did not start a terminal/],
+    ['not-json', /invalid JSON/],
+  ] as const) {
+    await assert.rejects(
+      launchNativeOrcaAgentTerminal(
+        async () => ({ stdout }),
+        'orca',
+        '/workspace',
+        undefined,
+        { agent: 'antigravity' },
+      ),
+      error => !(error instanceof OrcaTerminalLaunchRejectedError) && pattern.test(String(error)),
+    );
+  }
 
-  // 2. End-to-end redrive check: refusal defers without fence; unconfirmed/failed/malformed outcomes fence without terminal create fallback.
+  // 2. End-to-end redrive check: refusal defers without fence; uncertain/malformed/invalid outcomes fence without terminal create fallback.
   for (const scenario of [
     'refusal',
-    'unconfirmed-prompt',
-    'failed-prompt',
-    'missing-prompt',
     'missing-handle',
     'non-terminal-kind',
     'uncertain-op-id',
+    'malformed-json',
   ] as const) {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
     const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
     const runner: CommandRunner = async request => {
       if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+        assert.equal(request.args.includes('--prompt'), false);
         state.calls.push(request);
         if (scenario === 'refusal') {
           return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code: 'account_gate', message: 'not logged in' } }) };
-        }
-        if (scenario === 'unconfirmed-prompt') {
-          return {
-            stdout: JSON.stringify({
-              ok: true,
-              result: {
-                outcome: { kind: 'terminal', handle: 'term-maybe' },
-                prompt: { delivery: 'submit', outcome: 'unconfirmed', detail: 'submit timed out' },
-              },
-            }),
-          };
-        }
-        if (scenario === 'failed-prompt') {
-          return {
-            stdout: JSON.stringify({
-              ok: true,
-              result: {
-                outcome: { kind: 'terminal', handle: 'term-maybe' },
-                prompt: { delivery: 'submit', outcome: 'failed', reason: 'pty closed' },
-              },
-            }),
-          };
-        }
-        if (scenario === 'missing-prompt') {
-          return {
-            stdout: JSON.stringify({
-              ok: true,
-              result: { outcome: { kind: 'terminal', handle: 'term-maybe' } },
-            }),
-          };
         }
         if (scenario === 'missing-handle') {
           return {
             stdout: JSON.stringify({
               ok: true,
-              result: {
-                outcome: { kind: 'terminal', handle: '   ' },
-                prompt: { delivery: 'submit', outcome: 'not-delivered' },
-              },
+              result: { outcome: { kind: 'terminal', handle: '   ' } },
             }),
           };
         }
@@ -8184,13 +8208,13 @@ test('launchOrcaAgentWithPrompt refusal defers cleanly while unconfirmed prompt 
             }),
           };
         }
+        if (scenario === 'malformed-json') {
+          return { stdout: '{not-json' };
+        }
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: {
-              outcome: { kind: 'chat', handle: 'chat-1' },
-              prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
-            },
+            result: { outcome: { kind: 'chat', handle: 'chat-1' } },
           }),
         };
       }
@@ -8249,6 +8273,7 @@ test('unresolved native agent launch stays fenced across consumer check/ack and 
   let launchCalls = 0;
   const runner: CommandRunner = async request => {
     if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+      assert.equal(request.args.includes('--prompt'), false);
       launchCalls += 1;
       state.calls.push(request);
       launchStarted();
@@ -8378,7 +8403,7 @@ test('delayed native agent launch receipt preserves post-launch ack and still ro
   const firstRotatePromise = service.flushMailbox(mailboxId, { force: true });
   await started;
 
-  // Fast consumer in the newly launched tab claims and acknowledges wave-2 before launch RPC returns.
+  // Fast consumer claims and acknowledges wave-2 while the native launch RPC is still in flight.
   const lease = store.check({ mailboxId });
   assert.equal(lease.items.length, 1);
   store.ack(lease.deliveryId!, mailboxId);
@@ -8410,88 +8435,135 @@ test('delayed native agent launch receipt preserves post-launch ack and still ro
   assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, 'term-new-2');
   assert.equal(store.getWakeTarget(mailboxId)?.completedWaves, 0);
   assert.equal(agentLaunches(state.calls).length, 2);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
+  assert.equal(sendsTo(state.calls, 'term-new-2').length, 1);
 });
 
-test('launchOrcaAgentWithPrompt classifies confirmed, not-delivered, and unknown prompt outcomes', async () => {
-  const confirmed = await launchOrcaAgentWithPrompt(
-    async () => ({
-      stdout: JSON.stringify({
-        ok: true,
-        result: {
-          outcome: { kind: 'terminal', handle: ' term-ok-1 ' },
-          prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
+test('native launch followed by missing turn_started (Eligibility Check EOF) parks deliveryInDoubt with pendingDelivery on committed handle', async t => {
+  // Reproduces Dec 4 stream:inbox incident: `agy` launches cleanly, accepts bytes into PTY,
+  // then fails Eligibility Check EOF and resets to blank `>` without emitting `turn_started`.
+  const eofSendReceipt = {
+    ok: true,
+    result: {
+      send: {
+        accepted: true,
+        requestId: 'req-eligibility-eof',
+        prompt: {
+          provider: 'antigravity',
+          observation: 'supported',
+          stages: ['input_accepted'],
         },
-      }),
-    }),
-    'orca',
-    '/workspace',
-    undefined,
-    { agent: 'antigravity', prompt: 'hello' },
-  );
-  assert.equal(confirmed.handle, 'term-ok-1');
-  assert.equal(confirmed.promptDelivered, true);
+      },
+    },
+  };
 
-  const notDelivered = await launchOrcaAgentWithPrompt(
-    async () => ({
-      stdout: JSON.stringify({
-        ok: true,
-        result: {
-          outcome: { kind: 'terminal', handle: 'term-nd-1' },
-          prompt: { delivery: 'submit', outcome: 'not-delivered' },
-        },
-      }),
-    }),
-    'orca',
-    '/workspace',
-    undefined,
-    { agent: 'antigravity', prompt: 'hello' },
-  );
-  assert.equal(notDelivered.handle, 'term-nd-1');
-  assert.equal(notDelivered.promptDelivered, false);
-  assert.equal(notDelivered.promptOutcome, 'not-delivered');
-
-  for (const [payload, pattern] of [
-    [
-      { ok: true, result: { outcome: { kind: 'terminal', handle: 'term-u' }, prompt: { outcome: 'unconfirmed', detail: 'submit timed out' } } },
-      /did not confirm prompt delivery \(outcome=unconfirmed\): submit timed out/,
-    ],
-    [
-      { ok: true, result: { outcome: { kind: 'terminal', handle: 'term-f' }, prompt: { outcome: 'failed', reason: 'pty closed' } } },
-      /did not confirm prompt delivery \(outcome=failed\): pty closed/,
-    ],
-    [
-      { ok: true, result: { outcome: { kind: 'terminal', handle: 'term-m' } } },
-      /did not confirm prompt delivery \(outcome=missing\)/,
-    ],
-    [
-      { ok: true, result: { outcome: { kind: 'terminal', handle: '' }, prompt: { outcome: 'not-delivered' } } },
-      /returned no terminal handle/,
-    ],
-    [
-      { ok: true, result: { outcome: { kind: 'chat', handle: 'chat-1' }, prompt: { outcome: 'not-delivered' } } },
-      /did not start a terminal/,
-    ],
-  ] as const) {
-    await assert.rejects(
-      launchOrcaAgentWithPrompt(
-        async () => ({ stdout: JSON.stringify(payload) }),
-        'orca',
-        '/workspace',
-        undefined,
-        { agent: 'antigravity', prompt: 'hello' },
-      ),
-      error => !(error instanceof OrcaTerminalLaunchRejectedError) && pattern.test(String(error)),
-    );
-  }
-});
-
-test('orca-spawn handles native agent launch not-delivered by committing handle and delivering on same terminal', async t => {
-  // 1. not-delivered + fresh tab becomes idle immediately -> commits handle, clears fence, sends pointer on same handle.
+  // 1. WakeupRedriveService (`stream:inbox`): parks deliveryInDoubt + pendingDelivery on committed handle, no duplicate tab, self-heals on consumer claim.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const spawnPath = join(root, 'spawn-nd-idle');
+    const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
+    const runner: CommandRunner = async request => {
+      if (request.args[0] === 'terminal' && request.args[1] === 'send') {
+        state.calls.push(request);
+        return { stdout: JSON.stringify(eofSendReceipt) };
+      }
+      return baseRunner(request);
+    };
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    const mailboxId = 'stream:inbox';
+    store.enqueue([alert('REQ-20261204-b53b')], {
+      mailboxId,
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        rotateAfterWaves: 1,
+        driverConfig: { workspacePath: root, agent: 'antigravity' },
+      },
+    });
+
+    const flushed = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(flushed.woke, false);
+    assert.match(flushed.reason ?? '', /Orca prompt turn not observed/);
+
+    const parked = store.getWakeTarget(mailboxId)!;
+    assert.equal(parked.driverConfig?.terminalHandle, 'term-new-1', 'launched terminal handle stays committed');
+    assert.equal(parked.deliveryInDoubt, true, 'missing turn_started must fence instead of silently clearing pendingWake');
+    assert.equal(parked.pendingWake, false);
+    assert.ok(parked.pendingDelivery, 'pointer fence records pendingDelivery for #43 consumer self-heal');
+    assert.equal(parked.pendingDelivery.bindingRevision, parked.bindingRevision);
+    assert.equal(agentLaunches(state.calls).length, 1);
+    assert.equal(agentLaunches(state.calls)[0].args.includes('--prompt'), false);
+    assert.equal(terminalSends(state.calls).length, 1);
+    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--wait-submit') + 1], '15');
+
+    // Subsequent forced flush must NOT open a duplicate tab or blindly resend while fenced.
+    const blocked = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(blocked.woke, false);
+    assert.equal(agentLaunches(state.calls).length, 1);
+    assert.equal(terminalSends(state.calls).length, 1);
+
+    // #43 self-heal: consumer claiming the recorded batch clears the fence and pins the committed session.
+    const claimed = store.check({ mailboxId });
+    assert.equal(claimed.items.length, 1);
+    const healed = store.getWakeTarget(mailboxId)!;
+    assert.equal(healed.deliveryInDoubt, undefined);
+    assert.equal(healed.pendingDelivery, undefined);
+    assert.equal(store.getWakeTarget('terminal:term-new-1')?.driverConfig?.terminalHandle, 'term-new-1');
+  }
+
+  // 2. orca-spawn (`task:eligibility-eof`): identical verified delivery fence on committed handle.
+  {
+    const root = directory(t);
+    const store = new MailboxStore(join(root, 'mailbox.json'));
+    const spawnPath = join(root, 'spawn-eof');
+    const { runner: workspaceRunner, state } = fakeOrcaWorkspace(spawnPath);
+    const calls: CommandRequest[] = [];
+    const runner: CommandRunner = async request => {
+      calls.push(request);
+      if (request.args[0] === 'worktree' && request.args[1] === 'create') {
+        return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `repo::${spawnPath}` } } }) };
+      }
+      if (request.args[0] === 'terminal' && request.args[1] === 'send') {
+        return { stdout: JSON.stringify(eofSendReceipt) };
+      }
+      return workspaceRunner(request);
+    };
+
+    const receipt = await createOrcaSpawnExecutorPlugin({
+      store,
+      commandRunner: runner,
+      cwd: root,
+      noParent: true,
+      interactive: true,
+      agent: 'antigravity',
+    }).execute([alert('eligibility-eof')], {} as ExecutionContext);
+
+    assert.equal(receipt.woke, false);
+    assert.match(String(receipt.reason), /Orca prompt turn not observed/);
+    const parked = store.getWakeTarget('task:eligibility-eof')!;
+    assert.equal(parked.driverConfig?.terminalHandle, 'term-new-1');
+    assert.equal(parked.deliveryInDoubt, true);
+    assert.equal(parked.pendingWake, false);
+    assert.ok(parked.pendingDelivery);
+    assert.equal(agentLaunches(calls).length, 1);
+    assert.equal(agentLaunches(calls)[0].args.includes('--prompt'), false);
+    assert.equal(terminalSends(calls).length, 1);
+    assert.equal(state.created, 1);
+  }
+});
+
+test('orca-spawn native launch commits handle and delivers on same terminal across immediate and deferred tui-idle', async t => {
+  // 1. Fresh tab becomes idle immediately -> commits handle, clears launch fence, verifies delivery via terminal send.
+  {
+    const root = directory(t);
+    const store = new MailboxStore(join(root, 'mailbox.json'));
+    const spawnPath = join(root, 'spawn-native-idle');
     const { runner: workspaceRunner, state } = fakeOrcaWorkspace(spawnPath);
     const calls: CommandRequest[] = [];
     const runner: CommandRunner = async request => {
@@ -8500,14 +8572,12 @@ test('orca-spawn handles native agent launch not-delivered by committing handle 
         return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `repo::${spawnPath}` } } }) };
       }
       if (request.args[0] === 'agent' && request.args[1] === 'launch') {
-        state.terminals.push({ handle: 'term-spawn-nd-idle', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'term-spawn-nd-idle', leafId: 'root' });
+        assert.equal(request.args.includes('--prompt'), false);
+        state.terminals.push({ handle: 'term-spawn-native-idle', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'term-spawn-native-idle', leafId: 'root' });
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: {
-              outcome: { kind: 'terminal', handle: 'term-spawn-nd-idle' },
-              prompt: { delivery: 'submit', outcome: 'not-delivered' },
-            },
+            result: { outcome: { kind: 'terminal', handle: 'term-spawn-native-idle' } },
           }),
         };
       }
@@ -8521,26 +8591,27 @@ test('orca-spawn handles native agent launch not-delivered by committing handle 
       noParent: true,
       interactive: true,
       agent: 'antigravity',
-    }).execute([alert('spawn-nd-idle')], {} as ExecutionContext);
+    }).execute([alert('spawn-native-idle')], {} as ExecutionContext);
 
     assert.equal(receipt.woke, true);
-    const target = store.getWakeTarget('task:spawn-nd-idle')!;
-    assert.equal(target.driverConfig?.terminalHandle, 'term-spawn-nd-idle');
+    const target = store.getWakeTarget('task:spawn-native-idle')!;
+    assert.equal(target.driverConfig?.terminalHandle, 'term-spawn-native-idle');
     assert.equal(target.deliveryInDoubt, undefined);
     assert.equal(target.pendingWake, false);
     assert.equal(agentLaunches(calls).length, 1);
     assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
     const sends = terminalSends(calls);
     assert.equal(sends.length, 1);
-    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-spawn-nd-idle');
-    assert.match(textOf(sends[0]), /task:spawn-nd-idle/);
+    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-spawn-native-idle');
+    assert.equal(sends[0].args[sends[0].args.indexOf('--wait-submit') + 1], '15');
+    assert.match(textOf(sends[0]), /task:spawn-native-idle/);
   }
 
-  // 2. not-delivered + fresh tab not yet idle -> commits handle, clears fence, retains pendingWake, redrive finishes on same handle.
+  // 2. Fresh tab not yet idle -> commits handle, clears launch fence, retains pendingWake, redrive finishes on same handle.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const spawnPath = join(root, 'spawn-nd-wait');
+    const spawnPath = join(root, 'spawn-native-wait');
     const { runner: workspaceRunner, state } = fakeOrcaWorkspace(spawnPath);
     state.waitOk = false;
     const calls: CommandRequest[] = [];
@@ -8550,14 +8621,12 @@ test('orca-spawn handles native agent launch not-delivered by committing handle 
         return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `repo::${spawnPath}` } } }) };
       }
       if (request.args[0] === 'agent' && request.args[1] === 'launch') {
-        state.terminals.push({ handle: 'term-spawn-nd-wait', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'term-spawn-nd-wait', leafId: 'root' });
+        assert.equal(request.args.includes('--prompt'), false);
+        state.terminals.push({ handle: 'term-spawn-native-wait', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'term-spawn-native-wait', leafId: 'root' });
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: {
-              outcome: { kind: 'terminal', handle: 'term-spawn-nd-wait' },
-              prompt: { delivery: 'submit', outcome: 'not-delivered' },
-            },
+            result: { outcome: { kind: 'terminal', handle: 'term-spawn-native-wait' } },
           }),
         };
       }
@@ -8579,66 +8648,57 @@ test('orca-spawn handles native agent launch not-delivered by committing handle 
       noParent: true,
       interactive: true,
       agent: 'antigravity',
-    }).execute([alert('spawn-nd-wait')], {} as ExecutionContext);
+    }).execute([alert('spawn-native-wait')], {} as ExecutionContext);
 
     assert.equal(receipt.woke, false);
-    const targetAfterSpawn = store.getWakeTarget('task:spawn-nd-wait')!;
-    assert.equal(targetAfterSpawn.driverConfig?.terminalHandle, 'term-spawn-nd-wait');
+    const targetAfterSpawn = store.getWakeTarget('task:spawn-native-wait')!;
+    assert.equal(targetAfterSpawn.driverConfig?.terminalHandle, 'term-spawn-native-wait');
     assert.equal(targetAfterSpawn.deliveryInDoubt, undefined);
     assert.equal(targetAfterSpawn.pendingWake, true);
     assert.equal(terminalSends(calls).length, 0);
 
     state.waitOk = true;
-    const redriven = await service.flushMailbox('task:spawn-nd-wait', { force: true });
+    const redriven = await service.flushMailbox('task:spawn-native-wait', { force: true });
     assert.equal(redriven.woke, true, redriven.reason);
     assert.equal(agentLaunches(calls).length, 1, 'redrive must reuse the committed handle without a second launch');
     assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
     const sends = terminalSends(calls);
     assert.equal(sends.length, 1);
-    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-spawn-nd-wait');
-    assert.equal(store.getWakeTarget('task:spawn-nd-wait')?.pendingWake, false);
-    assert.equal(store.getWakeTarget('task:spawn-nd-wait')?.deliveryInDoubt, undefined);
+    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-spawn-native-wait');
+    assert.equal(sends[0].args[sends[0].args.indexOf('--wait-submit') + 1], '15');
+    assert.equal(store.getWakeTarget('task:spawn-native-wait')?.pendingWake, false);
+    assert.equal(store.getWakeTarget('task:spawn-native-wait')?.deliveryInDoubt, undefined);
   }
 });
 
-test('WakeupRedriveService handles native agent launch not-delivered across rotate, spawn-unbound, recover-absent, and reuse-create', async t => {
-  const wrapNotDelivered = (baseRunner: CommandRunner): CommandRunner => async request => {
-    const result = await baseRunner(request);
-    if (request.args[0] === 'agent' && request.args[1] === 'launch') {
-      const parsed = JSON.parse(result.stdout);
-      parsed.result.prompt = { delivery: 'submit', outcome: 'not-delivered' };
-      return { ...result, stdout: JSON.stringify(parsed) };
-    }
-    return result;
-  };
-
-  // 1. rotate + not-delivered + immediate idle -> commits handle, retires old tab, sends pointer & pins session.
+test('WakeupRedriveService uses native launch without --prompt plus verified terminal send across rotate, spawn-unbound, recover-absent, and reuse-create', async t => {
+  // 1. rotate + immediate idle -> commits handle, retires old tab, sends pointer & pins session.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const { runner: baseRunner, state } = fakeOrcaWorkspace(root, [
+    const { runner, state } = fakeOrcaWorkspace(root, [
       { handle: 'term-old', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'old', leafId: 'root' },
     ]);
     const service = new WakeupRedriveService({
       store,
       flushIntervalMs: 100_000,
-      drivers: createTestWakeupDrivers({ commandRunner: wrapNotDelivered(baseRunner) }),
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
     });
     t.after(() => service.stop());
 
-    store.upsertWakeTarget('stream:rot-nd-idle', {
+    store.upsertWakeTarget('stream:rot-native-idle', {
       driver: 'orca-terminal',
       coalesceMs: 0,
       rotateAfterWaves: 1,
       completedWaves: 1,
       driverConfig: { workspacePath: root, terminalHandle: 'term-old', agent: 'antigravity' },
     });
-    store.enqueue([alert('rot-nd-1')], { mailboxId: 'stream:rot-nd-idle' });
+    store.enqueue([alert('rot-native-1')], { mailboxId: 'stream:rot-native-idle' });
 
-    const flushed = await service.flushMailbox('stream:rot-nd-idle', { force: true });
+    const flushed = await service.flushMailbox('stream:rot-native-idle', { force: true });
     assert.equal(flushed.woke, true, flushed.reason);
     assert.equal(flushed.rotated, true);
-    const settled = store.getWakeTarget('stream:rot-nd-idle')!;
+    const settled = store.getWakeTarget('stream:rot-native-idle')!;
     assert.equal(settled.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(settled.driverConfig?.retiredTerminalHandle, undefined);
     assert.equal(settled.completedWaves, 0);
@@ -8653,7 +8713,7 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
     assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-new-1');
   }
 
-  // 2. rotate + not-delivered + not-idle -> commits handle, retires old tab, defers with rotated: true, next flush delivers on same handle.
+  // 2. rotate + not-idle -> commits handle, retires old tab, defers with rotated: true, next flush delivers on same handle.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -8666,7 +8726,7 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
         state.calls.push(request);
         return { stdout: JSON.stringify({ ok: false }) };
       }
-      return wrapNotDelivered(baseRunner)(request);
+      return baseRunner(request);
     };
     const service = new WakeupRedriveService({
       store,
@@ -8675,19 +8735,19 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
     });
     t.after(() => service.stop());
 
-    store.upsertWakeTarget('stream:rot-nd-wait', {
+    store.upsertWakeTarget('stream:rot-native-wait', {
       driver: 'orca-terminal',
       coalesceMs: 0,
       rotateAfterWaves: 1,
       completedWaves: 1,
       driverConfig: { workspacePath: root, terminalHandle: 'term-old', agent: 'antigravity' },
     });
-    store.enqueue([alert('rot-nd-wait-1')], { mailboxId: 'stream:rot-nd-wait' });
+    store.enqueue([alert('rot-native-wait-1')], { mailboxId: 'stream:rot-native-wait' });
 
-    const deferred = await service.flushMailbox('stream:rot-nd-wait', { force: true });
+    const deferred = await service.flushMailbox('stream:rot-native-wait', { force: true });
     assert.equal(deferred.woke, false);
     assert.equal(deferred.rotated, true);
-    const afterDefer = store.getWakeTarget('stream:rot-nd-wait')!;
+    const afterDefer = store.getWakeTarget('stream:rot-native-wait')!;
     assert.equal(afterDefer.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(afterDefer.driverConfig?.retiredTerminalHandle, undefined);
     assert.equal(afterDefer.deliveryInDoubt, undefined);
@@ -8697,7 +8757,7 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
     assert.equal(terminalSends(state.calls).length, 0);
 
     failNewTabWait = false;
-    const delivered = await service.flushMailbox('stream:rot-nd-wait', { force: true });
+    const delivered = await service.flushMailbox('stream:rot-native-wait', { force: true });
     assert.equal(delivered.woke, true, delivered.reason);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
@@ -8707,21 +8767,21 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
     assert.equal(store.getWakeTarget('terminal:term-new-1')?.driverConfig?.terminalHandle, 'term-new-1');
   }
 
-  // 3. spawn-unbound + not-delivered + not-idle -> redrive delivers on committed handle.
+  // 3. spawn-unbound + not-idle -> redrive delivers on committed handle.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
+    const { runner, state } = fakeOrcaWorkspace(root);
     state.waitOk = false;
     const service = new WakeupRedriveService({
       store,
       flushIntervalMs: 100_000,
-      drivers: createTestWakeupDrivers({ commandRunner: wrapNotDelivered(baseRunner) }),
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
     });
     t.after(() => service.stop());
 
-    store.enqueue([alert('unbound-nd-1')], {
-      mailboxId: 'stream:unbound-nd',
+    store.enqueue([alert('unbound-native-1')], {
+      mailboxId: 'stream:unbound-native',
       wakeTarget: {
         driver: 'orca-terminal',
         coalesceMs: 0,
@@ -8729,64 +8789,64 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
         driverConfig: { workspacePath: root, agent: 'codex' },
       },
     });
-    const first = await service.flushMailbox('stream:unbound-nd', { force: true });
+    const first = await service.flushMailbox('stream:unbound-native', { force: true });
     assert.equal(first.woke, false);
-    assert.equal(store.getWakeTarget('stream:unbound-nd')?.driverConfig?.terminalHandle, 'term-new-1');
-    assert.equal(store.getWakeTarget('stream:unbound-nd')?.deliveryInDoubt, undefined);
-    assert.equal(store.getWakeTarget('stream:unbound-nd')?.pendingWake, true);
+    assert.equal(store.getWakeTarget('stream:unbound-native')?.driverConfig?.terminalHandle, 'term-new-1');
+    assert.equal(store.getWakeTarget('stream:unbound-native')?.deliveryInDoubt, undefined);
+    assert.equal(store.getWakeTarget('stream:unbound-native')?.pendingWake, true);
 
     state.waitOk = true;
-    const second = await service.flushMailbox('stream:unbound-nd', { force: true });
+    const second = await service.flushMailbox('stream:unbound-native', { force: true });
     assert.equal(second.woke, true, second.reason);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(terminalSends(state.calls).length, 1);
     assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--terminal') + 1], 'term-new-1');
   }
 
-  // 4. recover-absent + not-delivered + immediate idle -> commits new handle and sends pointer without second tab.
+  // 4. recover-absent + immediate idle -> commits new handle and sends pointer without second tab.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
+    const { runner, state } = fakeOrcaWorkspace(root);
     const service = new WakeupRedriveService({
       store,
       flushIntervalMs: 100_000,
-      drivers: createTestWakeupDrivers({ commandRunner: wrapNotDelivered(baseRunner) }),
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
     });
     t.after(() => service.stop());
 
-    store.upsertWakeTarget('stream:recover-nd', {
+    store.upsertWakeTarget('stream:recover-native', {
       driver: 'orca-terminal',
       coalesceMs: 0,
       rotateAfterWaves: 1,
       driverConfig: { workspacePath: root, terminalHandle: 'term-gone', agent: 'antigravity' },
     });
-    store.enqueue([alert('recover-nd-1')], { mailboxId: 'stream:recover-nd' });
+    store.enqueue([alert('recover-native-1')], { mailboxId: 'stream:recover-native' });
 
-    const flushed = await service.flushMailbox('stream:recover-nd', { force: true });
+    const flushed = await service.flushMailbox('stream:recover-native', { force: true });
     assert.equal(flushed.woke, true, flushed.reason);
-    assert.equal(store.getWakeTarget('stream:recover-nd')?.driverConfig?.terminalHandle, 'term-new-1');
-    assert.equal(store.getWakeTarget('stream:recover-nd')?.deliveryInDoubt, undefined);
+    assert.equal(store.getWakeTarget('stream:recover-native')?.driverConfig?.terminalHandle, 'term-new-1');
+    assert.equal(store.getWakeTarget('stream:recover-native')?.deliveryInDoubt, undefined);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
     assert.equal(terminalSends(state.calls).length, 1);
     assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--terminal') + 1], 'term-new-1');
   }
 
-  // 5. reuse -> create (non-dedicated unbound target) + not-delivered + immediate idle -> commits handle and sends pointer.
+  // 5. reuse -> create (non-dedicated unbound target) + immediate idle -> commits handle and sends pointer.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
+    const { runner, state } = fakeOrcaWorkspace(root);
     const service = new WakeupRedriveService({
       store,
       flushIntervalMs: 100_000,
-      drivers: createTestWakeupDrivers({ commandRunner: wrapNotDelivered(baseRunner) }),
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
     });
     t.after(() => service.stop());
 
-    store.enqueue([alert('reuse-create-nd-1')], {
-      mailboxId: 'stream:reuse-create-nd',
+    store.enqueue([alert('reuse-create-native-1')], {
+      mailboxId: 'stream:reuse-create-native',
       wakeTarget: {
         driver: 'orca-terminal',
         coalesceMs: 0,
@@ -8794,10 +8854,10 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
       },
     });
 
-    const flushed = await service.flushMailbox('stream:reuse-create-nd', { force: true });
+    const flushed = await service.flushMailbox('stream:reuse-create-native', { force: true });
     assert.equal(flushed.woke, true, flushed.reason);
-    assert.equal(store.getWakeTarget('stream:reuse-create-nd')?.driverConfig?.terminalHandle, 'term-new-1');
-    assert.equal(store.getWakeTarget('stream:reuse-create-nd')?.deliveryInDoubt, undefined);
+    assert.equal(store.getWakeTarget('stream:reuse-create-native')?.driverConfig?.terminalHandle, 'term-new-1');
+    assert.equal(store.getWakeTarget('stream:reuse-create-native')?.deliveryInDoubt, undefined);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
     assert.equal(terminalSends(state.calls).length, 1);
@@ -8805,7 +8865,7 @@ test('WakeupRedriveService handles native agent launch not-delivered across rota
   }
 });
 
-test('native agent launch not-delivered resets deliveryBegun before fresh-tab idle wait and respects concurrent rebind', async t => {
+test('native agent launch defers cleanly on fresh-tab idle wait error and respects concurrent rebind', async t => {
   // 1. Transient error thrown by waitFreshTabIdle after commitWakeLaunch must defer cleanly, never misclassify as consumer-confirmed.
   {
     const root = directory(t);
@@ -8813,12 +8873,6 @@ test('native agent launch not-delivered resets deliveryBegun before fresh-tab id
     const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
     let throwWaitOnce = true;
     const runner: CommandRunner = async request => {
-      if (request.args[0] === 'agent' && request.args[1] === 'launch') {
-        const result = await baseRunner(request);
-        const parsed = JSON.parse(result.stdout);
-        parsed.result.prompt = { delivery: 'submit', outcome: 'not-delivered' };
-        return { ...result, stdout: JSON.stringify(parsed) };
-      }
       if (request.args[0] === 'terminal' && request.args[1] === 'wait' && throwWaitOnce) {
         throwWaitOnce = false;
         state.calls.push(request);
@@ -8833,8 +8887,8 @@ test('native agent launch not-delivered resets deliveryBegun before fresh-tab id
     });
     t.after(() => service.stop());
 
-    store.enqueue([alert('nd-transient-1')], {
-      mailboxId: 'stream:nd-transient',
+    store.enqueue([alert('native-transient-1')], {
+      mailboxId: 'stream:native-transient',
       wakeTarget: {
         driver: 'orca-terminal',
         coalesceMs: 0,
@@ -8843,17 +8897,17 @@ test('native agent launch not-delivered resets deliveryBegun before fresh-tab id
       },
     });
 
-    const failedWait = await service.flushMailbox('stream:nd-transient', { force: true });
+    const failedWait = await service.flushMailbox('stream:native-transient', { force: true });
     assert.equal(failedWait.woke, false);
     assert.match(failedWait.reason ?? '', /transient ipc disconnect/);
     assert.doesNotMatch(failedWait.reason ?? '', /Wake delivery already confirmed by consumer/);
-    const afterFailure = store.getWakeTarget('stream:nd-transient')!;
+    const afterFailure = store.getWakeTarget('stream:native-transient')!;
     assert.equal(afterFailure.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(afterFailure.deliveryInDoubt, undefined);
     assert.equal(afterFailure.pendingWake, true);
     assert.equal(afterFailure.attemptCount, 1);
 
-    const recovered = await service.flushMailbox('stream:nd-transient', { force: true });
+    const recovered = await service.flushMailbox('stream:native-transient', { force: true });
     assert.equal(recovered.woke, true, recovered.reason);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(terminalSends(state.calls).length, 1);
@@ -8877,16 +8931,14 @@ test('native agent launch not-delivered resets deliveryBegun before fresh-tab id
     });
     const runner: CommandRunner = async request => {
       if (request.args[0] === 'agent' && request.args[1] === 'launch') {
+        assert.equal(request.args.includes('--prompt'), false);
         state.calls.push(request);
         launchStarted();
         await gate;
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: {
-              outcome: { kind: 'terminal', handle: 'term-stale-launch' },
-              prompt: { delivery: 'submit', outcome: 'not-delivered' },
-            },
+            result: { outcome: { kind: 'terminal', handle: 'term-stale-launch' } },
           }),
         };
       }
@@ -8899,8 +8951,8 @@ test('native agent launch not-delivered resets deliveryBegun before fresh-tab id
     });
     t.after(() => service.stop());
 
-    const mailboxId = 'stream:nd-rebind';
-    store.enqueue([alert('nd-rebind-1')], {
+    const mailboxId = 'stream:native-rebind';
+    store.enqueue([alert('native-rebind-1')], {
       mailboxId,
       wakeTarget: {
         driver: 'orca-terminal',
@@ -8913,7 +8965,7 @@ test('native agent launch not-delivered resets deliveryBegun before fresh-tab id
     const flushPromise = service.flushMailbox(mailboxId, { force: true });
     await started;
 
-    // Concurrent rebind advances bindingRevision before not-delivered launch returns.
+    // Concurrent rebind advances bindingRevision before native launch returns.
     store.upsertWakeTarget(mailboxId, {
       driver: 'orca-terminal',
       coalesceMs: 0,
