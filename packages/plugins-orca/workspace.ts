@@ -1181,11 +1181,10 @@ export function isOrcaLaunchConfigCompatible(options: {
 export class OrcaTerminalLaunchRejectedError extends Error {}
 
 const NATIVE_ORCA_AGENTS: ReadonlySet<string> = new Set(['antigravity', 'claude', 'codex']);
-const CONFIRMED_ORCA_LAUNCH_PROMPT_OUTCOMES: ReadonlySet<string> = new Set(['handed-to-terminal', 'journaled']);
 
 /**
  * Single source of truth for deciding whether a fresh Orca agent launch can use native
- * `orca agent launch --surface terminal --prompt` instead of `terminal create` + TUI polling + `terminal send`.
+ * `orca agent launch --surface terminal` (without `--prompt`) instead of `terminal create --command`.
  */
 export function canUseNativeOrcaAgentLaunch(options?: {
   agent?: SupportedOrcaAgent;
@@ -1217,37 +1216,23 @@ function hasUncertainLaunchOperationId(parsed: Record<string, unknown>): boolean
   );
 }
 
-export type OrcaAgentLaunchResult =
-  | { readonly handle: string; readonly promptDelivered: true; readonly raw: unknown }
-  | {
-      readonly handle: string;
-      readonly promptDelivered: false;
-      readonly promptOutcome: 'not-delivered';
-      readonly raw: unknown;
-    };
-
 /**
- * Launch a fresh agent tab and deliver its initial prompt in one atomic Orca call.
- * Validates the verified Orca 1.4.284 receipt schema (`result.outcome.kind === 'terminal'`,
- * non-empty `result.outcome.handle`, and `result.prompt.outcome`): confirmed delivery returns
- * `promptDelivered: true`, explicit `not-delivered` preserves the created terminal handle for
- * idle-wait + `terminal send` redrive, and any unconfirmed/failed/malformed receipt throws.
+ * Launch a fresh native Orca agent terminal tab (`orca agent launch --surface terminal --json`,
+ * without `--prompt`). Validates `result.outcome.kind === 'terminal'` and a non-empty
+ * `result.outcome.handle`, classifying pre-effect `ok: false` refusals without `operationId`
+ * as `OrcaTerminalLaunchRejectedError` while leaving unknown outcomes to fence.
  * Never silently falls back to `terminal create`.
  */
-export async function launchOrcaAgentWithPrompt(
+export async function launchNativeOrcaAgentTerminal(
   runner: CommandRunner,
   command: string,
   cwd: string,
   signal?: AbortSignal,
-  options: { agent?: SupportedOrcaAgent; worktreeId?: string; prompt: string } = { prompt: '' },
-): Promise<OrcaAgentLaunchResult> {
+  options: { agent?: SupportedOrcaAgent; worktreeId?: string } = {},
+): Promise<{ handle: string; raw: unknown }> {
   const agent = options.agent ?? 'antigravity';
   if (!NATIVE_ORCA_AGENTS.has(agent)) {
     throw new OrcaTerminalLaunchRejectedError(`Unsupported native Orca agent: ${String(agent)}`);
-  }
-  const prompt = singleLine(options.prompt);
-  if (!prompt) {
-    throw new OrcaTerminalLaunchRejectedError('Native Orca agent launch requires a non-empty prompt');
   }
   const selector = buildOrcaWorktreeSelector(cwd, options.worktreeId);
   let launched;
@@ -1263,8 +1248,6 @@ export async function launchOrcaAgentWithPrompt(
         selector,
         '--surface',
         'terminal',
-        '--prompt',
-        prompt,
         '--json',
       ],
       cwd,
@@ -1322,23 +1305,7 @@ export async function launchOrcaAgentWithPrompt(
   if (typeof handle !== 'string' || !handle.trim()) {
     throw new Error('Orca agent launch returned no terminal handle');
   }
-  const promptReceipt = isRecord(result?.prompt) ? result.prompt : undefined;
-  const promptOutcome = promptReceipt?.outcome;
-  if (typeof promptOutcome === 'string' && CONFIRMED_ORCA_LAUNCH_PROMPT_OUTCOMES.has(promptOutcome)) {
-    return { handle: handle.trim(), promptDelivered: true, raw: parsed };
-  }
-  if (promptOutcome === 'not-delivered') {
-    return { handle: handle.trim(), promptDelivered: false, promptOutcome: 'not-delivered', raw: parsed };
-  }
-  const promptDetail =
-    typeof promptReceipt?.detail === 'string' && promptReceipt.detail.trim()
-      ? promptReceipt.detail.trim()
-      : typeof promptReceipt?.reason === 'string' && promptReceipt.reason.trim()
-        ? promptReceipt.reason.trim()
-        : undefined;
-  throw new Error(
-    `Orca agent launch did not confirm prompt delivery (outcome=${String(promptOutcome ?? 'missing')})${promptDetail ? `: ${promptDetail}` : ''}`,
-  );
+  return { handle: handle.trim(), raw: parsed };
 }
 
 export async function spawnOrcaWorkspaceTerminal(

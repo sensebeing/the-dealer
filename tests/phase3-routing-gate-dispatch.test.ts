@@ -568,7 +568,6 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle: 'term-agy' },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
@@ -604,15 +603,25 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     'worktree create',
     'agent launch',
     'worktree set',
+    'terminal wait',
+    'worktree ps',
+    'terminal list',
+    'terminal wait',
+    'terminal send',
   ]);
   assert.equal(flagValue(requests[1].args, '--agent'), 'antigravity');
   assert.equal(flagValue(requests[1].args, '--surface'), 'terminal');
+  assert.equal(requests[1].args.includes('--prompt'), false);
+  assert.equal(flagValue(requests[2].args, '--comment'), 'dealer: antigravity');
+  assert.equal(flagValue(requests[3].args, '--timeout-ms'), '25000');
+  assert.equal(flagValue(requests[7].args, '--terminal'), 'term-agy');
   assert.equal(
-    flagValue(requests[1].args, '--prompt'),
+    flagValue(requests[7].args, '--text'),
     buildTaskPreamble(`task:${first.id}`, first.id, undefined, first.body || first.subject),
   );
-  assert.ok(flagValue(requests[1].args, '--prompt').startsWith('Details — Dealer Task dispatched to mailbox '));
-  assert.equal(flagValue(requests[2].args, '--comment'), 'dealer: antigravity');
+  assert.ok(flagValue(requests[7].args, '--text').startsWith('Details — Dealer Task dispatched to mailbox '));
+  assert.ok(requests[7].args.includes('--enter'));
+  assert.equal(flagValue(requests[7].args, '--wait-submit'), '15');
   const trusted = JSON.parse(await readFile(settingsPath, 'utf8')).trustedWorkspaces;
   assert.ok(trusted.includes(dir));
 
@@ -633,7 +642,7 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     { agySettingsPath: untrustedSettings },
   );
   assert.equal(existsSync(untrustedSettings), false);
-  assert.deepEqual(commandNames(), ['worktree create', 'agent launch']);
+  assert.deepEqual(commandNames(), ['worktree create', 'agent launch', 'terminal wait']);
 
   requests.length = 0;
   await executor.execute([envelope({ payload: {} })], context, {});

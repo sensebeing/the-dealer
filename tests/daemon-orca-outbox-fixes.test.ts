@@ -352,7 +352,6 @@ test('buildOrcaWorktreeSelector and Orca operations use id:<worktreeId> across l
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle: 'term-spawn-42' },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
@@ -386,10 +385,23 @@ test('buildOrcaWorktreeSelector and Orca operations use id:<worktreeId> across l
   const target = store.getWakeTarget('task:spawn-wt-id');
   assert.equal(target?.driverConfig?.worktreeId, 'wt-spawn-42');
   assert.equal(target?.driverConfig?.terminalHandle, 'term-spawn-42');
-  assert.ok(spawnCalls.some(c => c.args[0] === 'agent' && c.args[1] === 'launch' && c.args.includes('id:wt-spawn-42')));
+  assert.ok(
+    spawnCalls.some(
+      c => c.args[0] === 'agent' && c.args[1] === 'launch' && c.args.includes('id:wt-spawn-42') && !c.args.includes('--prompt'),
+    ),
+  );
   assert.ok(spawnCalls.some(c => c.args[0] === 'worktree' && c.args[1] === 'set' && c.args.includes('id:wt-spawn-42')));
+  assert.ok(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'list' && c.args.includes('id:wt-spawn-42')));
   assert.equal(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
-  assert.equal(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'send'), false);
+  assert.ok(
+    spawnCalls.some(
+      c =>
+        c.args[0] === 'terminal' &&
+        c.args[1] === 'send' &&
+        c.args.includes('term-spawn-42') &&
+        c.args.includes('--wait-submit'),
+    ),
+  );
 });
 
 test('Orca advisory probe cache isolates distinct worktreeIds sharing one path', async t => {
@@ -1597,7 +1609,6 @@ test('standing worktree Git sync blocks when an idle selected worktreeId shares 
           ok: true,
           result: {
             outcome: { kind: 'terminal', handle },
-            prompt: { delivery: 'submit', outcome: 'handed-to-terminal' },
           },
         }),
       };
