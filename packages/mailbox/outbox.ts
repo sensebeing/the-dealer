@@ -81,7 +81,6 @@ function claimDeadline(leaseMs: number | undefined, now = Date.now()): string {
 
 export const OUTBOX_SCHEMA = 'the-dealer-outbox/v2';
 export const MAX_RETAINED_TERMINAL_OUTBOX = 200;
-export const MAX_RETAINED_KEYED_TERMINAL_OUTBOX = 200;
 const LEGACY_OUTBOX_SCHEMA = 'the-dealer-outbox/v1';
 const DEFAULT_REDRIVE_INTERVAL_MS = 2_000;
 const MIN_ATTEMPT_DELAY_MS = 2_000;
@@ -393,10 +392,9 @@ function compactOutboxState(
   state: OutboxFileState,
   readUnsettledOutboundKeys?: OutboxStoreOptions['readUnsettledOutboundKeys'],
 ): OutboxItem[] {
-  const minCap = Math.min(MAX_RETAINED_TERMINAL_OUTBOX, MAX_RETAINED_KEYED_TERMINAL_OUTBOX);
-  if (state.items.length <= minCap) return [];
+  if (state.items.length <= MAX_RETAINED_TERMINAL_OUTBOX) return [];
   const terminal = state.items.filter(isTerminalHistory);
-  if (terminal.length <= minCap) return [];
+  if (terminal.length <= MAX_RETAINED_TERMINAL_OUTBOX) return [];
   const keyedWinners = new Map<string, OutboxItem>();
   for (const item of state.items) {
     const key = item.envelope.idempotencyKey;
@@ -407,18 +405,11 @@ function compactOutboxState(
   }
   const retainedClaims = new Set(keyedWinners.values());
   const unsettled = terminal.some(item => item.supersededById !== undefined) ? readUnsettledOutboundKeys?.() : undefined;
-  const newestFirst = (a: OutboxItem, b: OutboxItem) =>
-    b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
-  const expiredUnkeyed = terminal
+  const expired = terminal
     .filter(item => !retainedClaims.has(item))
     .filter(item => item.supersededById === undefined || !unsettled?.has(netKey(item.networkId, item.id)))
-    .sort(newestFirst)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     .slice(MAX_RETAINED_TERMINAL_OUTBOX);
-  const expiredKeyed = terminal
-    .filter(item => retainedClaims.has(item))
-    .sort(newestFirst)
-    .slice(MAX_RETAINED_KEYED_TERMINAL_OUTBOX);
-  const expired = [...expiredUnkeyed, ...expiredKeyed];
   if (expired.length === 0) return [];
   const removed = new Set(expired);
   state.items = state.items.filter(item => !removed.has(item));
