@@ -1898,12 +1898,17 @@ export class P2PTransportService implements TransportService {
       frame.senderNodeId,
       this.reachableEndpoint(beacon.endpointAddr, remoteHost),
     );
+    const nextEndpoint = m.peers.get(frame.senderNodeId);
     // Sealed discovery frames are the only beacon form a seed can gossip without
     // being able to forge endpoints; keep the freshest one per sender.
     m.beacons.set(frame.senderNodeId, { frame, expires: beacon.expires });
     if (effectiveViaSeed !== undefined) {
-      // Remember who can relay to this peer when its advertised endpoint is unreachable.
-      m.relays.set(frame.senderNodeId, effectiveViaSeed);
+      // Do not overwrite an active direct route with relay gossip; direct fallbacks still use
+      // bootstrapPeers, and an expired beacon (!hadFreshBeacon) falls through here normally.
+      if (!(hadFreshBeacon && priorRelay === undefined && priorEndpoint === nextEndpoint)) {
+        // Remember who can relay to this peer when its advertised endpoint is unreachable.
+        m.relays.set(frame.senderNodeId, effectiveViaSeed);
+      }
     } else if (remoteHost && remoteHost !== '127.0.0.1' && remoteHost !== '0.0.0.0') {
       // A fresher beacon that reached us directly makes an obsolete relay seed mapping wrong.
       m.relays.delete(frame.senderNodeId);
@@ -1914,14 +1919,16 @@ export class P2PTransportService implements TransportService {
     if (scheduleDrain) {
       this.scheduleSpoolDrain(m, frame.senderNodeId);
     }
-    // Pulse only genuine changes: a peer that was dark becomes reachable, or its proven
-    // route changed. Steady-state beacon refreshes stay silent. A lingering half-open
-    // tunnel never suppresses this: an expired beacon means the peer was dark, so the
-    // fresh beacon that follows sleep/wake must always redrive.
+    // Pulse only genuine changes: a peer that was dark becomes reachable, its proven endpoint
+    // changed, or its route switched between direct and relayed. Steady-state beacon refreshes
+    // and relay seed rotations stay silent. A lingering half-open tunnel never suppresses this:
+    // an expired beacon means the peer was dark, so the fresh beacon that follows sleep/wake
+    // must always redrive.
+    const nextRelay = m.relays.get(frame.senderNodeId);
     if (
       !hadFreshBeacon ||
-      priorEndpoint !== m.peers.get(frame.senderNodeId) ||
-      priorRelay !== m.relays.get(frame.senderNodeId)
+      priorEndpoint !== nextEndpoint ||
+      Boolean(priorRelay) !== Boolean(nextRelay)
     ) {
       this.ctx?.emit('transport/peer-reachable', {
         networkId: m.config.networkId,

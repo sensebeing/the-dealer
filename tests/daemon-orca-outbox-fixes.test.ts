@@ -1669,3 +1669,137 @@ test('standing worktree Git sync blocks when an idle selected worktreeId shares 
   assert.equal(second.woke, true, second.reason);
   assert.equal(git(standing, 'rev-parse', 'HEAD'), upstreamSha, 'Git sync succeeds once same-path sibling is quiescent');
 });
+
+test('approval-pending outbox targets respect backoff under peer-reachable pulses while offline targets wake immediately and explicit force still retries', async t => {
+  const root = makeDir(t, 'dealer-outbox-approval-backoff-');
+  const outbox = new OutboxStore(join(root, 'outbox.json'), join(root, 'blobs'));
+  const sender = generateNodeKeyPair();
+  const approvalPeer = generateNodeKeyPair();
+  const offlinePeer = generateNodeKeyPair();
+  const approvalEnv = makeSignedEnvelope(sender, 'approval-backed-off');
+  const offlineEnv = makeSignedEnvelope(sender, 'offline-backed-off');
+  const future = new Date(Date.now() + 1_800_000).toISOString();
+
+  outbox.enqueue({
+    envelope: approvalEnv,
+    pendingNodeIds: [approvalPeer.nodeId],
+    approvalPendingNodeIds: [approvalPeer.nodeId],
+  });
+  outbox.recordAttempt(approvalEnv.id, {
+    pendingNodeIds: [approvalPeer.nodeId],
+    approvalPendingNodeIds: [approvalPeer.nodeId],
+    nextAttemptAt: future,
+  });
+  outbox.enqueue({ envelope: offlineEnv, pendingNodeIds: [offlinePeer.nodeId] });
+  outbox.recordAttempt(offlineEnv.id, {
+    pendingNodeIds: [offlinePeer.nodeId],
+    nextAttemptAt: future,
+  });
+
+  const bus = new EventEmitter();
+  const deliveredIds: string[] = [];
+  const redrive = new OutboxRedriveService({
+    outbox,
+    intervalMs: 60_000,
+    events: {
+      on(event, listener) {
+        bus.on(event, listener);
+        return { dispose: () => { bus.off(event, listener); } };
+      },
+    },
+    deliver: async item => {
+      deliveredIds.push(item.id);
+      const target = item.pendingNodeIds[0];
+      const peer = target === approvalPeer.nodeId ? approvalPeer : offlinePeer;
+      return {
+        deliveredReceipts: {
+          [target]: signReceipt(
+            {
+              messageId: item.id,
+              networkId: item.networkId,
+              fromNodeId: target,
+              stage: 'dispatched',
+              updatedAt: new Date().toISOString(),
+              executionReceipt: { executor: 'inbox', status: 'accepted', handoff: 'queued', durable: true },
+            },
+            peer.privateKeyPem,
+          ),
+        },
+        pendingNodeIds: [],
+      };
+    },
+  });
+  redrive.start();
+  t.after(() => redrive.stop());
+
+  // 1. Automatic peer-reachable pulse must not hammer backed-off approval-pending targets.
+  const approvalPulse: PeerReachableEvent = { networkId: approvalEnv.networkId, nodeId: approvalPeer.nodeId, via: 'tunnel' };
+  bus.emit('transport/peer-reachable', approvalPulse);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.deepEqual(deliveredIds, [], 'approval-pending item must respect nextAttemptAt under peer-reachable pulse');
+  assert.equal(outbox.get(approvalEnv.id)?.attempts, 1);
+
+  // 2. Offline target still wakes immediately on peer-reachable despite 30m backoff.
+  const offlinePulse: PeerReachableEvent = { networkId: offlineEnv.networkId, nodeId: offlinePeer.nodeId, via: 'tunnel' };
+  bus.emit('transport/peer-reachable', offlinePulse);
+  await until(() => outbox.get(offlineEnv.id)?.status === 'delivered', 'offline peer immediate wake');
+  assert.deepEqual(deliveredIds, [offlineEnv.id]);
+
+  // 3. Explicit operator force still retries approval-pending targets immediately.
+  const forced = await redrive.flush({ force: true });
+  assert.equal(forced.attempted, 1);
+  assert.equal(outbox.get(approvalEnv.id)?.status, 'delivered');
+  assert.deepEqual(deliveredIds, [offlineEnv.id, approvalEnv.id]);
+});
+
+test('OutboxRedriveService periodic tick is single-flight during slow deliver and stops promptly', async t => {
+  const root = makeDir(t, 'dealer-outbox-tick-singleflight-');
+  const outbox = new OutboxStore(join(root, 'outbox.json'), join(root, 'blobs'));
+  const sender = generateNodeKeyPair();
+  const receiver = generateNodeKeyPair();
+  const env = makeSignedEnvelope(sender, 'slow-tick-item');
+  outbox.enqueue({ envelope: env, pendingNodeIds: [receiver.nodeId] });
+
+  let deliverCalls = 0;
+  let releaseDeliver!: () => void;
+  const redrive = new OutboxRedriveService({
+    outbox,
+    intervalMs: 15,
+    deliver: async () => {
+      deliverCalls += 1;
+      await new Promise<void>(done => { releaseDeliver = done; });
+      return {
+        deliveredReceipts: {
+          [receiver.nodeId]: signReceipt(
+            {
+              messageId: env.id,
+              networkId: env.networkId,
+              fromNodeId: receiver.nodeId,
+              stage: 'dispatched',
+              updatedAt: new Date().toISOString(),
+              executionReceipt: { executor: 'inbox', status: 'accepted', handoff: 'queued', durable: true },
+            },
+            receiver.privateKeyPem,
+          ),
+        },
+        pendingNodeIds: [],
+      };
+    },
+  });
+  const flushSpy = t.mock.method(redrive, 'flush');
+  redrive.start();
+  t.after(() => redrive.stop());
+
+  await until(() => deliverCalls > 0, 'first periodic tick starts slow deliver');
+  // Let many 15ms intervals fire while the single deliver call is blocked.
+  await new Promise(done => setTimeout(done, 150));
+  assert.equal(flushSpy.mock.callCount(), 1, 'slow deliver must not stack periodic tick flushes onto queue');
+  assert.equal(deliverCalls, 1, 'slow deliver must not accumulate concurrent or queued tick flushes');
+  const stopStarted = Date.now();
+  const stopPromise = redrive.stop();
+  releaseDeliver();
+  await stopPromise;
+  assert.ok(Date.now() - stopStarted < 500, 'stop() drains promptly without queued tick backlog');
+  assert.equal(deliverCalls, 1);
+  assert.equal(outbox.get(env.id)?.status, 'delivered');
+});

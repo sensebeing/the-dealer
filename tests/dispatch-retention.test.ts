@@ -1,13 +1,14 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateNodeKeyPair, signEnvelope } from '../packages/core-types/index.ts';
 import type { DeliveryReceipt, MessageEnvelope, OutboxItem } from '../packages/core-types/index.ts';
 import { writeFileAtomically } from '../packages/fs-atomic/index.ts';
 import { openStateLedgers } from '../packages/cli/ledgers.ts';
+import { MAX_RETAINED_KEYED_TERMINAL_OUTBOX } from '../packages/mailbox/outbox.ts';
 import { MailboxStore } from '../packages/mailbox/store.ts';
 import type { ThreadRouteRecord } from '../packages/mailbox/store.ts';
 
@@ -450,4 +451,107 @@ test('outbox reconciliation cannot reopen a compacted settled question', t => {
   mailbox.reconcileOutboxThreads(outbox);
   assert.equal(mailbox.getThread(question.id), undefined);
   assert.equal(inspect(), undefined);
+});
+
+test('outbox caps keyed terminal history at MAX_RETAINED_KEYED_TERMINAL_OUTBOX without evicting non-terminal obligations', t => {
+  assert.equal(MAX_RETAINED_KEYED_TERMINAL_OUTBOX, 200);
+  const { outbox } = stores(t);
+  const base = outbox.enqueue({ envelope: envelope('base'), explicitTargets: [], pendingNodeIds: [] });
+  const keyedHistory = Array.from({ length: MAX_RETAINED_KEYED_TERMINAL_OUTBOX + 25 }, (_, index) => {
+    const id = `keyed-${String(index).padStart(3, '0')}`;
+    return {
+      ...base,
+      id,
+      envelope: envelope(id, { idempotencyKey: `idem-key-${index}` }),
+      status: 'delivered' as const,
+      updatedAt: new Date(Date.parse(old) + index + 1).toISOString(),
+      deliveredReceipts: { peer: receipt(id, 'dispatched') },
+    };
+  });
+  const protectedItems: OutboxItem[] = [
+    {
+      ...base, id: 'keyed-queued', envelope: envelope('keyed-queued', { idempotencyKey: 'keep-queued' }),
+      status: 'queued', pendingNodeIds: ['peer'], updatedAt: old,
+    },
+    {
+      ...base, id: 'keyed-failed', envelope: envelope('keyed-failed', { idempotencyKey: 'keep-failed' }),
+      status: 'failed', failedNodeIds: ['peer'], updatedAt: old,
+    },
+    {
+      ...base, id: 'keyed-unconfirmed', envelope: envelope('keyed-unconfirmed', { idempotencyKey: 'keep-unconfirmed' }),
+      status: 'delivered', deliveredReceipts: { peer: receipt('keyed-unconfirmed', 'queued') }, updatedAt: old,
+    },
+    {
+      ...base, id: 'keyed-indoubt', envelope: envelope('keyed-indoubt', { idempotencyKey: 'keep-indoubt' }),
+      status: 'delivered', inDoubtNodeIds: ['other'], deliveredReceipts: { peer: receipt('keyed-indoubt', 'dispatched') }, updatedAt: old,
+    },
+    {
+      ...base, id: 'keyed-spooled', envelope: envelope('keyed-spooled', { idempotencyKey: 'keep-spooled' }),
+      status: 'delivered', relaySpooledNodeIds: ['other'], deliveredReceipts: { peer: receipt('keyed-spooled', 'dispatched') }, updatedAt: old,
+    },
+  ];
+  writeFileAtomically(outbox.path, JSON.stringify({
+    schema: 'the-dealer-outbox/v2',
+    items: [...keyedHistory, ...protectedItems],
+  }));
+
+  // Trigger a write so compaction runs.
+  outbox.enqueue({ envelope: envelope('trigger', { idempotencyKey: 'keep-trigger' }), explicitTargets: [], pendingNodeIds: ['peer'] });
+
+  // Oldest 25 keyed terminal items evicted; newest 200 remain hittable via findKeyedObligation.
+  for (let i = 0; i < 25; i++) {
+    assert.equal(outbox.findKeyedObligation('team', `idem-key-${i}`, 0), undefined, `keyed-${i} should be compacted`);
+  }
+  for (let i = 25; i < keyedHistory.length; i++) {
+    assert.equal(outbox.findKeyedObligation('team', `idem-key-${i}`, 0)?.id, keyedHistory[i].id);
+  }
+  for (const item of protectedItems) {
+    assert.equal(outbox.findKeyedObligation('team', item.envelope.idempotencyKey!, 0)?.id, item.id, item.id);
+  }
+  assert.equal(outbox.queuedCount(), 2);
+});
+
+test('outbox skips redundant disk writes on steady prepareSend and settled releaseAttempt while caching in-process saves', t => {
+  const { outbox } = stores(t);
+  const msg = envelope('steady-write');
+  outbox.enqueue({ envelope: msg, explicitTargets: [], pendingNodeIds: ['peer'], inDoubtNodeIds: ['peer'] });
+
+  const parse = JSON.parse;
+  const parsed: string[] = [];
+  t.mock.method(JSON, 'parse', (raw: string) => {
+    const value = parse(raw);
+    if (typeof value?.schema === 'string' && value.schema.startsWith('the-dealer-')) parsed.push(value.schema);
+    return value;
+  });
+
+  // In-process save updated LedgerSnapshot directly: zero JSON.parse on immediate reads.
+  assert.equal(outbox.queuedCount(), 1);
+  assert.equal(outbox.hasDueQueued(Date.now()), true);
+  assert.equal(parsed.length, 0);
+
+  const attempt = outbox.beginAttempt(msg.id)!;
+  assert.ok(attempt);
+  const inoAfterBegin = statSync(outbox.path).ino;
+
+  // Target is already fenced in inDoubtNodeIds and pendingNodeIds: prepareSend must not rewrite disk.
+  const prepared = outbox.prepareSend(msg.id, attempt.attemptToken, ['peer']);
+  assert.ok(prepared);
+  assert.equal(statSync(outbox.path).ino, inoAfterBegin, 'no-op prepareSend must not rewrite outbox.json');
+
+  // recordAttempt clears activeAttempt; subsequent releaseAttempt must be a zero-write no-op.
+  outbox.recordAttempt(msg.id, {
+    pendingNodeIds: ['peer'],
+    nextAttemptAt: new Date(Date.now() + 60_000).toISOString(),
+  }, attempt.attemptToken);
+  const inoAfterRecord = statSync(outbox.path).ino;
+  outbox.releaseAttempt(msg.id, attempt.attemptToken);
+  assert.equal(statSync(outbox.path).ino, inoAfterRecord, 'already-settled releaseAttempt must not rewrite outbox.json');
+  assert.equal(parsed.length, 0, 'in-process writes keep LedgerSnapshot warm without reparsing');
+
+  // External atomic replacement still invalidates the snapshot and reloads immediately.
+  const external = parse(readFileSync(outbox.path, 'utf8'));
+  external.items[0].envelope.subject = 'externally-replaced';
+  writeFileAtomically(outbox.path, JSON.stringify(external));
+  assert.equal(outbox.get(msg.id)?.envelope.subject, 'externally-replaced');
+  assert.equal(parsed.length, 1);
 });

@@ -1742,7 +1742,7 @@ export class DealerNodeRuntime {
       ...(defaultForMemberNetworks.length > 0 ? { defaultForMemberNetworks } : {}),
       gateMode: this.gate.getMode(),
       lastError: this.lastError,
-      outbox: { queuedCount: this.outbox ? this.outbox.list({ status: 'queued' }).length : 0 },
+      outbox: { queuedCount: this.outbox ? this.outbox.queuedCount() : 0 },
       queues: compactQueueSummary(this.mailbox),
       runtimeFingerprint: this.currentDaemonFingerprint(),
       autoUpdate: readAutoUpdateStatus(this.stateDir),
@@ -1943,7 +1943,14 @@ export class DealerNodeRuntime {
       let completed = false;
       let started = false;
       let keepalive: ReturnType<typeof setInterval> | undefined;
+      const clearKeepalive = () => {
+        if (keepalive) {
+          clearInterval(keepalive);
+          keepalive = undefined;
+        }
+      };
       const abortIfActive = () => {
+        clearKeepalive();
         if (!completed) {
           controller.abort();
         }
@@ -1981,17 +1988,13 @@ export class DealerNodeRuntime {
           };
         }
         completed = true;
-        if (keepalive) {
-          clearInterval(keepalive);
-        }
+        clearKeepalive();
         if (!response.destroyed && !response.writableEnded) {
           response.end(`${JSON.stringify(line)}\n`);
         }
       } catch (error) {
         completed = true;
-        if (keepalive) {
-          clearInterval(keepalive);
-        }
+        clearKeepalive();
         if (!response.destroyed && !response.writableEnded) {
           if (!started) {
             response.writeHead(400).end(JSON.stringify({ error: String(error) }));
@@ -2002,9 +2005,7 @@ export class DealerNodeRuntime {
       } finally {
         this.controlRequestSettled();
         completed = true;
-        if (keepalive) {
-          clearInterval(keepalive);
-        }
+        clearKeepalive();
       }
     });
     this.server = server;
