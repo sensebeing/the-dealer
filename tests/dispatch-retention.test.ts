@@ -525,8 +525,10 @@ test('outbox skips redundant disk writes on steady prepareSend and settled relea
   });
 
   // In-process save updated LedgerSnapshot directly: zero JSON.parse on immediate reads.
+  // A due parked in-doubt target stays ineligible when unreachable and becomes eligible when reachable.
   assert.equal(outbox.queuedCount(), 1);
-  assert.equal(outbox.hasDueQueued(Date.now()), true);
+  assert.equal(outbox.hasDueQueued(Date.now(), () => false), false);
+  assert.equal(outbox.hasDueQueued(Date.now(), () => true), true);
   assert.equal(parsed.length, 0);
 
   const attempt = outbox.beginAttempt(msg.id)!;

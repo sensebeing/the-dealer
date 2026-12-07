@@ -993,13 +993,16 @@ export class OutboxStore {
     return count;
   }
 
-  hasDueQueued(now = Date.now()): boolean {
+  hasDueQueued(
+    now = Date.now(),
+    isPeerReachable?: (networkId: string, nodeId: string) => boolean,
+  ): boolean {
     return this.read().items.some(
       item =>
         item.status === 'queued' &&
         item.supersededById === undefined &&
         !hasActiveAttempt(item, now) &&
-        Date.parse(item.nextAttemptAt) <= now,
+        resolveEligibleOutboxTargets(item, { now, isPeerReachable }) !== undefined,
     );
   }
 
@@ -1296,7 +1299,7 @@ export class OutboxRedriveService {
   }
 
   private tick(): void {
-    if (this.stopped || this.tickPending || !this.outbox.hasDueQueued(Date.now())) {
+    if (this.stopped || this.tickPending || !this.outbox.hasDueQueued(Date.now(), this.isPeerReachable)) {
       return;
     }
     this.tickPending = true;
