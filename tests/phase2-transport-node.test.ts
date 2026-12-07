@@ -1019,3 +1019,161 @@ test('announce refreshes wildcard endpointAddr on DHCP IP change and fetchBlobTo
   hangConnect.mock.restore();
   assert.ok(Date.now() - started < 5_000, 'relay blob TCP connect must not wait for 90s RPC timeout');
 });
+
+test('relay gossip retains inbound relay fallback without emitting duplicate peer-reachable during direct or seed alternation', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-relay-stability-'));
+  const kernel = new Kernel([
+    { plugin: createTransportPlugin({ discoveryDir: dir, multicast: false, discoveryIntervalMs: 60_000 }) },
+  ]);
+  t.after(async () => { await kernel.stop(); await rm(dir, { recursive: true, force: true }); });
+  await kernel.start();
+  const transport = kernel.ctx.services.transport as P2PTransportService;
+  await transport.mountNetwork({ networkId: 'team', passphrase: 'secret' });
+  const keys = deriveNetworkKeys('team', 'secret');
+  const events: Array<{ networkId: string; nodeId: string; via: string }> = [];
+  kernel.ctx.on('transport/peer-reachable', event => events.push(event));
+
+  const internal = transport as unknown as {
+    learnWithMeta(
+      frame: unknown,
+      remoteHost?: string,
+      viaSeed?: string,
+    ): { mount?: { beacons: Map<string, { expires: number }>; relays: Map<string, string> } };
+  };
+
+  // 1. Active direct Tailscale peer: fresher relay gossip retains the relay fallback while
+  // preserving the direct Tailscale endpoint and staying silent across direct/relay alternation.
+  const tailscalePeer = generateNodeKeyPair();
+  const base = Date.now();
+  const tsDirect = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: '10.165.37.126:45874', expires: base + 5_000 },
+    keys,
+    tailscalePeer.nodeId,
+  );
+  const tsMount = internal.learnWithMeta(tsDirect, '100.64.0.28').mount!;
+  assert.equal(transport.listPeerEndpoints('team').get(tailscalePeer.nodeId), '100.64.0.28:45874');
+  assert.equal(tsMount.relays.has(tailscalePeer.nodeId), false);
+  assert.deepEqual(events, [{ networkId: 'team', nodeId: tailscalePeer.nodeId, via: 'direct' }]);
+
+  const tsRelayGossip = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: '10.165.37.126:45874', expires: base + 7_000 },
+    keys,
+    tailscalePeer.nodeId,
+  );
+  internal.learnWithMeta(tsRelayGossip, undefined, '43.110.36.140:8880');
+  assert.equal(transport.listPeerEndpoints('team').get(tailscalePeer.nodeId), '100.64.0.28:45874');
+  assert.equal(tsMount.relays.get(tailscalePeer.nodeId), '43.110.36.140:8880', 'authenticated relay fallback must be retained');
+  assert.equal(events.length, 1, 'steady-state relay gossip on direct peer must stay silent');
+
+  // Subsequent direct packet clears stale relay mapping without emitting a duplicate reachability event.
+  const tsDirectRefresh = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: '10.165.37.126:45874', expires: base + 9_000 },
+    keys,
+    tailscalePeer.nodeId,
+  );
+  internal.learnWithMeta(tsDirectRefresh, '100.64.0.28');
+  assert.equal(tsMount.relays.has(tailscalePeer.nodeId), false);
+  assert.equal(events.length, 1, 'direct refresh clearing relay hint must stay silent when endpoint is unchanged');
+
+  // 2. Once the direct beacon expires (!hadFreshBeacon), relay recovery emits peer-reachable.
+  tsMount.beacons.set(tailscalePeer.nodeId, { expires: base - 1 });
+  const recoveredGossip = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: '10.165.37.126:45874', expires: base + 12_000 },
+    keys,
+    tailscalePeer.nodeId,
+  );
+  internal.learnWithMeta(recoveredGossip, undefined, '43.110.36.140:8880');
+  assert.equal(tsMount.relays.get(tailscalePeer.nodeId), '43.110.36.140:8880');
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1], { networkId: 'team', nodeId: tailscalePeer.nodeId, via: 'relay' });
+
+  // 3. Relay-only peer rotating between two relay seeds while beacon is fresh updates m.relays silently.
+  const relayPeer = generateNodeKeyPair();
+  const seed1Frame = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: '192.168.1.50:45874', expires: base + 6_000 },
+    keys,
+    relayPeer.nodeId,
+  );
+  internal.learnWithMeta(seed1Frame, undefined, '43.110.36.140:8880');
+  assert.equal(tsMount.relays.get(relayPeer.nodeId), '43.110.36.140:8880');
+  assert.equal(events.length, 3);
+
+  const seed2Frame = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: '192.168.1.50:45874', expires: base + 10_000 },
+    keys,
+    relayPeer.nodeId,
+  );
+  internal.learnWithMeta(seed2Frame, undefined, '43.110.36.141:8880');
+  assert.equal(tsMount.relays.get(relayPeer.nodeId), '43.110.36.141:8880');
+  assert.equal(events.length, 3, 'switching relay seeds on a fresh beacon must not emit duplicate peer-reachable');
+
+  // 4. End-to-end fallback: previously direct peer becomes unreachable directly while an
+  // inbound-discovered relay (absent from sender's bootstrapPeers) keeps gossiping fresh beacons.
+  const senderKernel = new Kernel([
+    { plugin: createTransportPlugin({ discoveryDir: join(dir, 'sender-d'), listenHost: '127.0.0.1', multicast: false, discoveryIntervalMs: 60_000 }) },
+  ]);
+  const relayKernel = new Kernel([
+    { plugin: createTransportPlugin({ discoveryDir: join(dir, 'relay-d'), listenHost: '127.0.0.1', multicast: false, discoveryIntervalMs: 60_000 }) },
+  ]);
+  const receiverKernel = new Kernel([
+    { plugin: createTransportPlugin({ discoveryDir: join(dir, 'receiver-d'), listenHost: '127.0.0.1', multicast: false, discoveryIntervalMs: 60_000 }) },
+  ]);
+  t.after(async () => {
+    await senderKernel.stop();
+    await relayKernel.stop();
+    await receiverKernel.stop();
+  });
+  await Promise.all([senderKernel.start(), relayKernel.start(), receiverKernel.start()]);
+  const senderNode = senderKernel.ctx.services.transport as P2PTransportService;
+  const relayNode = relayKernel.ctx.services.transport as P2PTransportService;
+  const receiverNode = receiverKernel.ctx.services.transport as P2PTransportService;
+  receiverKernel.ctx.on('transport/inbound', async () => Buffer.from('relayed-ok'));
+
+  // Sender has NO bootstrapPeers; only receiver connects to relayNode.
+  await relayNode.mountNetwork({ networkId: 'team', passphrase: 'secret' });
+  await senderNode.mountNetwork({ networkId: 'team', passphrase: 'secret' });
+  await receiverNode.mountNetwork({
+    networkId: 'team',
+    passphrase: 'secret',
+    bootstrapPeers: [relayNode.endpointAddr!],
+  });
+  // Ensure relayNode knows receiverNode directly so it can forward unicast frames.
+  relayNode.registerPeerEndpoint('team', receiverNode.localNodeId, receiverNode.endpointAddr!);
+
+  const closedServer = createServer();
+  closedServer.listen(0, '127.0.0.1');
+  await once(closedServer, 'listening');
+  const deadPort = (closedServer.address() as { port: number }).port;
+  await new Promise<void>(resolve => closedServer.close(() => resolve()));
+  const deadDirectAddr = `127.0.0.1:${deadPort}`;
+
+  const senderInternal = senderNode as unknown as {
+    learnWithMeta(frame: unknown, remoteHost?: string, viaSeed?: string): { mount?: { relays: Map<string, string> } };
+  };
+  const senderEvents: Array<{ nodeId: string; via: string }> = [];
+  senderKernel.ctx.on('transport/peer-reachable', event => senderEvents.push(event));
+
+  // Previously direct beacon arrives first (fresh, no relay), then direct path dies while
+  // inbound-discovered relayNode continues gossiping fresher beacons with the same endpoint.
+  const now2 = Date.now();
+  const initialDirect = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: deadDirectAddr, expires: now2 + 5_000 },
+    keys,
+    receiverNode.localNodeId,
+  );
+  const sMount = senderInternal.learnWithMeta(initialDirect, '127.0.0.1').mount!;
+  assert.equal(sMount.relays.has(receiverNode.localNodeId), false);
+  assert.equal(senderEvents.length, 1);
+
+  const inboundRelayGossip = sealNetworkFrame(
+    { type: 'discovery', endpointAddr: deadDirectAddr, expires: now2 + 9_000 },
+    keys,
+    receiverNode.localNodeId,
+  );
+  senderInternal.learnWithMeta(inboundRelayGossip, undefined, relayNode.endpointAddr!);
+  assert.equal(sMount.relays.get(receiverNode.localNodeId), relayNode.endpointAddr!);
+  assert.equal(senderEvents.length, 1, 'retaining inbound relay fallback on fresh beacon must not spam peer-reachable');
+
+  const reply = await senderNode.sendUnicast('team', receiverNode.localNodeId, Buffer.from('ping'));
+  assert.equal(Buffer.from(reply).toString('utf8'), 'relayed-ok');
+});

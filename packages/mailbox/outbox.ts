@@ -122,15 +122,78 @@ function acceptsSettlement(item: OutboxItem | undefined, attemptToken: string | 
     : item.activeAttempt?.token === attemptToken);
 }
 
-function fenceAttempt(item: OutboxItem, attempt: NonNullable<OutboxItem['activeAttempt']>, targets: readonly string[]): void {
-  if (targets.length === 0) return;
-  delete item.unresolvedRoute;
-  item.pendingNodeIds = [...new Set([...item.pendingNodeIds, ...targets])]
+function fenceAttempt(item: OutboxItem, attempt: NonNullable<OutboxItem['activeAttempt']>, targets: readonly string[]): boolean {
+  if (targets.length === 0) return false;
+  let changed = false;
+  if (item.unresolvedRoute !== undefined) {
+    delete item.unresolvedRoute;
+    changed = true;
+  }
+  const nextPending = [...new Set([...item.pendingNodeIds, ...targets])]
     .filter(nodeId => !item.deliveredReceipts[nodeId] && !item.failedNodeIds.includes(nodeId));
+  if (
+    nextPending.length !== item.pendingNodeIds.length ||
+    nextPending.some((nodeId, index) => item.pendingNodeIds[index] !== nodeId)
+  ) {
+    item.pendingNodeIds = nextPending;
+    changed = true;
+  }
   const newlyFenced = [...new Set(targets)].filter(nodeId => !item.inDoubtNodeIds.includes(nodeId));
-  if (newlyFenced.length === 0) return;
-  item.inDoubtNodeIds.push(...newlyFenced);
-  attempt.fencedNodeIds = [...(attempt.fencedNodeIds ?? []), ...newlyFenced];
+  if (newlyFenced.length > 0) {
+    item.inDoubtNodeIds.push(...newlyFenced);
+    attempt.fencedNodeIds = [...(attempt.fencedNodeIds ?? []), ...newlyFenced];
+    changed = true;
+  }
+  return changed;
+}
+
+interface OutboxEligibilityContext {
+  now: number;
+  force?: boolean;
+  forceMatchingTarget?: boolean;
+  targetNodeId?: string;
+  includeUnresolved?: boolean;
+  isPeerReachable?: (networkId: string, nodeId: string) => boolean;
+}
+
+/**
+ * Single executable eligibility owner for both zero-clone peer pulse pre-checks and
+ * leased flush dispatch. Automatic peer pulses wake offline/in-doubt targets immediately
+ * while respecting exponential backoff for targets awaiting remote human approval;
+ * explicit operator force (`force && !forceMatchingTarget`) still overrides all targets.
+ */
+function resolveEligibleOutboxTargets(
+  item: OutboxItem,
+  ctx: OutboxEligibilityContext,
+): string[] | undefined {
+  const targets = item.pendingNodeIds;
+  const isBackoffDue = Date.parse(item.nextAttemptAt) <= ctx.now;
+  const force = ctx.force === true;
+  if (!force && !isBackoffDue) {
+    return undefined;
+  }
+  if (ctx.forceMatchingTarget && ctx.targetNodeId) {
+    if (targets.length === 0) {
+      return ctx.includeUnresolved === true && item.unresolvedRoute === true ? [] : undefined;
+    }
+    if (!targets.includes(ctx.targetNodeId)) {
+      return undefined;
+    }
+    if (item.approvalPendingNodeIds?.includes(ctx.targetNodeId) && !isBackoffDue) {
+      return undefined;
+    }
+    return [ctx.targetNodeId];
+  }
+  if (force) {
+    return targets;
+  }
+  if (targets.length === 0) {
+    return targets;
+  }
+  const requestTargets = targets.filter(
+    nodeId => !item.inDoubtNodeIds.includes(nodeId) || ctx.isPeerReachable?.(item.networkId, nodeId) === true,
+  );
+  return requestTargets.length === 0 ? undefined : requestTargets;
 }
 
 function remainingInDoubt(
@@ -347,6 +410,7 @@ function compactOutboxState(
     .filter(item => item.supersededById === undefined || !unsettled?.has(netKey(item.networkId, item.id)))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     .slice(MAX_RETAINED_TERMINAL_OUTBOX);
+  if (expired.length === 0) return [];
   const removed = new Set(expired);
   state.items = state.items.filter(item => !removed.has(item));
   return expired;
@@ -400,6 +464,7 @@ export class OutboxStore {
     const expired = compactOutboxState(state, this.readUnsettledOutboundKeys);
     this.snapshot.invalidate();
     writeFileAtomically(this.path, JSON.stringify(state));
+    this.snapshot.update(this.path, { state, legacy: false });
     for (const item of expired) {
       if (Object.keys(item.stagedFiles).length > 0) this.removeStagedFiles(item.id, item.stagedFiles);
     }
@@ -673,23 +738,28 @@ export class OutboxStore {
           pendingNodeIds: [...new Set([...existing.failedNodeIds, ...Object.keys(existing.failedReceipts)])],
           failedNodeIds: [],
           failedReceipts: {},
-          unattemptedNodeIds: undefined,
-          unattemptedFailure: undefined,
           status: 'queued',
-          lastError: undefined,
           updatedAt: new Date(now).toISOString(),
           nextAttemptAt: activeAttempt.expiresAt,
           activeAttempt,
         };
+        delete item.unattemptedNodeIds;
+        delete item.unattemptedFailure;
+        delete item.lastError;
         if (input.plannedTargetNodeIds !== undefined) fenceAttempt(item, activeAttempt, item.pendingNodeIds);
         state.items[state.items.indexOf(existing)] = item;
       } else {
         if (sameEnvelopeIntent(existing.envelope, input.envelope)) return { claimed: false, item: clone(existing) };
         if (state.items.some(candidate => candidate.id === input.envelope.id)) throw new Error('Outbox replacement id is already in use');
         item = this.createClaim(input, activeAttempt);
-        state.items[state.items.indexOf(existing)] = {
-          ...existing, supersededById: item.id, updatedAt: new Date(now).toISOString(), activeAttempt: undefined, stagedFiles: {},
+        const superseded: OutboxItem = {
+          ...existing,
+          supersededById: item.id,
+          updatedAt: new Date(now).toISOString(),
+          stagedFiles: {},
         };
+        delete superseded.activeAttempt;
+        state.items[state.items.indexOf(existing)] = superseded;
         state.items.push(item);
       }
       // The old attachment copies remain valid until the new obligation is durably published.
@@ -719,8 +789,16 @@ export class OutboxStore {
   }
 
   releaseAttempt(id: string, attemptToken: string): void {
-    this.mutateAttempt(id, attemptToken, item => {
+    this.withFileLock(() => {
+      const current = this.read();
+      const existing = current.items.find(candidate => candidate.id === id);
+      if (!existing || existing.activeAttempt?.token !== attemptToken || !acceptsSettlement(existing, attemptToken)) {
+        return;
+      }
+      const state = structuredClone(current);
+      const item = state.items.find(candidate => candidate.id === id)!;
       delete item.activeAttempt;
+      this.save(state);
     });
   }
 
@@ -737,11 +815,17 @@ export class OutboxStore {
 
   prepareSend(id: string, attemptToken: string, targetNodeIds: readonly string[]): OutboxItem | undefined {
     return this.withFileLock(() => {
-      const state = structuredClone(this.read());
-      const item = state.items.find(candidate => candidate.id === id);
-      if (!item?.activeAttempt || !hasActiveAttempt(item) || !acceptsSettlement(item, attemptToken)) return undefined;
-      if (targetNodeIds.length > 0) {
-        fenceAttempt(item, item.activeAttempt, targetNodeIds);
+      const current = this.read();
+      const existing = current.items.find(candidate => candidate.id === id);
+      if (!existing?.activeAttempt || !hasActiveAttempt(existing) || !acceptsSettlement(existing, attemptToken)) {
+        return undefined;
+      }
+      if (targetNodeIds.length === 0) {
+        return clone(existing);
+      }
+      const state = structuredClone(current);
+      const item = state.items.find(candidate => candidate.id === id)!;
+      if (fenceAttempt(item, item.activeAttempt!, targetNodeIds)) {
         this.save(state);
       }
       return clone(item);
@@ -798,7 +882,7 @@ export class OutboxStore {
       delete item.activeAttempt;
       delete item.unattemptedFailure;
       normalizeTargets(item);
-      item.lastError = undefined;
+      delete item.lastError;
       item.updatedAt = now;
       item.nextAttemptAt = now;
       // Deliberately no settleItem: an unresolved item with no pending targets must stay
@@ -854,7 +938,7 @@ export class OutboxStore {
             }
           }
           item.pendingNodeIds = [];
-          item.approvalPendingNodeIds = undefined;
+          delete item.approvalPendingNodeIds;
           delete item.unresolvedRoute;
         }
         scheduleCleanup(item.id, this.settleItem(item));
@@ -872,7 +956,7 @@ export class OutboxStore {
         updatedCount += 1;
         if (item.status === 'delivered') {
           if (item.failedNodeIds.length === 0) {
-            item.lastError = undefined;
+            delete item.lastError;
           }
           settledDeliveredCount += 1;
         } else if (item.status === 'failed') {
@@ -888,6 +972,50 @@ export class OutboxStore {
         items,
       };
     });
+  }
+
+  queuedCount(networkId?: string): number {
+    let count = 0;
+    for (const item of this.read().items) {
+      if (item.status === 'queued' && (networkId === undefined || item.networkId === networkId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  hasDueQueued(
+    now = Date.now(),
+    isPeerReachable?: (networkId: string, nodeId: string) => boolean,
+  ): boolean {
+    return this.read().items.some(
+      item =>
+        item.status === 'queued' &&
+        item.supersededById === undefined &&
+        !hasActiveAttempt(item, now) &&
+        resolveEligibleOutboxTargets(item, { now, isPeerReachable }) !== undefined,
+    );
+  }
+
+  hasEligiblePeerQueued(
+    networkId: string,
+    nodeId: string,
+    now = Date.now(),
+    includeUnresolved = false,
+  ): boolean {
+    return this.read().items.some(
+      item =>
+        item.status === 'queued' &&
+        item.supersededById === undefined &&
+        item.networkId === networkId &&
+        resolveEligibleOutboxTargets(item, {
+          now,
+          force: true,
+          forceMatchingTarget: true,
+          targetNodeId: nodeId,
+          includeUnresolved,
+        }) !== undefined,
+    );
   }
 
   list(filter: OutboxListFilter = {}): OutboxItem[] {
@@ -926,7 +1054,7 @@ export class OutboxStore {
       item.updatedAt = now;
       item.nextAttemptAt = now;
       if (item.failedNodeIds.length === 0) {
-        item.lastError = undefined;
+        delete item.lastError;
       }
       scheduleCleanup(item.id, this.settleItem(item));
       return clone(item);
@@ -1049,7 +1177,7 @@ export class OutboxStore {
       const lastError = itemFailure ?? update.lastError ?? update.failures?.[0]?.error;
       if (lastError === undefined) {
         if (item.failedNodeIds.length === 0) {
-          item.lastError = undefined;
+          delete item.lastError;
         }
       } else {
         item.lastError = lastError;
@@ -1129,6 +1257,8 @@ export class OutboxRedriveService {
   private subscriptions: Disposable[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private stopped = false;
+  private tickPending = false;
+  private pendingPeerPulses = new Set<string>();
   private lastPeerPulse = new Map<string, number>();
 
   constructor(options: OutboxRedriveOptions) {
@@ -1160,10 +1290,15 @@ export class OutboxRedriveService {
   }
 
   private tick(): void {
-    if (this.stopped || this.outbox.list({ status: 'queued' }).length === 0) {
+    if (this.stopped || this.tickPending || !this.outbox.hasDueQueued(Date.now(), this.isPeerReachable)) {
       return;
     }
-    void this.flush().catch(error => this.onError(error));
+    this.tickPending = true;
+    void this.flush()
+      .catch(error => this.onError(error))
+      .finally(() => {
+        this.tickPending = false;
+      });
   }
 
   private onPeerUpdated(card: NodeCard, provenance?: { direct?: boolean }): void {
@@ -1200,27 +1335,40 @@ export class OutboxRedriveService {
     if (this.stopped) {
       return;
     }
-    const key = `${networkId}\n${nodeId}`;
-    const now = Date.now();
-    if (!options.bypassThrottle && now - (this.lastPeerPulse.get(key) ?? 0) < 2_000) {
+    const throttleKey = `${networkId}\n${nodeId}`;
+    const pulseKey = `${networkId}\n${nodeId}\n${options.includeUnresolved ? 1 : 0}`;
+    if (this.pendingPeerPulses.has(pulseKey)) {
       return;
     }
-    if (!options.includeUnresolved) {
-      const hasMatchingQueued = this.outbox
-        .list({ networkId, status: 'queued' })
-        .some(item => item.pendingNodeIds.includes(nodeId));
-      if (!hasMatchingQueued) {
-        return;
-      }
+    const now = Date.now();
+    if (!options.bypassThrottle && now - (this.lastPeerPulse.get(throttleKey) ?? 0) < 2_000) {
+      return;
     }
-    this.lastPeerPulse.set(key, now);
-    void this.flush({
-      networkId,
-      targetNodeId: nodeId,
-      force: true,
-      forceMatchingTarget: true,
-      ...(options.includeUnresolved ? { includeUnresolved: true } : {}),
-    }).catch(error => this.onError(error));
+    if (!this.outbox.hasEligiblePeerQueued(networkId, nodeId, now, options.includeUnresolved)) {
+      return;
+    }
+    this.lastPeerPulse.set(throttleKey, now);
+    this.pendingPeerPulses.add(pulseKey);
+    const run = this.queue.then(() => {
+      this.pendingPeerPulses.delete(pulseKey);
+      if (this.stopped) {
+        return {
+          attempted: 0,
+          delivered: 0,
+          stillQueued: this.outbox.queuedCount(networkId),
+          items: [],
+        };
+      }
+      return this.flushNow({
+        networkId,
+        targetNodeId: nodeId,
+        force: true,
+        forceMatchingTarget: true,
+        ...(options.includeUnresolved ? { includeUnresolved: true } : {}),
+      });
+    });
+    this.queue = run.catch(() => {});
+    void run.catch(error => this.onError(error));
   }
 
   flush(options: OutboxFlushOptions = {}): Promise<OutboxFlushResult> {
@@ -1235,23 +1383,15 @@ export class OutboxRedriveService {
       throw new Error('forceMatchingTarget requires targetNodeId');
     }
     const scopedTargetNodeId = options.targetNodeId;
-    const force = options.force === true;
-    const eligibleRequestTargets = (item: OutboxItem): string[] | undefined => {
-      const targets = item.pendingNodeIds;
-      if ((!force && Date.parse(item.nextAttemptAt) > now) ||
-          (options.forceMatchingTarget && targets.length === 0 &&
-            !(options.includeUnresolved === true && item.unresolvedRoute === true))) {
-        return undefined;
-      }
-      const requestTargets = options.forceMatchingTarget && scopedTargetNodeId
-        ? targets.filter(nodeId => nodeId === scopedTargetNodeId)
-        : force
-          ? targets
-          : targets.filter(nodeId =>
-            !item.inDoubtNodeIds.includes(nodeId) || this.isPeerReachable?.(item.networkId, nodeId) === true,
-          );
-      return targets.length > 0 && requestTargets.length === 0 ? undefined : requestTargets;
-    };
+    const eligibleRequestTargets = (item: OutboxItem): string[] | undefined =>
+      resolveEligibleOutboxTargets(item, {
+        now,
+        force: options.force,
+        forceMatchingTarget: options.forceMatchingTarget,
+        targetNodeId: scopedTargetNodeId,
+        includeUnresolved: options.includeUnresolved,
+        isPeerReachable: this.isPeerReachable,
+      });
     // Causal order is per thread: `list` is oldest-first by createdAt then id, so an earlier
     // undelivered event on a thread (backoff, in-doubt gate, or excluded by --id) must block
     // every later event on that same thread from overtaking it, without blocking other
@@ -1375,10 +1515,7 @@ export class OutboxRedriveService {
       delivered,
       // Report the remainder through the same network scope as the candidates; a scoped
       // operator flush must not claim obligations from other networks are still queued here.
-      stillQueued: this.outbox.list({
-        status: 'queued',
-        ...(options.networkId !== undefined ? { networkId: options.networkId } : {}),
-      }).length,
+      stillQueued: this.outbox.queuedCount(options.networkId),
       items: processed,
     };
   }

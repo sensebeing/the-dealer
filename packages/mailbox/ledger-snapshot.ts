@@ -33,6 +33,15 @@ export class LedgerSnapshot<T> {
     }
   }
 
+  update(path: string, state: T): void {
+    try {
+      const { dev, ino, size, mtimeMs } = statSync(path);
+      this.cached = { dev, ino, size, mtimeMs, state };
+    } catch {
+      this.invalidate();
+    }
+  }
+
   invalidate(): void {
     this.cached = undefined;
   }

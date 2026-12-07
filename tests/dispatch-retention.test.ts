@@ -1,13 +1,16 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { generateNodeKeyPair, signEnvelope } from '../packages/core-types/index.ts';
+import { generateNodeKeyPair, signEnvelope, signReceipt } from '../packages/core-types/index.ts';
 import type { DeliveryReceipt, MessageEnvelope, OutboxItem } from '../packages/core-types/index.ts';
 import { writeFileAtomically } from '../packages/fs-atomic/index.ts';
+import { Kernel } from '../packages/kernel/index.ts';
+import { createEmitterPlugin } from '../packages/emitter/index.ts';
 import { openStateLedgers } from '../packages/cli/ledgers.ts';
+import { MAX_RETAINED_TERMINAL_OUTBOX, OutboxStore } from '../packages/mailbox/outbox.ts';
 import { MailboxStore } from '../packages/mailbox/store.ts';
 import type { ThreadRouteRecord } from '../packages/mailbox/store.ts';
 
@@ -450,4 +453,176 @@ test('outbox reconciliation cannot reopen a compacted settled question', t => {
   mailbox.reconcileOutboxThreads(outbox);
   assert.equal(mailbox.getThread(question.id), undefined);
   assert.equal(inspect(), undefined);
+});
+
+test('outbox preserves latest keyed claims for stable same-key replay across >200 completed keys, restart, and routing changes', async t => {
+  const { outbox } = stores(t);
+  const nodeA = generateNodeKeyPair();
+  const nodeB = generateNodeKeyPair();
+  const base = outbox.enqueue({ envelope: envelope('base'), explicitTargets: [], pendingNodeIds: [] });
+  const totalKeys = MAX_RETAINED_TERMINAL_OUTBOX + 25;
+  const keyedHistory: OutboxItem[] = Array.from({ length: totalKeys }, (_, index) => {
+    const id = `keyed-${String(index).padStart(3, '0')}`;
+    const env = signEnvelope(
+      envelope(id, {
+        idempotencyKey: `idem-key-${index}`,
+        routing: { mode: 'unicast', targets: ['skill:triage'] },
+        payload: { claimVersion: 1 },
+      }),
+      keys.privateKeyPem,
+    );
+    const deliveredReceipt = signReceipt(
+      {
+        messageId: id,
+        networkId: 'team',
+        fromNodeId: nodeA.nodeId,
+        stage: 'dispatched',
+        updatedAt: old,
+        executionReceipt: { executor: 'inbox', status: 'accepted', durable: true },
+      },
+      nodeA.privateKeyPem,
+    );
+    return {
+      ...base,
+      id,
+      envelope: env,
+      explicitTargets: ['skill:triage'],
+      status: 'delivered',
+      updatedAt: new Date(Date.parse(old) + index + 1).toISOString(),
+      deliveredReceipts: { [nodeA.nodeId]: deliveredReceipt },
+    };
+  });
+  writeFileAtomically(outbox.path, JSON.stringify({
+    schema: 'the-dealer-outbox/v2',
+    items: [...keyedHistory, ...terminalHistory(base, MAX_RETAINED_TERMINAL_OUTBOX + 5)],
+  }));
+
+  // Trigger write-time compaction: excess unkeyed history trims while all keyed winners stay intact.
+  outbox.enqueue({ envelope: envelope('trigger'), explicitTargets: [], pendingNodeIds: ['peer'] });
+
+  // Simulate process restart and a routing change that now points skill:triage to nodeB.
+  const restarted = new OutboxStore(outbox.path, outbox.blobDir);
+  assert.equal(restarted.get('delivery-0'), undefined, 'oldest unkeyed terminal history still compacts');
+  assert.equal(
+    restarted.list({ status: 'delivered' }).filter(item => !item.envelope.idempotencyKey).length,
+    MAX_RETAINED_TERMINAL_OUTBOX,
+    'unkeyed terminal history compacts to MAX_RETAINED_TERMINAL_OUTBOX',
+  );
+  for (let i = 0; i < totalKeys; i++) {
+    assert.equal(restarted.findKeyedObligation('team', `idem-key-${i}`, 1)?.id, keyedHistory[i].id);
+  }
+
+  let routeCalls = 0;
+  let sendCalls = 0;
+  const kernel = new Kernel([
+    {
+      plugin: {
+        name: 'stub-services',
+        apply(ctx) {
+          ctx.provide('node', {
+            getSelfCard: (networkId: string) => ({
+              nodeId: keys.nodeId,
+              networkId,
+              revision: 1,
+              identity: { member: 'alice', nodeName: 'local' },
+              admissionMode: 'open',
+              capabilities: { summary: '', skills: [] },
+              runtimeState: { load: 'idle', activeTasks: 0, availableAgents: [] },
+              updatedAt: old,
+              signature: '',
+            }),
+            listPeers: () => [],
+            resolveTarget: () => [],
+            updateSelfProfile: async () => {},
+          } as any);
+          ctx.provide('router', {
+            route: async () => {
+              routeCalls += 1;
+              return { mode: 'unicast', targetNodeIds: [nodeB.nodeId], matchedBy: 'test', reason: 'rerouted' };
+            },
+            registerJudge: () => ({ dispose() {} }),
+          } as any);
+          ctx.provide('transport', {
+            localNodeId: keys.nodeId,
+            listMountedNetworks: () => ['team'],
+            sendUnicast: async () => {
+              sendCalls += 1;
+              throw new Error('must not send to rerouted nodeB on same-key replay');
+            },
+            sendMulticast: async () => new Map(),
+            broadcast: async () => {},
+            mountNetwork: async () => ({ networkId: 'team', swarmTopicId: '0'.repeat(64), unmount: async () => {} }),
+            unmountNetwork: async () => {},
+            shareFile: async () => { throw new Error('unused'); },
+            fetchBlobToPath: async () => { throw new Error('unused'); },
+          } as any);
+        },
+      },
+    },
+    { plugin: createEmitterPlugin({ privateKeyPem: keys.privateKeyPem, outbox: restarted }) },
+  ]);
+  await kernel.start();
+  t.after(() => kernel.stop());
+
+  const replayed = await kernel.ctx.services.emitter.emit({
+    networkId: 'team',
+    routing: { mode: 'unicast', targets: ['skill:triage'] },
+    kind: 'wave.alert.v1',
+    subject: 'retry oldest key after >200 completed keys',
+    body: '',
+    payload: { claimVersion: 1 },
+    idempotencyKey: 'idem-key-0',
+  });
+  assert.equal(replayed.messageId, 'keyed-000');
+  assert.equal(replayed.receipts.length, 1);
+  assert.equal(replayed.receipts[0].fromNodeId, nodeA.nodeId);
+  assert.equal(routeCalls, 0, 'replayed keyed claim must not reroute to nodeB');
+  assert.equal(sendCalls, 0, 'replayed keyed claim must not re-execute on nodeB');
+});
+
+test('outbox skips redundant disk writes on steady prepareSend and settled releaseAttempt while caching in-process saves', t => {
+  const { outbox } = stores(t);
+  const msg = envelope('steady-write');
+  outbox.enqueue({ envelope: msg, explicitTargets: [], pendingNodeIds: ['peer'], inDoubtNodeIds: ['peer'] });
+
+  const parse = JSON.parse;
+  const parsed: string[] = [];
+  t.mock.method(JSON, 'parse', (raw: string) => {
+    const value = parse(raw);
+    if (typeof value?.schema === 'string' && value.schema.startsWith('the-dealer-')) parsed.push(value.schema);
+    return value;
+  });
+
+  // In-process save updated LedgerSnapshot directly: zero JSON.parse on immediate reads.
+  // A due parked in-doubt target stays ineligible when unreachable and becomes eligible when reachable.
+  assert.equal(outbox.queuedCount(), 1);
+  assert.equal(outbox.hasDueQueued(Date.now(), () => false), false);
+  assert.equal(outbox.hasDueQueued(Date.now(), () => true), true);
+  assert.equal(parsed.length, 0);
+
+  const attempt = outbox.beginAttempt(msg.id)!;
+  assert.ok(attempt);
+  const inoAfterBegin = statSync(outbox.path).ino;
+
+  // Target is already fenced in inDoubtNodeIds and pendingNodeIds: prepareSend must not rewrite disk.
+  const prepared = outbox.prepareSend(msg.id, attempt.attemptToken, ['peer']);
+  assert.ok(prepared);
+  assert.equal(statSync(outbox.path).ino, inoAfterBegin, 'no-op prepareSend must not rewrite outbox.json');
+
+  // recordAttempt clears activeAttempt; subsequent releaseAttempt must be a zero-write no-op.
+  outbox.recordAttempt(msg.id, {
+    pendingNodeIds: ['peer'],
+    nextAttemptAt: new Date(Date.now() + 60_000).toISOString(),
+  }, attempt.attemptToken);
+  const inoAfterRecord = statSync(outbox.path).ino;
+  outbox.releaseAttempt(msg.id, attempt.attemptToken);
+  assert.equal(statSync(outbox.path).ino, inoAfterRecord, 'already-settled releaseAttempt must not rewrite outbox.json');
+  assert.equal(parsed.length, 0, 'in-process writes keep LedgerSnapshot warm without reparsing');
+
+  // External atomic replacement still invalidates the snapshot and reloads immediately.
+  const external = parse(readFileSync(outbox.path, 'utf8'));
+  external.items[0].envelope.subject = 'externally-replaced';
+  writeFileAtomically(outbox.path, JSON.stringify(external));
+  assert.equal(outbox.get(msg.id)?.envelope.subject, 'externally-replaced');
+  assert.equal(parsed.length, 1);
 });

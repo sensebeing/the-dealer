@@ -171,11 +171,40 @@ export interface DealerCliOptions {
 export interface ControlRpcOptions {
   /** Inactivity window reset by every NDJSON line; defaults to 45000ms. */
   inactivityMs?: number;
+  /** Absolute deadline never reset by keepalive lines; unbounded when omitted. */
+  totalTimeoutMs?: number;
   /** Incarnation the caller believes serves this socket; the daemon rejects a mismatch. */
   expectedInstance?: string;
 }
 
 const DEFAULT_RPC_INACTIVITY_MS = 45_000;
+const DEFAULT_RPC_TOTAL_TIMEOUT_MS = 60_000;
+const LONG_RPC_TOTAL_TIMEOUT_MS = 180_000;
+const WAIT_RPC_TIMEOUT_GRACE_MS = 30_000;
+
+/**
+ * Single deterministic owner of CLI control-socket total timeouts. Only an unbounded
+ * `inbox check --wait` (no `--timeout-ms`) stays without a total deadline and relies on
+ * keepalive + inactivityMs alone.
+ */
+export function controlRpcTotalTimeoutMs(
+  group: string | undefined,
+  action: string | undefined,
+  v: Record<string, unknown>,
+): number | undefined {
+  if (group === 'inbox' && action === 'check' && v.wait === true) {
+    const timeoutMs = positiveInteger(v['timeout-ms'], '--timeout-ms');
+    if (timeoutMs === undefined) {
+      return undefined;
+    }
+    const total = timeoutMs + WAIT_RPC_TIMEOUT_GRACE_MS;
+    return Number.isSafeInteger(total) ? total : undefined;
+  }
+  if ((group === 'outbox' && action === 'flush') || (group === 'gate' && action === 'drain')) {
+    return LONG_RPC_TOTAL_TIMEOUT_MS;
+  }
+  return DEFAULT_RPC_TOTAL_TIMEOUT_MS;
+}
 
 /**
  * One caller-facing next-step phrase for command results. A durable outbox receipt is a
@@ -215,10 +244,15 @@ export async function rpc(
   if (!Number.isSafeInteger(inactivityMs) || inactivityMs <= 0) {
     throw new Error('Inactivity timeout must be a positive integer');
   }
+  const totalTimeoutMs = options.totalTimeoutMs;
+  if (totalTimeoutMs !== undefined && (!Number.isSafeInteger(totalTimeoutMs) || totalTimeoutMs <= 0)) {
+    throw new Error('Total timeout must be a positive integer');
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     let buffer = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let totalTimer: ReturnType<typeof setTimeout> | undefined;
     let req: ClientRequest | undefined;
     const finish = (
       error?: Error,
@@ -230,6 +264,9 @@ export async function rpc(
       settled = true;
       if (timer !== undefined) {
         clearTimeout(timer);
+      }
+      if (totalTimer !== undefined) {
+        clearTimeout(totalTimer);
       }
       if (error) {
         req?.destroy();
@@ -326,6 +363,12 @@ export async function rpc(
       },
     );
     req.on('error', error => finish(error));
+    if (totalTimeoutMs !== undefined) {
+      totalTimer = setTimeout(
+        () => finish(new Error(`Daemon control request timed out after ${totalTimeoutMs}ms`)),
+        totalTimeoutMs,
+      );
+    }
     arm();
     req.end(JSON.stringify(argv));
   });
@@ -563,6 +606,7 @@ export async function stopDaemonIfRunning(
     // /cli-stream keepalives reset this inactivity window while it drains.
     const result = await rpc(join(stateDir, 'control.sock'), ['node', 'down', '--json'], {
       inactivityMs: 20_000,
+      totalTimeoutMs: DEFAULT_RPC_TOTAL_TIMEOUT_MS,
       ...(targetInstanceId ? { expectedInstance: targetInstanceId } : {}),
     });
     const parsed = JSON.parse(result.stdout.join('') || '{}');
@@ -1417,7 +1461,12 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     const localLifecycle = group === 'node' && ['down', 'restart', 'up'].includes(action ?? '') || group === 'self-update';
     if (!localSetup && !localLifecycle && !options.runtime && existsSync(join(stateDir, 'control.sock'))) {
       // Ordinary commands forward to the running daemon without a synchronous restart.
-      const result = await rpc(join(stateDir, 'control.sock'), argv);
+      const totalTimeoutMs = controlRpcTotalTimeoutMs(group, action, v);
+      const result = await rpc(
+        join(stateDir, 'control.sock'),
+        argv,
+        totalTimeoutMs === undefined ? undefined : { totalTimeoutMs },
+      );
       result.stdout.forEach(line => stdout(line));
       result.stderr.forEach(line => stderr(line));
       return result.code;

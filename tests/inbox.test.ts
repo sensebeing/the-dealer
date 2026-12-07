@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   DealerNodeRuntime,
   MailboxStore,
+  controlRpcTotalTimeoutMs,
   createInboxExecutorPlugin,
   initProjectScaffold,
   rpc,
@@ -693,4 +694,78 @@ test('queue unfence writes through live control and offline ledgers, rearming on
   }
   assert.equal(reopened.check({ mailboxId: 'leased', peek: true }).deliveryId, lease.deliveryId);
   assert.deepEqual(reopened.getWakeTarget('untouched'), untouched);
+});
+
+test('control RPC enforces absolute totalTimeoutMs despite keepalives, aborts server signal, and maps CLI budgets', async t => {
+  assert.equal(controlRpcTotalTimeoutMs('send', undefined, {}), 60_000);
+  assert.equal(controlRpcTotalTimeoutMs('node', 'status', {}), 60_000);
+  assert.equal(controlRpcTotalTimeoutMs('outbox', 'flush', {}), 180_000);
+  assert.equal(controlRpcTotalTimeoutMs('gate', 'drain', {}), 180_000);
+  assert.equal(controlRpcTotalTimeoutMs('inbox', 'check', { wait: true }), undefined);
+  assert.equal(controlRpcTotalTimeoutMs('inbox', 'check', { wait: true, 'timeout-ms': '90000' }), 120_000);
+  assert.equal(controlRpcTotalTimeoutMs('inbox', 'check', {}), 60_000);
+  assert.throws(() => controlRpcTotalTimeoutMs('inbox', 'check', { wait: true, 'timeout-ms': '0' }), /positive integer/);
+
+  const root = mkdtempSync(join(tmpdir(), 'inbox-total-timeout-'));
+  const runtime = await new DealerNodeRuntime({
+    stateDir: join(root, 'state'),
+    profile: 'headless-relay',
+    transport: { discoveryDir: join(root, 'mesh') },
+  }).start();
+  t.after(async () => {
+    await runtime.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  let serverAborted = false;
+  let resolveAborted!: () => void;
+  const abortedPromise = new Promise<void>(resolve => { resolveAborted = resolve; });
+  await runtime.serveControl(async (argv, context) => {
+    if (argv[0] === 'send') {
+      context.signal.addEventListener('abort', () => {
+        serverAborted = true;
+        resolveAborted();
+      }, { once: true });
+      await new Promise<void>(resolve => {
+        if (context.signal.aborted) resolve();
+        else context.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { code: 1, stdout: [], stderr: ['aborted'] };
+    }
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runDealerCli(argv, {
+      runtime,
+      stdout: line => stdout.push(line),
+      stderr: line => stderr.push(line),
+      signal: context.signal,
+    });
+    return { code, stdout, stderr };
+  }, { keepaliveMs: 25 });
+
+  // 1. Continuous 25ms keepalives keep inactivityMs alive, but totalTimeoutMs still terminates the call and aborts server.
+  const started = Date.now();
+  await assert.rejects(
+    rpc(runtime.socketPath, ['send', '--json'], { inactivityMs: 200, totalTimeoutMs: 120 }),
+    /Daemon control request timed out after 120ms/,
+  );
+  assert.ok(Date.now() - started < 1_000);
+  await abortedPromise;
+  assert.equal(serverAborted, true, 'totalTimeoutMs disconnect must abort server AbortSignal');
+
+  // 2. Bounded inbox check --wait --timeout-ms via runDealerCli succeeds over control.sock without false timeout.
+  const out: string[] = [];
+  const err: string[] = [];
+  const waitCall = runDealerCli(['inbox', 'check', '--wait', '--timeout-ms', '2000', '--json'], {
+    stateDir: runtime.stateDir,
+    stdout: line => out.push(line),
+    stderr: line => err.push(line),
+  });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  runtime.mailbox.enqueue([envelope('bounded-wait-msg')]);
+  const waitCode = await waitCall;
+  assert.equal(waitCode, 0, err.join('\n'));
+  const waitPayload = JSON.parse(out.join('\n'));
+  assert.equal(waitPayload.timedOut, false);
+  assert.deepEqual(waitPayload.items.map((item: any) => item.id), ['bounded-wait-msg']);
 });
