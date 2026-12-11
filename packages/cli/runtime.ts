@@ -1311,6 +1311,27 @@ export class DealerNodeRuntime {
     const explicitGeminiDir = options.geminiDir !== undefined ? resolve(options.geminiDir) : undefined;
     const effectiveGeminiDir = explicitGeminiDir ?? this.resolveAntigravityGeminiDir();
     const effectiveSocketPath = this.resolveAntigravitySocketPath();
+    const executorConfig: Record<string, Record<string, unknown>> = {
+      ...preset.executorConfig,
+      ...(host === 'antigravity-app' && mode !== 'inbox-only' && explicitGeminiDir !== undefined
+        ? { 'antigravity-app': { ...preset.executorConfig['antigravity-app'], geminiDir: explicitGeminiDir } }
+        : {}),
+    };
+    const defaultExecutor = options.setDefault ? preset.defaultExecutor : this.config.defaultExecutor;
+    const nextConfig: RuntimeConfig = {
+      ...structuredClone(this.config),
+      executors: [...new Set([...this.config.executors, preset.binding.executor, defaultExecutor])],
+      topicBindings: { ...this.config.topicBindings, [preset.topic]: preset.binding },
+      executorConfig: {
+        ...structuredClone(this.config.executorConfig),
+        ...Object.fromEntries(
+          Object.entries(executorConfig).map(([name, config]) => [name, { ...this.config.executorConfig[name], ...config }]),
+        ),
+      },
+      defaultExecutor,
+      ...(preset.larkNotify ? { larkNotify: preset.larkNotify } : {}),
+    };
+    validateConfig(nextConfig, { executorOverrides: this.options.executorOverrides, registry: this.registry });
     const sidecar =
       host === 'antigravity-app' && mode !== 'inbox-only'
         ? installAntigravityAppSidecar({
@@ -1319,22 +1340,9 @@ export class DealerNodeRuntime {
             socketPath: effectiveSocketPath,
           })
         : undefined;
-    const executorConfig: Record<string, Record<string, unknown>> = {
-      ...preset.executorConfig,
-      ...(host === 'antigravity-app' && mode !== 'inbox-only' && explicitGeminiDir !== undefined
-        ? { 'antigravity-app': { ...preset.executorConfig['antigravity-app'], geminiDir: explicitGeminiDir } }
-        : {}),
-    };
-    const defaultExecutor = options.setDefault ? preset.defaultExecutor : this.config.defaultExecutor;
-    this.config.executors = [...new Set([...this.config.executors, preset.binding.executor, defaultExecutor])];
-    this.config.topicBindings = { ...this.config.topicBindings, [preset.topic]: preset.binding };
-    for (const [name, config] of Object.entries(executorConfig)) {
-      this.config.executorConfig[name] = { ...this.config.executorConfig[name], ...config };
-    }
-    this.config.defaultExecutor = defaultExecutor;
-    if (preset.larkNotify) {
-      this.config.larkNotify = preset.larkNotify;
-      if (this.started) await this.activateLarkNotifier();
+    this.config = nextConfig;
+    if (preset.larkNotify && this.started) {
+      await this.activateLarkNotifier();
     }
     for (const name of this.config.executors) this.registerConfiguredExecutor?.(name);
     this.refreshTopicBindings();

@@ -34,6 +34,7 @@ import {
   deliverSpawnedOrcaTerminalWakeup,
   launchFencedOrcaWorkspaceTerminal,
   orcaSessionMailboxIdFor,
+  serializeOrcaDriverConfig,
 } from './wakeup.ts';
 import { checkedCommand, runCommand } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
@@ -694,11 +695,14 @@ async function prepareOrcaWaveBatch(
       runId,
       pinnedTerminalHandle: receiverTerminalHandle,
     });
-    const worktreeId =
+    const rawWorktreeId =
       binding?.worktreeId ??
       config.worktreeId ??
       options.worktreeId ??
       (hasReceiverTarget ? undefined : optionalString(payload.worktreeId));
+    const worktreeId = normalizeOrcaWorktreeId(rawWorktreeId);
+    const normalizedTerminalHandle = terminalHandle?.trim() || undefined;
+    const configuredSessionId = binding?.sessionId?.trim() || undefined;
     const customWorkspaceComment =
       optionalString(envelopes.at(-1)?.payload?.workspaceComment) ?? optionalString(binding?.workspaceComment);
     const explicitAgent = binding?.agent ?? config.agent ?? options.agent ?? (hasReceiverTarget ? undefined : payload.agent);
@@ -714,13 +718,13 @@ async function prepareOrcaWaveBatch(
       mode,
       cwd,
       runId,
-      terminalHandle,
+      terminalHandle: normalizedTerminalHandle,
       worktreeId,
       coalesceMs,
       rotateAfterWaves,
       customWorkspaceComment,
       configuredAgent,
-      configuredSessionId: binding?.sessionId,
+      configuredSessionId,
       configuredInteractiveCommand: binding?.interactiveCommand ?? config.interactiveCommand ?? options.interactiveCommand,
       configuredResumeCommand: binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand,
       hasTopicBinding: binding !== undefined,
@@ -735,9 +739,10 @@ async function prepareOrcaWaveBatch(
   const buildTopicWakeTarget = (
     preparedConfig: PreparedTopicWakeConfig,
     mailboxId: string,
+    snapshot: WakeTargetState | undefined = store.getWakeTarget(mailboxId),
   ): Partial<WakeTargetState> => {
     const workspaceComment = preparedConfig.customWorkspaceComment ?? `Dealer: ${mailboxId} pending`;
-    const identityPatch = resolveConfiguredOrcaWakeTargetPatch(store.getWakeTarget(mailboxId), {
+    const identityPatch = resolveConfiguredOrcaWakeTargetPatch(snapshot, {
       mailboxId,
       runId: preparedConfig.runId,
       workspacePath: preparedConfig.cwd,
@@ -750,6 +755,15 @@ async function prepareOrcaWaveBatch(
       hasTopicBinding: preparedConfig.hasTopicBinding,
       authoritativeConfig: false,
     });
+    const driverConfig = serializeOrcaDriverConfig({
+      ...identityPatch.driverConfig,
+      orcaCommand: command,
+      ...(preparedConfig.repoRoot ? { repoRoot: preparedConfig.repoRoot } : {}),
+      autoCreateWorkspace: preparedConfig.autoCreateWorkspace,
+      ...(preparedConfig.runId ? { runId: preparedConfig.runId } : {}),
+      ...(preparedConfig.cwd ? { workspacePath: preparedConfig.cwd } : {}),
+      workspaceComment,
+    });
     return {
       ...identityPatch,
       coalesceMs: preparedConfig.coalesceMs,
@@ -759,15 +773,7 @@ async function prepareOrcaWaveBatch(
         : preparedConfig.rotateAfterWaves !== undefined
           ? { rotateAfterWaves: preparedConfig.rotateAfterWaves }
           : {}),
-      driverConfig: {
-        ...identityPatch.driverConfig,
-        orcaCommand: command,
-        ...(preparedConfig.repoRoot ? { repoRoot: preparedConfig.repoRoot } : {}),
-        autoCreateWorkspace: preparedConfig.autoCreateWorkspace,
-        ...(preparedConfig.runId ? { runId: preparedConfig.runId } : {}),
-        ...(preparedConfig.cwd ? { workspacePath: preparedConfig.cwd } : {}),
-        workspaceComment,
-      },
+      driverConfig,
     };
   };
 
@@ -817,6 +823,8 @@ async function prepareOrcaWaveBatch(
         mailboxId.startsWith('stream:') &&
         baseStreamKeyOf(mailboxId.slice('stream:'.length)) === undefined
       ) {
+        // Validate the full wake-target payload eagerly before any delivery takes custody.
+        buildTopicWakeTarget(preparedConfig, mailboxId, undefined);
         pooledRoutes.push({ baseMailboxId: mailboxId, maxConcurrency, route, preparedConfig });
         continue;
       }

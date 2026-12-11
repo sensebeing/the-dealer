@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1028,6 +1028,47 @@ test('8. effective target validation rejects pinned executorConfig combinations 
     );
     assert.equal(receipt.mailboxId, mailboxId, `${label}: must not pool into numbered slots`);
   }
+
+  // Rejected live applyAgentPreset (existing executorConfig.orca.runId + maxConcurrency > 1) must leave live config, disk config, and durable wake targets unchanged
+  const stateDir = join(root, 'live-preset-state');
+  const runtime = new DealerNodeRuntime({
+    stateDir,
+    member: 'ben',
+    name: 'mini',
+    transport: { discoveryDir: join(root, 'live-preset-disc') },
+    patch: {
+      executorConfig: { orca: { runId: 'run-pinned' } },
+      topicBindings: {
+        [DEFAULT_TOPIC_BINDING_KEY]: {
+          executor: 'orca',
+          mode: 'wave',
+          mailboxId: 'stream:inbox',
+          workspacePath,
+        },
+      },
+    },
+  });
+  await runtime.start();
+  t.after(() => runtime.stop());
+
+  const configBefore = structuredClone(runtime.config);
+  const diskBefore = readFileSync(join(stateDir, 'config.json'), 'utf8');
+  const targetsBefore = structuredClone(runtime.mailbox.listWakeTargets());
+
+  await assert.rejects(
+    () => runtime.applyAgentPreset({
+      host: 'orca',
+      mode: 'wave',
+      workspacePath: join(root, 'different-ws'),
+      maxConcurrency: 2,
+    }),
+    /Invalid topic binding: \*/,
+  );
+
+  assert.deepEqual(runtime.config, configBefore, 'rejected applyAgentPreset must not mutate live config');
+  assert.equal(readFileSync(join(stateDir, 'config.json'), 'utf8'), diskBefore, 'rejected applyAgentPreset must not alter persisted config.json');
+  assert.deepEqual(runtime.mailbox.listWakeTargets(), targetsBefore, 'rejected applyAgentPreset must not alter durable wake targets');
+  assert.doesNotThrow(() => runtime.persist(), 'subsequent persist() must continue succeeding');
 });
 
 test('9. pooled route preparation failure rejects before any earlier group in the batch commits', async t => {
@@ -1046,6 +1087,7 @@ test('9. pooled route preparation failure rejects before any earlier group in th
           mode: 'wave',
           mailboxId: 'stream:first',
           workspacePath,
+          worktreeId: 'wt-valid',
           agent: 'codex',
         };
       }
@@ -1059,6 +1101,7 @@ test('9. pooled route preparation failure rejects before any earlier group in th
     },
   });
 
+  // 9a. Unsupported executor-level agent on later pooled route
   await assert.rejects(
     () => executor.execute(
       [
@@ -1073,8 +1116,24 @@ test('9. pooled route preparation failure rejects before any earlier group in th
       return true;
     },
   );
+  assert.equal(store.list({ mailboxId: 'stream:first' }).items.length, 0);
+  assert.equal(store.list({ mailboxId: 'stream:pooled-bad' }).items.length, 0);
 
-  // Neither group may have enqueued anything into the durable store
+  // 9b. Malformed executor-level worktreeId inherited by later pooled route (overridden by valid string on first regular route)
+  await assert.rejects(
+    () => executor.execute(
+      [
+        makeEnvelope('prep-first-wt', { kind: 'valid.first', semantic: { type: 'message', threadId: 't-prep-wt-1' } }),
+        makeEnvelope('prep-pooled-wt', { kind: 'pooled.second', semantic: { type: 'message', threadId: 't-prep-wt-2' } }),
+      ],
+      makeContext(),
+      { worktreeId: 42 as unknown as string },
+    ),
+    (error: unknown) => {
+      assert.equal((error as { beforeExternalEffect?: boolean })?.beforeExternalEffect, true);
+      return true;
+    },
+  );
   assert.equal(store.list({ mailboxId: 'stream:first' }).items.length, 0);
   assert.equal(store.list({ mailboxId: 'stream:pooled-bad' }).items.length, 0);
 });
