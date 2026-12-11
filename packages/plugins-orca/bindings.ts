@@ -1,18 +1,29 @@
 import type { OrcaTopicBinding } from './executors.ts';
 import { orcaAgent } from './workspace.ts';
-import { pinOrcaTerminalSessionMailbox, resolveConfiguredOrcaWakeTargetPatch, resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from './wakeup.ts';
+import { hasPinnedOrcaTarget, pinOrcaTerminalSessionMailbox, resolveConfiguredOrcaWakeTargetPatch, resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from './wakeup.ts';
 import { baseStreamKeyOf, resolveTopicAddress } from '../mailbox/index.ts';
 import type { MailboxStore, MailboxTopicBinding, WakeTargetState } from '../mailbox/index.ts';
 import { normalizeConversationModeInput } from '../core-types/index.ts';
 
-export function validateOrcaBinding(binding: OrcaTopicBinding, kind?: string): void {
+export function validateOrcaBinding(
+  binding: OrcaTopicBinding,
+  kind?: string,
+  executorConfig?: Record<string, unknown>,
+): void {
   if (binding.agent !== undefined) orcaAgent(binding.agent);
   if (binding.maxConcurrency !== undefined && binding.maxConcurrency > 1) {
-    const mode = orcaMailboxBinding(binding, normalizeConversationModeInput(binding)).mode;
+    const explicitMode = normalizeConversationModeInput(binding) ?? normalizeConversationModeInput(executorConfig);
+    const mode = orcaMailboxBinding(binding, explicitMode).mode;
     if (binding.executor === 'orca-spawn' || mode !== 'wave') {
       throw new Error('Orca maxConcurrency > 1 requires wave mode');
     }
-    if (binding.runId !== undefined || binding.terminalHandle !== undefined || binding.sessionId !== undefined) {
+    if (
+      hasPinnedOrcaTarget({
+        runId: binding.runId ?? executorConfig?.runId,
+        terminalHandle: binding.terminalHandle ?? executorConfig?.terminalHandle,
+        sessionId: binding.sessionId,
+      })
+    ) {
       throw new Error('Orca maxConcurrency > 1 cannot be combined with runId, terminalHandle, or sessionId');
     }
     if (

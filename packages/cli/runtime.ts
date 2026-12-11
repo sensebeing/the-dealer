@@ -897,7 +897,7 @@ export class DealerNodeRuntime {
       const patchPath = resolve(userPatchPath ?? join(this.stateDir, 'projects', `${manifest.projectId}.patch.json`));
       const userPatch: Record<string, any> | undefined = existsSync(patchPath) ? readPatch(patchPath) : undefined;
       const bindings = userPatch?.topicBindings === undefined ? {} : userPatch.topicBindings;
-      validateTopicBindings(bindings, this.config.executors, this.registry);
+      validateTopicBindings(bindings, this.config.executors, this.registry, this.config.executorConfig);
       for (const [kind, binding] of Object.entries(bindings)) {
         for (const [otherId, other] of this.loadedProjects) {
           const previous = other.userPatch?.topicBindings?.[kind];
@@ -1396,10 +1396,7 @@ export class DealerNodeRuntime {
       if (addressing.mode !== 'wave') continue;
       for (const target of wakeTargets) {
         if (baseStreamKeyOf(target.mailboxId) !== baseMailboxId) continue;
-        const slotStreamKey = target.mailboxId.slice('stream:'.length);
-        const parsed = parseNumberedStreamSlot(slotStreamKey);
-        if (!parsed || parsed.slotIndex < 2) continue;
-        if (this.isSlotExplicitlyBound(target.mailboxId, slotStreamKey, bindings)) continue;
+        if (!this.slotInheritsBaseWakeTarget(target.mailboxId, baseMailboxId)) continue;
         this.registry.executor(resolved.binding.executor)?.syncTopicWakeTarget?.({
           kind,
           mailboxId: target.mailboxId,

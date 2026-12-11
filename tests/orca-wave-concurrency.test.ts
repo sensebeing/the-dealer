@@ -14,6 +14,7 @@ import {
   createOrcaWakeupDrivers,
   createOrcaWaveExecutorPlugin,
   runDealerCli,
+  validateConfig,
   validateTopicBindings,
 } from '../packages/index.ts';
 import type {
@@ -778,10 +779,14 @@ test('6. composition root supports wildcard "*" pooled slot inheritance, refresh
     },
   });
 
-  // Unrelated custom slot :1 should not be touched by refreshTopicBindings
+  // Unrelated custom slot :1 and out-of-range slot :5 (with different driver/workspace) should not be touched by refreshTopicBindings
   runtime.mailbox.upsertWakeTarget('stream:inbox:1', {
     driver: 'orca-terminal',
     driverConfig: { workspacePath: '/custom/slot-1' },
+  });
+  runtime.mailbox.upsertWakeTarget('stream:inbox:5', {
+    driver: 'passive',
+    driverConfig: { workspacePath: '/custom/slot-5' },
   });
 
   // Emit inbound message matching '*' -> spills to stream:inbox:2 -> wakes fresh tab AND notifies Lark!
@@ -830,6 +835,8 @@ test('6. composition root supports wildcard "*" pooled slot inheritance, refresh
   assert.equal(updatedSlot2?.driverConfig?.terminalHandle, 'term-2', 'refresh preserves slot 2 terminal handle');
   assert.equal(runtime.mailbox.getWakeTarget('stream:inbox:1')?.driverConfig?.workspacePath, '/custom/slot-1');
   assert.equal(runtime.mailbox.getWakeTarget('stream:inbox:3'), undefined);
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox:5')?.driver, 'passive', 'out-of-range slot 5 driver must be preserved');
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox:5')?.driverConfig?.workspacePath, '/custom/slot-5', 'out-of-range slot 5 workspace must be preserved');
 });
 
 test('7. zero regression: default serial bindings stay single-slot and upstream pre-slotted streams preserve their explicit slot', async t => {
@@ -890,4 +897,184 @@ test('7. zero regression: default serial bindings stay single-slot and upstream 
     {},
   );
   assert.equal(preSlotted.mailboxId, 'stream:tools-alert:2');
+
+  // 7c. Upstream pre-slotted payload.streamKey AND compound kind under wildcard "*" and explicit mailboxId bindings never re-slot
+  for (const [label, mailboxId, fallback] of [
+    ['wildcard', 'stream:inbox-pre', true],
+    ['explicit-mailbox', 'stream:ops-pre', false],
+  ] as const) {
+    const boundExecutor = createOrcaExecutorPlugin({
+      store,
+      resolveTopicBinding: () => ({
+        executor: 'orca',
+        mode: 'wave',
+        mailboxId,
+        workspacePath,
+        maxConcurrency: 4,
+        ...(fallback ? { fallback: true } : {}),
+      }),
+    });
+    // Mark base slot busy with an active lease
+    store.enqueue([makeEnvelope(`busy-${label}`, { semantic: { type: 'message', threadId: `t-busy-${label}` } })], { mailboxId });
+    store.check({ mailboxId });
+
+    const viaPayload = await boundExecutor.execute(
+      [makeEnvelope(`pre-payload-${label}`, {
+        kind: 'alerts',
+        payload: { streamKey: 'tools-alert:2' },
+        semantic: { type: 'message', threadId: `t-pre-payload-${label}` },
+      })],
+      makeContext(),
+      {},
+    );
+    assert.equal(viaPayload.mailboxId, mailboxId, `${label}: payload.streamKey numbered stream must preserve base routing without re-slotting`);
+
+    const viaCompound = await boundExecutor.execute(
+      [makeEnvelope(`pre-compound-${label}`, {
+        kind: 'alerts:tools-alert:2',
+        payload: {},
+        semantic: { type: 'message', threadId: `t-pre-compound-${label}` },
+      })],
+      makeContext(),
+      {},
+    );
+    assert.equal(viaCompound.mailboxId, mailboxId, `${label}: compound kind numbered stream must preserve base routing without re-slotting`);
+  }
+});
+
+test('8. effective target validation rejects pinned executorConfig combinations and disables pooling across options, config, and payload fallbacks', async t => {
+  const root = directory(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const store = new MailboxStore(join(root, 'mailbox.sqlite'));
+  t.after(() => store.close());
+
+  const baseConfig = {
+    profile: 'orca-dev',
+    member: 'ben',
+    name: 'mini',
+    skills: [],
+    gateMode: 'open' as const,
+    networks: [],
+    defaultExecutor: 'orca',
+    policies: ['dedup-cas'],
+    executors: ['orca', 'orca-wave', 'inbox'],
+    executorConfig: {},
+    projects: [],
+    userPlugins: [],
+    routes: [],
+    sources: [],
+    wave: {},
+  };
+
+  // validateConfig rejects maxConcurrency > 1 when executorConfig supplies runId, terminalHandle, or non-wave mode
+  for (const [label, topicBinding, executorConfig] of [
+    [
+      'executorConfig.orca.runId',
+      { executor: 'orca', mode: 'wave' as const, mailboxId: 'stream:inbox', workspacePath, maxConcurrency: 2 },
+      { orca: { runId: 'run-1' } },
+    ],
+    [
+      'executorConfig.orca.terminalHandle',
+      { executor: 'orca', mode: 'wave' as const, mailboxId: 'stream:inbox', workspacePath, maxConcurrency: 2 },
+      { orca: { terminalHandle: 'term-1' } },
+    ],
+    [
+      'executorConfig.orca.mode=fixed',
+      { executor: 'orca', mailboxId: 'stream:inbox', workspacePath, maxConcurrency: 2 },
+      { orca: { mode: 'fixed' } },
+    ],
+  ] as const) {
+    assert.throws(
+      () => validateConfig({
+        ...baseConfig,
+        topicBindings: { [DEFAULT_TOPIC_BINDING_KEY]: { ...topicBinding } },
+        executorConfig: structuredClone(executorConfig),
+      }),
+      /Invalid topic binding: \*/,
+      `validateConfig should reject ${label}`,
+    );
+  }
+
+  // Direct execution with effective runId/terminalHandle/missing-cwd via options, runtimeConfig, or payload fallback never pools
+  for (const [label, opts, runtimeCfg, bindingOverride, payload] of [
+    ['options.runId', { runId: 'run-opt' }, {}, { workspacePath }, {}],
+    ['runtimeConfig.runId', {}, { runId: 'run-cfg' }, { workspacePath }, {}],
+    ['options.terminalHandle', { terminalHandle: 'term-opt' }, {}, { workspacePath }, {}],
+    ['runtimeConfig.terminalHandle', {}, { terminalHandle: 'term-cfg' }, { workspacePath }, {}],
+    ['missing workspacePath/cwd', {}, {}, {}, {}],
+    ['payload fallback runId', {}, {}, {}, { workspacePath, runId: 'run-payload' }],
+    ['payload fallback terminalHandle', {}, {}, {}, { workspacePath, terminalHandle: 'term-payload' }],
+  ] as const) {
+    const mailboxId = `stream:eff-${label.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
+    store.enqueue([makeEnvelope(`busy-${mailboxId}`, { semantic: { type: 'message', threadId: `t-busy-${mailboxId}` } })], { mailboxId });
+    store.check({ mailboxId });
+
+    const executor = createOrcaWaveExecutorPlugin({
+      store,
+      ...opts,
+      resolveTopicBinding: () => ({
+        executor: 'orca-wave',
+        mode: 'wave',
+        mailboxId,
+        maxConcurrency: 3,
+        ...bindingOverride,
+      }),
+    });
+    const receipt = await executor.execute(
+      [makeEnvelope(`msg-${mailboxId}`, { payload: { ...payload }, semantic: { type: 'message', threadId: `t-new-${mailboxId}` } })],
+      makeContext(),
+      runtimeCfg,
+    );
+    assert.equal(receipt.mailboxId, mailboxId, `${label}: must not pool into numbered slots`);
+  }
+});
+
+test('9. pooled route preparation failure rejects before any earlier group in the batch commits', async t => {
+  const root = directory(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const store = new MailboxStore(join(root, 'mailbox.sqlite'));
+  t.after(() => store.close());
+
+  const executor = createOrcaExecutorPlugin({
+    store,
+    resolveTopicBinding: kind => {
+      if (kind === 'valid.first') {
+        return {
+          executor: 'orca',
+          mode: 'wave',
+          mailboxId: 'stream:first',
+          workspacePath,
+          agent: 'codex',
+        };
+      }
+      return {
+        executor: 'orca',
+        mode: 'wave',
+        mailboxId: 'stream:pooled-bad',
+        workspacePath,
+        maxConcurrency: 3,
+      };
+    },
+  });
+
+  await assert.rejects(
+    () => executor.execute(
+      [
+        makeEnvelope('prep-first', { kind: 'valid.first', semantic: { type: 'message', threadId: 't-prep-1' } }),
+        makeEnvelope('prep-pooled-bad', { kind: 'pooled.second', semantic: { type: 'message', threadId: 't-prep-2' } }),
+      ],
+      makeContext(),
+      { agent: 'unsupported-agent' as unknown as 'codex' },
+    ),
+    (error: unknown) => {
+      assert.equal((error as { beforeExternalEffect?: boolean })?.beforeExternalEffect, true);
+      return true;
+    },
+  );
+
+  // Neither group may have enqueued anything into the durable store
+  assert.equal(store.list({ mailboxId: 'stream:first' }).items.length, 0);
+  assert.equal(store.list({ mailboxId: 'stream:pooled-bad' }).items.length, 0);
 });

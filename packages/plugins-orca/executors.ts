@@ -27,6 +27,7 @@ import {
   defaultAgentCommandArgs,
 } from '../plugins-agent-host/hosts.ts';
 import {
+  hasPinnedOrcaTarget,
   resolveOrcaManagedAutoCreateWorkspace,
   resolveOrcaWaveRotateAfterWaves,
   createOrcaTerminalWakeupDriver,
@@ -149,6 +150,7 @@ type OrcaRoute = {
   envelopes: MessageEnvelope[];
   binding?: OrcaTopicBinding;
   bindingKind: string;
+  incomingStreamKey?: string;
   explicitMode?: AgentConversationMode;
   mode: AgentConversationMode;
 };
@@ -162,11 +164,12 @@ function resolveOrcaRoutes(
     const envelope = envelopes[0];
     const { payload, kind } = envelope;
     const streamKey = typeof payload?.streamKey === 'string' ? payload.streamKey : undefined;
+    const address = resolveTopicAddress(kind, streamKey);
     const binding = resolveBinding?.(kind, streamKey);
     const explicitMode = normalizeConversationModeInput(payload) ?? normalizeConversationModeInput(binding) ??
       normalizeConversationModeInput(config) ?? normalizeConversationModeInput(options);
     return {
-      envelope, envelopes, binding, bindingKind: resolveTopicAddress(kind, streamKey).kind,
+      envelope, envelopes, binding, bindingKind: address.kind, incomingStreamKey: address.streamKey,
       explicitMode, mode: explicitMode ?? binding?.defaultMode ?? fallbackMode,
     };
   }));
@@ -658,12 +661,12 @@ async function prepareOrcaWaveBatch(
    * Receiver-owned workspace, terminal and scheduling configuration for the topic's own bound
    * mailbox. Inbound payload values are only a fallback when the deployment has no local
    * binding or executor config, so a sender can never rebind runtime-managed workspace state.
+   * Deterministic configuration resolution and validation runs eagerly before any group commits.
    */
-  const topicWakeTarget = (
+  const prepareTopicWakeConfig = (
     envelopes: readonly MessageEnvelope[],
     route: OrcaRoute,
-    mailboxId: string,
-  ): Partial<WakeTargetState> => {
+  ) => {
     const { mode, binding, envelope } = route;
     const payload = envelope.payload ?? {};
     const receiverCwd = binding?.workspacePath ?? config.cwd ?? options.cwd;
@@ -696,12 +699,10 @@ async function prepareOrcaWaveBatch(
       config.worktreeId ??
       options.worktreeId ??
       (hasReceiverTarget ? undefined : optionalString(payload.worktreeId));
-    const workspaceComment = String(
-      envelopes.at(-1)?.payload?.workspaceComment ||
-        binding?.workspaceComment ||
-        `Dealer: ${mailboxId} pending`,
-    );
+    const customWorkspaceComment =
+      optionalString(envelopes.at(-1)?.payload?.workspaceComment) ?? optionalString(binding?.workspaceComment);
     const explicitAgent = binding?.agent ?? config.agent ?? options.agent ?? (hasReceiverTarget ? undefined : payload.agent);
+    const configuredAgent = explicitAgent !== undefined ? orcaAgent(explicitAgent) : undefined;
     const autoCreateWorkspace = resolveOrcaManagedAutoCreateWorkspace({
       explicitAutoCreate: binding?.autoCreateWorkspace,
       managesWorkspace: Boolean(receiverCwd),
@@ -709,30 +710,62 @@ async function prepareOrcaWaveBatch(
       runId: receiverRunId,
       pinnedTerminalHandle: receiverTerminalHandle,
     });
-    const identityPatch = resolveConfiguredOrcaWakeTargetPatch(store.getWakeTarget(mailboxId), {
-      mailboxId, runId, workspacePath: cwd, worktreeId, configuredTerminalHandle: terminalHandle,
-      configuredAgent: explicitAgent !== undefined ? orcaAgent(explicitAgent) : undefined,
+    return {
+      mode,
+      cwd,
+      runId,
+      terminalHandle,
+      worktreeId,
+      coalesceMs,
+      rotateAfterWaves,
+      customWorkspaceComment,
+      configuredAgent,
       configuredSessionId: binding?.sessionId,
       configuredInteractiveCommand: binding?.interactiveCommand ?? config.interactiveCommand ?? options.interactiveCommand,
       configuredResumeCommand: binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand,
-      hasTopicBinding: binding !== undefined, authoritativeConfig: false,
+      hasTopicBinding: binding !== undefined,
+      wakeupPrefix: binding?.wakeupPrefix,
+      repoRoot: binding?.repoRoot,
+      autoCreateWorkspace,
+    };
+  };
+
+  type PreparedTopicWakeConfig = ReturnType<typeof prepareTopicWakeConfig>;
+
+  const buildTopicWakeTarget = (
+    preparedConfig: PreparedTopicWakeConfig,
+    mailboxId: string,
+  ): Partial<WakeTargetState> => {
+    const workspaceComment = preparedConfig.customWorkspaceComment ?? `Dealer: ${mailboxId} pending`;
+    const identityPatch = resolveConfiguredOrcaWakeTargetPatch(store.getWakeTarget(mailboxId), {
+      mailboxId,
+      runId: preparedConfig.runId,
+      workspacePath: preparedConfig.cwd,
+      worktreeId: preparedConfig.worktreeId,
+      configuredTerminalHandle: preparedConfig.terminalHandle,
+      configuredAgent: preparedConfig.configuredAgent,
+      configuredSessionId: preparedConfig.configuredSessionId,
+      configuredInteractiveCommand: preparedConfig.configuredInteractiveCommand,
+      configuredResumeCommand: preparedConfig.configuredResumeCommand,
+      hasTopicBinding: preparedConfig.hasTopicBinding,
+      authoritativeConfig: false,
     });
     return {
       ...identityPatch,
-      coalesceMs,
-      ...(binding?.wakeupPrefix ? { wakeupPrefix: binding.wakeupPrefix } : {}),
-      ...(mode === 'fixed'
+      coalesceMs: preparedConfig.coalesceMs,
+      ...(preparedConfig.wakeupPrefix ? { wakeupPrefix: preparedConfig.wakeupPrefix } : {}),
+      ...(preparedConfig.mode === 'fixed'
         ? { rotateAfterWaves: undefined }
-        : rotateAfterWaves !== undefined
-          ? { rotateAfterWaves }
+        : preparedConfig.rotateAfterWaves !== undefined
+          ? { rotateAfterWaves: preparedConfig.rotateAfterWaves }
           : {}),
       driverConfig: {
         ...identityPatch.driverConfig,
         orcaCommand: command,
-        ...(binding?.repoRoot ? { repoRoot: binding.repoRoot } : {}),
-        autoCreateWorkspace,
-        ...(runId ? { runId } : {}),
-        ...(cwd ? { workspacePath: cwd } : {}),
+        ...(preparedConfig.repoRoot ? { repoRoot: preparedConfig.repoRoot } : {}),
+        autoCreateWorkspace: preparedConfig.autoCreateWorkspace,
+        ...(preparedConfig.runId ? { runId: preparedConfig.runId } : {}),
+        ...(preparedConfig.cwd ? { workspacePath: preparedConfig.cwd } : {}),
         workspaceComment,
       },
     };
@@ -742,7 +775,12 @@ async function prepareOrcaWaveBatch(
     const byTarget = new Map<string, {
       mailboxId: string; envelopes: MessageEnvelope[]; topic?: OrcaRoute;
     }>();
-    const pooledRoutes: { baseMailboxId: string; maxConcurrency: number; route: OrcaRoute }[] = [];
+    const pooledRoutes: {
+      baseMailboxId: string;
+      maxConcurrency: number;
+      route: OrcaRoute;
+      preparedConfig: PreparedTopicWakeConfig;
+    }[] = [];
     for (const route of routes) {
       const { envelope, binding, bindingKind, mode } = route;
       const threadLocal = resolveOrcaThreadMailbox(store, envelope);
@@ -751,21 +789,35 @@ async function prepareOrcaWaveBatch(
       // A session or thread retains its wake target instead of inheriting topic configuration.
       const isSession = mailboxId.startsWith('worktree:') || mailboxId.startsWith('terminal:') || mailboxId.startsWith('task:');
       const topic = (binding ? mailboxId === boundMailboxId : !isSession) ? route : undefined;
+      // Validate every topic route's effective configuration eagerly before any group commits.
+      const preparedConfig = topic ? prepareTopicWakeConfig(route.envelopes, topic) : undefined;
       const sessionMailbox = resolveSessionOrThreadMailbox(envelope, threadLocal);
       const explicitPayloadMailbox = typeof envelope.payload?.mailbox === 'string' && envelope.payload.mailbox.trim().length > 0;
       const control = ['question', 'reply', 'settle'].includes(envelope.semantic?.type ?? '');
+      const incomingPreSlotted =
+        route.incomingStreamKey !== undefined && baseStreamKeyOf(route.incomingStreamKey) !== undefined;
       const maxConcurrency = binding?.maxConcurrency ?? 1;
+      const poolableTarget =
+        preparedConfig !== undefined &&
+        Boolean(preparedConfig.cwd) &&
+        !hasPinnedOrcaTarget({
+          runId: preparedConfig.runId,
+          terminalHandle: preparedConfig.terminalHandle,
+          sessionId: preparedConfig.configuredSessionId,
+        });
       if (
         topic !== undefined &&
+        poolableTarget &&
         mode === 'wave' &&
         maxConcurrency > 1 &&
         sessionMailbox === undefined &&
         !explicitPayloadMailbox &&
         !control &&
+        !incomingPreSlotted &&
         mailboxId.startsWith('stream:') &&
         baseStreamKeyOf(mailboxId.slice('stream:'.length)) === undefined
       ) {
-        pooledRoutes.push({ baseMailboxId: mailboxId, maxConcurrency, route });
+        pooledRoutes.push({ baseMailboxId: mailboxId, maxConcurrency, route, preparedConfig });
         continue;
       }
       const key = JSON.stringify([mailboxId, topic ? bindingKind : null, topic ? mode : null]);
@@ -778,11 +830,11 @@ async function prepareOrcaWaveBatch(
   const prepared: PreparedDelivery[] = [];
   for (const { mailboxId, envelopes, topic } of regular) {
     const wakeTarget = topic
-      ? prepareExternalEffect(() => topicWakeTarget(envelopes, topic, mailboxId))
+      ? prepareExternalEffect(() => buildTopicWakeTarget(prepareTopicWakeConfig(envelopes, topic), mailboxId))
       : await resolveOrcaSessionWakeTarget(store, wakeup, runner, command, mailboxId);
     prepared.push(prepareOrcaMailboxDelivery(store, wakeup, context, mailboxId, envelopes, wakeTarget));
   }
-  for (const { baseMailboxId, maxConcurrency, route } of pooled) {
+  for (const { baseMailboxId, maxConcurrency, route, preparedConfig } of pooled) {
     const envelopes = route.envelopes;
     prepared.push({
       envelopes,
@@ -791,7 +843,7 @@ async function prepareOrcaWaveBatch(
           const selectedMailboxId = await prepareExternalEffectAsync(() =>
             selectOrcaWaveSlot(store, wakeup, baseMailboxId, maxConcurrency),
           );
-          const wakeTarget = prepareExternalEffect(() => topicWakeTarget(envelopes, route, selectedMailboxId));
+          const wakeTarget = prepareExternalEffect(() => buildTopicWakeTarget(preparedConfig, selectedMailboxId));
           const result = store.enqueue(envelopes, {
             signedEnvelopes: context?.signedEnvelopes,
             mailboxId: selectedMailboxId,

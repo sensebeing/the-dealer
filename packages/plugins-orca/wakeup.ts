@@ -216,6 +216,17 @@ export function resolveOrcaManagedAutoCreateWorkspace(
     : undefined;
 }
 
+/** Single-conversation pinning fields that preclude concurrent wave slot pooling. */
+export function hasPinnedOrcaTarget(target: {
+  runId?: unknown;
+  terminalHandle?: unknown;
+  sessionId?: unknown;
+}): boolean {
+  return [target.runId, target.terminalHandle, target.sessionId].some(
+    value => typeof value === 'string' && value.trim().length > 0,
+  );
+}
+
 /**
  * A completed wave (or rotation window) without an outstanding lease is the single rotation
  * trigger: the next wakeup must open its own session tab instead of reusing the retained one.

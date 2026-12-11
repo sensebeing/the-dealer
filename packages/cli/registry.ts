@@ -35,7 +35,7 @@ export interface ExecutorDescriptor {
   interactiveAgent?: boolean;
   acceptsInboxOnly?: boolean;
   acceptsMaxConcurrency?: boolean;
-  validateBinding?(binding: TopicBindingConfig, kind: string): void;
+  validateBinding?(binding: TopicBindingConfig, kind: string, executorConfig?: Record<string, unknown>): void;
   toMailboxBinding?(binding: TopicBindingConfig, executorConfig?: ExecutorConfig, payload?: Record<string, unknown>): MailboxTopicBinding;
   syncTopicWakeTarget?(ctx: { kind: string; mailboxId: string; binding: TopicBindingConfig; projectRoot?: string; executorConfig?: Record<string, unknown>; store: MailboxStore; wave: RuntimeConfig['wave']; addressing: MailboxTopicBinding }): void;
   pinDeliveredInboundMailbox?(store: MailboxStore, mailboxId: string, target: WakeTargetState): string;

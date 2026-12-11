@@ -261,12 +261,22 @@ export interface TopicBindingConfig {
   notifyLark?: boolean;
 }
 
-export function validateTopicBindings(bindings: unknown, enabledExecutors: readonly string[], registry: HostPluginRegistry = DEFAULT_HOST_PLUGIN_REGISTRY): asserts bindings is Record<string, TopicBindingConfig> {
+export function validateTopicBindings(
+  bindings: unknown,
+  enabledExecutors: readonly string[],
+  registry: HostPluginRegistry = DEFAULT_HOST_PLUGIN_REGISTRY,
+  executorConfig?: Record<string, Record<string, any>>,
+): asserts bindings is Record<string, TopicBindingConfig> {
   if (!isRecord(bindings)) throw new Error('Invalid topicBindings');
   const strings = ['assignee', 'agent', 'interactiveCommand', 'resumeCommand', 'mode', 'conversationMode', 'targetBot', 'agentProfile', 'sessionId', 'streamKey', 'mailboxId', 'projectId', 'workspacePath', 'worktreeId', 'runId', 'terminalHandle', 'workspaceComment', 'wakeupPrefix'];
   const booleans = ['noParent', 'autoCreateWorkspace', 'notifyLark'];
   const allowed = new Set(['executor', ...strings, ...booleans, 'coalesceMs', 'rotateAfterWaves', 'rotateAfterMs', 'maxConcurrency', 'metadata']);
+  const validExecutorConfig = isRecord(executorConfig) ? executorConfig : undefined;
   for (const [kind, binding] of Object.entries(bindings)) {
+    const bindingExecutorConfig =
+      isRecord(binding) && typeof binding.executor === 'string' && validExecutorConfig && isRecord(validExecutorConfig[binding.executor])
+        ? validExecutorConfig[binding.executor]
+        : undefined;
     if (isRecord(binding)) {
       try {
         if (binding.agent !== undefined) parseAgentHost(binding.agent);
@@ -282,13 +292,13 @@ export function validateTopicBindings(bindings: unknown, enabledExecutors: reado
         if (binding.maxConcurrency !== undefined && descriptor?.acceptsMaxConcurrency !== true) {
           throw new Error(`Invalid topic binding: ${kind}`);
         }
-        descriptor?.validateBinding?.(binding as TopicBindingConfig, kind);
+        descriptor?.validateBinding?.(binding as TopicBindingConfig, kind, bindingExecutorConfig);
       } catch {
         throw new Error(`Invalid topic binding: ${kind}`);
       }
     }
     const mailboxBinding = isRecord(binding)
-      ? registry.toMailboxBinding(binding as unknown as TopicBindingConfig)
+      ? registry.toMailboxBinding(binding as unknown as TopicBindingConfig, validExecutorConfig)
       : undefined;
     const isWildcardKey = kind === DEFAULT_TOPIC_BINDING_KEY;
     const wildcardStreamMissingTarget =
@@ -408,7 +418,7 @@ export function validateConfig(config: RuntimeConfig, options: { executorOverrid
   const external = Boolean(config.userPlugins?.length || config.projects?.length || options.executorOverrides?.length);
   const validExecutor = (name: unknown) => isPluginName(name) && (external || registry.executor(name) !== undefined);
   validatePluginRefs(config.userPlugins);
-  validateTopicBindings(config.topicBindings === undefined ? {} : config.topicBindings, config.executors, registry);
+  validateTopicBindings(config.topicBindings === undefined ? {} : config.topicBindings, config.executors, registry, config.executorConfig);
   if (config.larkNotify !== undefined) validateLarkNotify(config.larkNotify);
   if (!Array.isArray(config.projects)) {
     throw new Error('Projects must be an array');
