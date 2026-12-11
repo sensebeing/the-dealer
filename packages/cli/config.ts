@@ -257,6 +257,7 @@ export interface TopicBindingConfig {
   coalesceMs?: number;
   rotateAfterWaves?: number;
   rotateAfterMs?: number;
+  maxConcurrency?: number;
   notifyLark?: boolean;
 }
 
@@ -264,7 +265,7 @@ export function validateTopicBindings(bindings: unknown, enabledExecutors: reado
   if (!isRecord(bindings)) throw new Error('Invalid topicBindings');
   const strings = ['assignee', 'agent', 'interactiveCommand', 'resumeCommand', 'mode', 'conversationMode', 'targetBot', 'agentProfile', 'sessionId', 'streamKey', 'mailboxId', 'projectId', 'workspacePath', 'worktreeId', 'runId', 'terminalHandle', 'workspaceComment', 'wakeupPrefix'];
   const booleans = ['noParent', 'autoCreateWorkspace', 'notifyLark'];
-  const allowed = new Set(['executor', ...strings, ...booleans, 'coalesceMs', 'rotateAfterWaves', 'rotateAfterMs', 'metadata']);
+  const allowed = new Set(['executor', ...strings, ...booleans, 'coalesceMs', 'rotateAfterWaves', 'rotateAfterMs', 'maxConcurrency', 'metadata']);
   for (const [kind, binding] of Object.entries(bindings)) {
     if (isRecord(binding)) {
       try {
@@ -276,6 +277,9 @@ export function validateTopicBindings(bindings: unknown, enabledExecutors: reado
         }
         const descriptor = registry.executor(binding.executor);
         if (binding.mode === 'inbox-only' && descriptor?.acceptsInboxOnly !== true) {
+          throw new Error(`Invalid topic binding: ${kind}`);
+        }
+        if (binding.maxConcurrency !== undefined && descriptor?.acceptsMaxConcurrency !== true) {
           throw new Error(`Invalid topic binding: ${kind}`);
         }
         descriptor?.validateBinding?.(binding as TopicBindingConfig, kind);
@@ -303,6 +307,7 @@ export function validateTopicBindings(bindings: unknown, enabledExecutors: reado
         (binding.coalesceMs !== undefined && (!Number.isSafeInteger(binding.coalesceMs) || binding.coalesceMs < 0)) ||
         (binding.rotateAfterWaves !== undefined && (!Number.isSafeInteger(binding.rotateAfterWaves) || binding.rotateAfterWaves < 1)) ||
         (binding.rotateAfterMs !== undefined && (!Number.isSafeInteger(binding.rotateAfterMs) || binding.rotateAfterMs < 1)) ||
+        (binding.maxConcurrency !== undefined && (!Number.isSafeInteger(binding.maxConcurrency) || binding.maxConcurrency < 1 || binding.maxConcurrency > 16)) ||
         (binding.mailboxId !== undefined && !isValidMailboxId(binding.mailboxId)) ||
         (binding.streamKey !== undefined && !isValidMailboxId(`stream:${binding.streamKey}`)) ||
         wildcardStreamMissingTarget ||

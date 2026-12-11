@@ -396,6 +396,13 @@ export class WakeupRedriveService {
     });
   }
 
+  /** Whether the composition root allows `mailboxId` to inherit `baseMailboxId`'s binding. */
+  canInheritSlot(mailboxId: string, baseMailboxId: string): boolean {
+    return this.canInheritSlotTarget
+      ? this.canInheritSlotTarget(normalizeMailboxId(mailboxId), normalizeMailboxId(baseMailboxId))
+      : true;
+  }
+
   /**
    * An uninitialized secondary slot reads its base stream's wake target through the registered
    * driver only after the composition root confirms the slot really inherits the base stream's

@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { ExecutionContext, ExecutionReceipt, ExecutorPlugin, MessageEnvelope, AgentConversationMode } from '../core-types/index.ts';
 import { normalizeConversationModeInput } from '../core-types/index.ts';
 import {
+  baseStreamKeyOf,
   canInheritThreadMailbox,
   groupThreadBatch,
   hasExplicitExecutor,
@@ -31,6 +32,7 @@ import {
   createOrcaTerminalWakeupDriver,
   deliverSpawnedOrcaTerminalWakeup,
   launchFencedOrcaWorkspaceTerminal,
+  orcaSessionMailboxIdFor,
 } from './wakeup.ts';
 import { checkedCommand, runCommand } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
@@ -66,6 +68,7 @@ export interface OrcaTopicBinding extends MailboxTopicBinding {
   wakeupPrefix?: string;
   coalesceMs?: number;
   rotateAfterWaves?: number;
+  maxConcurrency?: number;
 }
 
 export interface OrcaSpawnOptions {
@@ -579,6 +582,52 @@ async function flushOrcaMailboxes(wakeup: WakeupRedriveService | undefined, mail
   return { woke: outcomes.some(outcome => outcome.woke), ...(reason !== undefined ? { reason } : {}) };
 }
 
+async function selectOrcaWaveSlot(
+  store: MailboxStore,
+  wakeup: WakeupRedriveService | undefined,
+  baseMailboxId: string,
+  maxConcurrency: number,
+): Promise<string> {
+  const candidates = [baseMailboxId];
+  for (let slot = 2; slot <= maxConcurrency; slot++) {
+    const candidate = `${baseMailboxId}:${slot}`;
+    if (wakeup && !wakeup.canInheritSlot(candidate, baseMailboxId)) continue;
+    candidates.push(candidate);
+  }
+  const slotStates: { slot: string; fenced: boolean }[] = [];
+  for (const slot of candidates) {
+    const existingTarget = store.getWakeTarget(slot);
+    const sessionMailboxId = existingTarget?.driver === 'orca-terminal'
+      ? orcaSessionMailboxIdFor(existingTarget)
+      : undefined;
+    if (wakeup?.isWakeInFlight(slot) || (sessionMailboxId && wakeup?.isWakeInFlight(sessionMailboxId))) {
+      slotStates.push({ slot, fenced: false });
+      continue;
+    }
+    const obligations = store.inspectSlotObligations(slot, { sessionMailboxId });
+    if (obligations.immediateBusyReason || obligations.hasPendingWave) {
+      slotStates.push({ slot, fenced: Boolean(obligations.fenced) });
+      continue;
+    }
+    if (!wakeup) return slot;
+    const probe = await wakeup.probeSlot(slot);
+    if (!probe.busy && probe.ready) return slot;
+    slotStates.push({ slot, fenced: Boolean(probe.fenced) });
+  }
+  let bestSlot: string | undefined;
+  let bestBacklog = Number.POSITIVE_INFINITY;
+  for (const { slot, fenced } of slotStates) {
+    if (fenced) continue;
+    const { summary } = store.summarizeQueues({ mailboxId: slot });
+    const backlog = summary.queuedItems + summary.leasedItems;
+    if (backlog < bestBacklog) {
+      bestBacklog = backlog;
+      bestSlot = slot;
+    }
+  }
+  return bestSlot ?? baseMailboxId;
+}
+
 function prepareOrcaMailboxDelivery(
   store: MailboxStore, wakeup: WakeupRedriveService | undefined, context: ExecutionContext,
   mailboxId: string, envelopes: MessageEnvelope[], wakeTarget?: Partial<WakeTargetState>,
@@ -689,30 +738,78 @@ async function prepareOrcaWaveBatch(
     };
   };
 
-  const groups = prepareExternalEffect(() => {
+  const { regular, pooled } = prepareExternalEffect(() => {
     const byTarget = new Map<string, {
       mailboxId: string; envelopes: MessageEnvelope[]; topic?: OrcaRoute;
     }>();
+    const pooledRoutes: { baseMailboxId: string; maxConcurrency: number; route: OrcaRoute }[] = [];
     for (const route of routes) {
       const { envelope, binding, bindingKind, mode } = route;
-      const mailboxId = resolveMailboxId(envelope, binding, resolveOrcaThreadMailbox(store, envelope), 'wave');
+      const threadLocal = resolveOrcaThreadMailbox(store, envelope);
+      const mailboxId = resolveMailboxId(envelope, binding, threadLocal, 'wave');
       const boundMailboxId = binding ? resolveBoundMailboxId(bindingKind, binding, 'wave') : undefined;
       // A session or thread retains its wake target instead of inheriting topic configuration.
       const isSession = mailboxId.startsWith('worktree:') || mailboxId.startsWith('terminal:') || mailboxId.startsWith('task:');
       const topic = (binding ? mailboxId === boundMailboxId : !isSession) ? route : undefined;
+      const sessionMailbox = resolveSessionOrThreadMailbox(envelope, threadLocal);
+      const explicitPayloadMailbox = typeof envelope.payload?.mailbox === 'string' && envelope.payload.mailbox.trim().length > 0;
+      const control = ['question', 'reply', 'settle'].includes(envelope.semantic?.type ?? '');
+      const maxConcurrency = binding?.maxConcurrency ?? 1;
+      if (
+        topic !== undefined &&
+        mode === 'wave' &&
+        maxConcurrency > 1 &&
+        sessionMailbox === undefined &&
+        !explicitPayloadMailbox &&
+        !control &&
+        mailboxId.startsWith('stream:') &&
+        baseStreamKeyOf(mailboxId.slice('stream:'.length)) === undefined
+      ) {
+        pooledRoutes.push({ baseMailboxId: mailboxId, maxConcurrency, route });
+        continue;
+      }
       const key = JSON.stringify([mailboxId, topic ? bindingKind : null, topic ? mode : null]);
       const group = byTarget.get(key) ?? { mailboxId, envelopes: [], topic };
       group.envelopes.push(...route.envelopes);
       byTarget.set(key, group);
     }
-    return byTarget.values();
+    return { regular: [...byTarget.values()], pooled: pooledRoutes };
   });
   const prepared: PreparedDelivery[] = [];
-  for (const { mailboxId, envelopes, topic } of groups) {
+  for (const { mailboxId, envelopes, topic } of regular) {
     const wakeTarget = topic
       ? prepareExternalEffect(() => topicWakeTarget(envelopes, topic, mailboxId))
       : await resolveOrcaSessionWakeTarget(store, wakeup, runner, command, mailboxId);
     prepared.push(prepareOrcaMailboxDelivery(store, wakeup, context, mailboxId, envelopes, wakeTarget));
+  }
+  for (const { baseMailboxId, maxConcurrency, route } of pooled) {
+    const envelopes = route.envelopes;
+    prepared.push({
+      envelopes,
+      async deliver(commit) {
+        const enqueued = await serializeMailboxInitialization(store, baseMailboxId, async release => {
+          const selectedMailboxId = await prepareExternalEffectAsync(() =>
+            selectOrcaWaveSlot(store, wakeup, baseMailboxId, maxConcurrency),
+          );
+          const wakeTarget = prepareExternalEffect(() => topicWakeTarget(envelopes, route, selectedMailboxId));
+          const result = store.enqueue(envelopes, {
+            signedEnvelopes: context?.signedEnvelopes,
+            mailboxId: selectedMailboxId,
+            wakeTarget,
+          });
+          commit();
+          release();
+          return result;
+        });
+        return {
+          ...enqueued,
+          executor: 'orca-wave',
+          executionId: randomUUID(),
+          ...(enqueued.mailboxIds.length === 1 ? { mailboxId: enqueued.mailboxIds[0] } : {}),
+          ...await flushOrcaMailboxes(wakeup, enqueued.mailboxIds),
+        };
+      },
+    });
   }
   return prepared;
 }

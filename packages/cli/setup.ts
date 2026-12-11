@@ -155,6 +155,8 @@ export function buildAgentBindingPreset(options: {
   rotateAfterWaves?: number;
   /** Session rotation age threshold in milliseconds for non-Orca agent-host streams. */
   rotateAfterMs?: number;
+  /** Bounded concurrent session-tab pool size for fixed Orca wave bindings (1..16). */
+  maxConcurrency?: number;
 }) {
   const host = options.host === 'claude' ? 'claude-code' : options.host;
   const entry = DEFAULT_HOST_PLUGIN_REGISTRY.hostPreset(host);
@@ -185,6 +187,7 @@ export function buildAgentBindingPreset(options: {
     ...(options.targetBot ? { targetBot: options.targetBot } : {}),
     ...(options.sessionId ? { sessionId: options.sessionId } : {}),
     ...(options.notifyLark !== undefined ? { notifyLark: options.notifyLark } : {}),
+    ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
     ...(managed && (mode === 'fixed' || mode === 'wave')
       ? {
           ...(autoCreateWorkspace !== undefined ? { autoCreateWorkspace } : {}),

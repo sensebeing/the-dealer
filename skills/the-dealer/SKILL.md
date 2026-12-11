@@ -340,6 +340,12 @@ unsent draft in the retired tab does not block rotation; the tab is never reset
 with `/new`). Fixed
 Orca workspaces default to `rotateAfterWaves: 1`, so each wave gets its own tab
 and the first wakeup never takes over a conversation tab you already have open.
+Fixed Orca `wave` bindings (`orca` in `wave` mode or `orca-wave`, without
+`runId`/`terminalHandle`/`sessionId` or pre-slotted streams) may also set
+`maxConcurrency` (`1..16`, default `1` = serial) so brand-new threads spill over
+into numbered slots (`stream:<base>:2..N`) and open parallel fresh session tabs
+in the same standing Orca workspace when slot 1 is busy, while existing threads,
+control frames, and explicit mailboxes always stay in their owning slot.
 Pending leases, wake targets, and thread routes are not lost on restart.
 
 ## Ask, reply, settle, and inspect a thread

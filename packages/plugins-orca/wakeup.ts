@@ -739,7 +739,7 @@ export function pinOrcaTerminalSessionMailbox(
   return store.pinSessionMailbox(rotatingOwner.mailboxId, pinnedSession.sessionMailboxId, pinnedSession);
 }
 
-function orcaSessionMailboxIdFor(target: WakeTargetState): string | undefined {
+export function orcaSessionMailboxIdFor(target: WakeTargetState): string | undefined {
   const { terminalHandle } = readOrcaDriverConfig(target);
   const handle = terminalHandle?.trim();
   return target.rotateAfterWaves !== undefined && handle ? `terminal:${handle}` : undefined;

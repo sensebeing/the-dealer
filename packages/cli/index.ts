@@ -37,7 +37,7 @@ export * from './auto-update.ts';
 
 const booleanFlags = ['json', 'quiet', 'force', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable', 'default-for-member'] as const;
 const stringFlags = [
-  'host', 'mode', 'workspace-path', 'agent', 'agent-profile', 'target-bot', 'session-id', 'peer-member',
+  'host', 'mode', 'workspace-path', 'agent', 'agent-profile', 'target-bot', 'session-id', 'max-concurrency', 'peer-member',
   'thread', 'idempotency-key',
   'state',
   'limit',
@@ -1494,7 +1494,8 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
           mode: v.mode as AgentConversationMode | undefined,
           topic: v.topic, projectId: v.project, workspacePath: v['workspace-path'],
           agent: v.agent as Parameters<typeof resolveAgentBindingPreset>[0]['agent'], agentProfile: v['agent-profile'],
-          targetBot: v['target-bot'], sessionId: v['session-id'], notifyLark: v['notify-lark'], cwd: v.root,
+          targetBot: v['target-bot'], sessionId: v['session-id'], notifyLark: v['notify-lark'],
+          maxConcurrency: positiveInteger(v['max-concurrency'], '--max-concurrency'), cwd: v.root,
           ...(rotateAfterWaves !== undefined ? { rotateAfterWaves } : {}),
           ...(rotateAfterMs !== undefined ? { rotateAfterMs } : {}),
         };
@@ -1678,6 +1679,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         topic: v.topic, projectId: v.project, workspacePath: v['workspace-path'],
         agent: v.agent as Parameters<typeof resolveAgentBindingPreset>[0]['agent'], agentProfile: v['agent-profile'],
         targetBot: v['target-bot'], sessionId: v['session-id'],
+        maxConcurrency: positiveInteger(v['max-concurrency'], '--max-concurrency'),
         notifyLark: v['notify-lark'], setDefault: v['set-default'], cwd: v.root,
         geminiDir: v['gemini-dir'],
         ...(rotateAfterWaves !== undefined ? { rotateAfterWaves } : {}),

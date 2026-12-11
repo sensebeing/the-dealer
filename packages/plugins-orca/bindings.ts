@@ -1,11 +1,36 @@
 import type { OrcaTopicBinding } from './executors.ts';
 import { orcaAgent } from './workspace.ts';
 import { pinOrcaTerminalSessionMailbox, resolveConfiguredOrcaWakeTargetPatch, resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from './wakeup.ts';
+import { baseStreamKeyOf, resolveTopicAddress } from '../mailbox/index.ts';
 import type { MailboxStore, MailboxTopicBinding, WakeTargetState } from '../mailbox/index.ts';
 import { normalizeConversationModeInput } from '../core-types/index.ts';
 
-export function validateOrcaBinding(binding: OrcaTopicBinding): void {
+export function validateOrcaBinding(binding: OrcaTopicBinding, kind?: string): void {
   if (binding.agent !== undefined) orcaAgent(binding.agent);
+  if (binding.maxConcurrency !== undefined && binding.maxConcurrency > 1) {
+    const mode = orcaMailboxBinding(binding, normalizeConversationModeInput(binding)).mode;
+    if (binding.executor === 'orca-spawn' || mode !== 'wave') {
+      throw new Error('Orca maxConcurrency > 1 requires wave mode');
+    }
+    if (binding.runId !== undefined || binding.terminalHandle !== undefined || binding.sessionId !== undefined) {
+      throw new Error('Orca maxConcurrency > 1 cannot be combined with runId, terminalHandle, or sessionId');
+    }
+    if (
+      binding.mailboxId !== undefined &&
+      (!binding.mailboxId.startsWith('stream:') || baseStreamKeyOf(binding.mailboxId.slice('stream:'.length)) !== undefined)
+    ) {
+      throw new Error('Orca maxConcurrency > 1 requires an unslotted stream:* mailboxId');
+    }
+    if (binding.streamKey !== undefined && baseStreamKeyOf(binding.streamKey) !== undefined) {
+      throw new Error('Orca maxConcurrency > 1 requires an unslotted streamKey');
+    }
+    if (binding.mailboxId === undefined && binding.streamKey === undefined && kind !== undefined) {
+      const kindStreamKey = resolveTopicAddress(kind).streamKey;
+      if (kindStreamKey !== undefined && baseStreamKeyOf(kindStreamKey) !== undefined) {
+        throw new Error('Orca maxConcurrency > 1 requires an unslotted topic stream');
+      }
+    }
+  }
 }
 
 export function orcaMailboxBinding(binding: OrcaTopicBinding, explicit?: MailboxTopicBinding['mode']): MailboxTopicBinding {
