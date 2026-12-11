@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer } from 'node:http';
 import type { AddressInfo, Server as NetServer } from 'node:net';
-import { createServer as createNetServer } from 'node:net';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,8 +31,10 @@ import {
   resolveAgentHostContinuation,
   resolveAgentHostSessionLink,
   resolveAgentSessionId,
+  resolveAntigravityBridgeSocketPath,
   resolveAntigravityProjectId,
   runAntigravityAppTurn,
+  runCommand,
   runDealerCli,
   startAntigravityAppBridgeServer,
 } from '../packages/index.ts';
@@ -1105,4 +1107,243 @@ test('bin/antigravity-app-bridge.js runs as standalone sidecar process and clean
   const exitCode = await exitPromise;
   assert.equal(exitCode, 0);
   assert.equal(existsSync(subSocket), false);
+});
+
+test('bridge server dispatches half-closed requests at most once, rejects invalid/failed GetConversation preflight retryably, and enforces subprocess output bounds', async t => {
+  const root = tempDir(t, 'dealer-agy-hardening-');
+
+  // 1. Half-close (newline + immediate socket.end()) during slow CreateConversation must execute strictly once.
+  const halfCloseSocket = join(root, 'half-close.sock');
+  let createCount = 0;
+  const halfCloseBridge = await startAntigravityAppBridgeServer({
+    socketPath: halfCloseSocket,
+    geminiDir: join(root, 'gemini'),
+    lsAddress: '127.0.0.1:49997',
+    csrfToken: 'csrf-half-close',
+    fetchImpl: async () => {
+      createCount += 1;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, 60));
+      return new Response(JSON.stringify({ conversation: { id: `hc-${createCount}` } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  t.after(() => halfCloseBridge.close());
+
+  const halfCloseResponse = await new Promise<string>((resolveResp, rejectResp) => {
+    const client = createConnection({ path: halfCloseSocket });
+    let data = '';
+    client.setEncoding('utf8');
+    client.once('connect', () => {
+      client.end(`${JSON.stringify({ op: 'turn', mode: 'spawn', prompt: 'single shot' })}\n`);
+    });
+    client.on('data', chunk => { data += chunk; });
+    client.once('end', () => resolveResp(data));
+    client.once('error', rejectResp);
+  });
+  assert.equal(createCount, 1);
+  assert.equal(JSON.parse(halfCloseResponse.trim()).conversationId, 'hc-1');
+
+  // 2. Strict GetConversation idle gate: malformed JSON, missing state, unknown runState, and body stream error
+  // must ALL fail retryably (CommandNotStartedError), never invoke agentapi, and never fence deliveryInDoubt.
+  let getMode: 'malformed' | 'missing-state' | 'unknown-state' | 'body-error' = 'malformed';
+  let agentApiCount = 0;
+  const gateSocket = join(root, 'gate.sock');
+  const gateBridge = await startAntigravityAppBridgeServer({
+    socketPath: gateSocket,
+    geminiDir: join(root, 'gemini'),
+    lsAddress: '127.0.0.1:49996',
+    csrfToken: 'csrf-gate',
+    fetchImpl: async () => {
+      if (getMode === 'body-error') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => { throw new Error('simulated premature body stream close'); },
+        } as unknown as Response;
+      }
+      if (getMode === 'malformed') {
+        return new Response('not-json{{{', { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (getMode === 'missing-state') {
+        return new Response(JSON.stringify({ conversation: { id: 'c1' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ conversation: { id: 'c1', state: { runState: 'RUN_STATE_UNSPECIFIED' } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+    commandRunner: async () => {
+      agentApiCount += 1;
+      return { stdout: '{}', exitCode: 0 };
+    },
+  });
+  t.after(() => gateBridge.close());
+
+  const store = new MailboxStore(join(root, 'gate-mailbox.sqlite'));
+  t.after(() => store.close());
+  store.enqueue([envelope('g1')], {
+    mailboxId: 'stream:gate-check',
+    wakeTarget: {
+      driver: 'agent-host',
+      driverConfig: { hostAgent: 'antigravity-app', conversationMode: 'fixed', sessionId: 'c1', configuredSessionId: 'c1' },
+    },
+  });
+
+  for (const mode of ['malformed', 'missing-state', 'unknown-state', 'body-error'] as const) {
+    getMode = mode;
+    await assert.rejects(
+      deliverAgentHostWakeTarget(store, async () => { throw new Error('unused'); }, 'stream:gate-check', {
+        antigravitySocketPath: gateSocket,
+      }),
+      err => err instanceof CommandNotStartedError,
+      `expected retryable CommandNotStartedError for GetConversation mode=${mode}`,
+    );
+    assert.equal(store.getWakeTarget('stream:gate-check')?.deliveryInDoubt, undefined, mode);
+    assert.equal(store.getWakeTarget('stream:gate-check')?.pendingWake, true, mode);
+  }
+  assert.equal(agentApiCount, 0);
+
+  // 3. packages/subprocess runCommand enforces maxOutputBytes cleanly.
+  await assert.rejects(
+    runCommand({
+      command: process.execPath,
+      args: ['-e', `process.stdout.write('x'.repeat(2048))`],
+      maxOutputBytes: 512,
+    }),
+    /output exceeded 512 bytes/,
+  );
+});
+
+test('executorConfig defaults survive refreshTopicBindings/restart and persisted --gemini-dir routes live + restarted deliveries', async t => {
+  const root = tempDir(t, 'dealer-agy-persist-');
+  const stateDir = join(root, 'state');
+  const customGemini = join(root, 'custom-gemini');
+  const workspaceDir = join(root, 'repo');
+  mkdirSync(workspaceDir, { recursive: true });
+  mkdirSync(join(customGemini, 'config', 'projects'), { recursive: true });
+  writeFileSync(
+    join(customGemini, 'config', 'projects', 'repo.json'),
+    JSON.stringify({
+      id: 'proj-custom-99',
+      projectResources: { resources: [{ folderUri: pathToFileURL(workspaceDir).href }] },
+    }),
+  );
+
+  // Start bridge server on the customGemini default socket path (no socket override needed).
+  const expectedSocket = resolveAntigravityBridgeSocketPath({ geminiDir: customGemini });
+  let createdCount = 0;
+  let getCount = 0;
+  const bridge = await startAntigravityAppBridgeServer({
+    socketPath: expectedSocket,
+    geminiDir: customGemini,
+    lsAddress: '127.0.0.1:49995',
+    csrfToken: 'csrf-persist',
+    fetchImpl: async input => {
+      if (String(input).endsWith('/CreateConversation')) {
+        createdCount += 1;
+        return new Response(
+          JSON.stringify({ conversation: { id: `persisted-conv-${createdCount}`, metadata: { projectId: 'proj-custom-99' } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      getCount += 1;
+      return new Response(JSON.stringify({ code: 'not_found', message: 'not_found' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  t.after(() => bridge.close());
+
+  // 1. Live runtime with NO injected geminiDir/antigravitySocketPath applies preset with --gemini-dir.
+  const runtime1 = await new DealerNodeRuntime({
+    stateDir,
+    transport: { discoveryDir: join(root, 'discovery') },
+  }).start();
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const code = await runDealerCli(
+    [
+      'setup', 'apply-preset',
+      '--host', 'antigravity-app',
+      '--mode', 'fixed',
+      '--workspace-path', workspaceDir,
+      '--gemini-dir', customGemini,
+      '--json',
+    ],
+    { runtime: runtime1, stdout: line => stdout.push(line), stderr: line => stderr.push(line) },
+  );
+  assert.equal(code, 0, stderr.join('\n'));
+  assert.equal(runtime1.config.executorConfig['antigravity-app']?.geminiDir, customGemini);
+
+  // Live delivery immediately uses persisted customGemini socket without restarting runtime1!
+  runtime1.mailbox.enqueue([envelope('live-1')], {
+    mailboxId: 'stream:inbox',
+    wakeTarget: {
+      driver: 'agent-host',
+      driverConfig: { hostAgent: 'antigravity-app', conversationMode: 'fixed', workspacePath: workspaceDir },
+    },
+  });
+  await runtime1.flushWakeups({ force: true });
+  assert.equal(createdCount, 1);
+  assert.equal(runtime1.mailbox.getWakeTarget('stream:inbox')?.driverConfig?.sessionId, 'persisted-conv-1');
+
+  // Also verify executorConfig-supplied cwd and pinned sessionId survive refreshTopicBindings across restart!
+  runtime1.config.executorConfig['antigravity-app'] = {
+    ...runtime1.config.executorConfig['antigravity-app'],
+    cwd: workspaceDir,
+    sessionId: 'pinned-via-executor-config',
+  };
+  runtime1.config.topicBindings = {
+    ...runtime1.config.topicBindings,
+    pinnedTopic: { executor: 'antigravity-app', mode: 'fixed', mailboxId: 'stream:pinned' },
+  };
+  runtime1.mailbox.enqueue([envelope('pin-1')], {
+    mailboxId: 'stream:pinned',
+    wakeTarget: {
+      driver: 'agent-host',
+      driverConfig: {
+        hostAgent: 'antigravity-app',
+        conversationMode: 'fixed',
+        workspacePath: workspaceDir,
+        sessionId: 'pinned-via-executor-config',
+        configuredSessionId: 'pinned-via-executor-config',
+      },
+    },
+  });
+  runtime1.persist();
+  await runtime1.stop();
+
+  // 2. Cold restart with ZERO injected geminiDir or antigravitySocketPath options.
+  const runtime2 = await new DealerNodeRuntime({
+    stateDir,
+    transport: { discoveryDir: join(root, 'discovery') },
+  }).start();
+  t.after(() => runtime2.stop());
+
+  // refreshTopicBindings on startup preserved executorConfig-backed workspacePath & configuredSessionId!
+  const pinnedTarget = runtime2.mailbox.getWakeTarget('stream:pinned')!;
+  assert.equal(pinnedTarget.driverConfig?.workspacePath, workspaceDir);
+  assert.equal(pinnedTarget.driverConfig?.configuredSessionId, 'pinned-via-executor-config');
+  assert.equal(pinnedTarget.driverConfig?.sessionId, 'pinned-via-executor-config');
+
+  // Flushing stream:pinned hits customGemini bridge (proving persisted geminiDir survived restart)
+  // AND refuses NotFound auto-replacement because configuredSessionId pin was preserved!
+  await runtime2.flushWakeups({ force: true });
+  assert.ok(getCount >= 1);
+  assert.equal(createdCount, 1);
+  assert.equal(runtime2.mailbox.getWakeTarget('stream:pinned')?.deliveryInDoubt, undefined);
+  assert.equal(runtime2.mailbox.getWakeTarget('stream:pinned')?.driverConfig?.sessionId, 'pinned-via-executor-config');
+
+  // probeDealerSetup without explicit geminiDir also reads persisted geminiDir from config.json!
+  const probed = probeDealerSetup({ stateDir, cwd: workspaceDir, env: { PATH: '' }, pathLookup: () => undefined });
+  assert.equal(probed.antigravityApp.sidecarInstalled, true);
+  assert.equal(probed.antigravityApp.sidecarEnabled, true);
+  assert.equal(probed.antigravityApp.bridgeSocketPresent, true);
+  assert.equal(probed.antigravityApp.matchedProjectId, 'proj-custom-99');
 });

@@ -43,11 +43,21 @@ export function probeDealerSetup(options: {
     name,
     lookupApp(name, env) ?? null,
   ]));
+  const configuredGeminiDir =
+    typeof config?.executorConfig?.['antigravity-app']?.geminiDir === 'string' &&
+    config.executorConfig['antigravity-app'].geminiDir.trim()
+      ? config.executorConfig['antigravity-app'].geminiDir.trim()
+      : undefined;
+  const configuredSocketPath =
+    typeof config?.executorConfig?.['antigravity-app']?.antigravitySocketPath === 'string' &&
+    config.executorConfig['antigravity-app'].antigravitySocketPath.trim()
+      ? config.executorConfig['antigravity-app'].antigravitySocketPath.trim()
+      : undefined;
   const antigravityApp = probeAntigravityAppSidecar({
-    geminiDir: options.geminiDir,
+    geminiDir: options.geminiDir ?? configuredGeminiDir,
     env,
     workspacePath: cwd,
-    socketPath: options.antigravitySocketPath,
+    socketPath: options.antigravitySocketPath ?? configuredSocketPath,
     appPath: apps.Antigravity,
   });
   const recommendedHost = clis.orca

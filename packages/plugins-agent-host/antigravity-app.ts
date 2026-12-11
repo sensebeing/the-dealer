@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
@@ -6,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
-import { CommandNotStartedError } from '../subprocess/index.ts';
+import { CommandNotStartedError, runCommand } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
 import type { ActiveConversationMode } from './hosts.ts';
 
@@ -423,45 +422,9 @@ function extractRunState(parsed: unknown): string | undefined {
   const conversation = isRecord(parsed.conversation) ? parsed.conversation : undefined;
   const state = (conversation && isRecord(conversation.state) ? conversation.state : undefined)
     ?? (isRecord(parsed.state) ? parsed.state : undefined);
-  return typeof state?.runState === 'string' ? state.runState : undefined;
-}
-
-function execAgentApiDefault(
-  command: string,
-  args: readonly string[],
-  options: { timeoutMs: number; env: NodeJS.ProcessEnv },
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    execFile(
-      command,
-      [...args],
-      {
-        shell: false,
-        timeout: options.timeoutMs,
-        maxBuffer: DEFAULT_AGENTAPI_MAX_BUFFER_BYTES,
-        env: options.env,
-        encoding: 'utf8',
-      },
-      (error, stdout, stderr) => {
-        if (!error) {
-          resolvePromise({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 });
-          return;
-        }
-        const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
-        const numericCode = typeof err.code === 'number' ? err.code : undefined;
-        const errnoCode = typeof err.code === 'string' ? err.code : undefined;
-        if (numericCode === undefined && !err.killed && !err.signal && errnoCode && ['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(errnoCode)) {
-          rejectPromise(new CommandNotStartedError(error));
-          return;
-        }
-        resolvePromise({
-          stdout: stdout ?? '',
-          stderr: stderr || err.message || String(error),
-          exitCode: numericCode ?? 1,
-        });
-      },
-    );
-  });
+  return typeof state?.runState === 'string' && state.runState.trim().length > 0
+    ? state.runState.trim()
+    : undefined;
 }
 
 function probeExistingUnixSocket(socketPath: string): Promise<'active' | 'stale' | 'missing'> {
@@ -561,7 +524,17 @@ export async function startAntigravityAppBridgeServer(
       };
     }
 
-    const rawBody = await response.text();
+    let rawBody: string;
+    try {
+      rawBody = await response.text();
+    } catch (error) {
+      return {
+        ok: false,
+        retryable: false,
+        code: 'CREATE_CONVERSATION_IN_DOUBT',
+        error: `CreateConversation response stream failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     const parsed = parseOptionalJson(rawBody);
     if (!response.ok) {
       const connectCode = isRecord(parsed) && typeof parsed.code === 'string' ? parsed.code.toLowerCase() : '';
@@ -638,9 +611,11 @@ export async function startAntigravityAppBridgeServer(
 
     // Branch B: resume existing sessionId -> read-only GetConversation gate first.
     const getUrl = `${normalizeLsBaseUrl(lsAddress)}/product.v1.ConversationService/GetConversation`;
-    let getResponse: Response;
+    let getStatus: number;
+    let getOk: boolean;
+    let getRawBody: string;
     try {
-      getResponse = await fetchImpl(getUrl, {
+      const getResponse = await fetchImpl(getUrl, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -650,6 +625,9 @@ export async function startAntigravityAppBridgeServer(
         body: JSON.stringify({ conversationId: sessionId }),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      getStatus = getResponse.status;
+      getOk = getResponse.ok;
+      getRawBody = await getResponse.text();
     } catch (error) {
       return {
         ok: false,
@@ -659,10 +637,9 @@ export async function startAntigravityAppBridgeServer(
       };
     }
 
-    const getRawBody = await getResponse.text();
     const getParsed = parseOptionalJson(getRawBody);
-    if (!getResponse.ok) {
-      if (isNotFoundDetail(getResponse.status, getParsed, getRawBody)) {
+    if (!getOk) {
+      if (isNotFoundDetail(getStatus, getParsed, getRawBody)) {
         if (allowNotFoundFallback) {
           const created = await createConversation({
             workspacePath: request.workspacePath,
@@ -690,11 +667,19 @@ export async function startAntigravityAppBridgeServer(
         ok: false,
         retryable: true,
         code: 'GET_CONVERSATION_FAILED',
-        error: `GetConversation failed (HTTP ${getResponse.status}): ${getRawBody.trim() || 'unknown error'}`,
+        error: `GetConversation failed (HTTP ${getStatus}): ${getRawBody.trim() || 'unknown error'}`,
       };
     }
 
     const runState = extractRunState(getParsed);
+    if (!runState) {
+      return {
+        ok: false,
+        retryable: true,
+        code: 'CONVERSATION_STATE_INVALID',
+        error: `GetConversation returned missing or malformed state.runState for ${sessionId}`,
+      };
+    }
     if (runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING') {
       return {
         ok: false,
@@ -703,8 +688,16 @@ export async function startAntigravityAppBridgeServer(
         error: `Antigravity conversation ${sessionId} is currently running (${runState})`,
       };
     }
+    if (runState !== 'RUN_STATE_IDLE') {
+      return {
+        ok: false,
+        retryable: true,
+        code: 'CONVERSATION_STATE_UNSUPPORTED',
+        error: `Antigravity conversation ${sessionId} is not idle (state=${runState})`,
+      };
+    }
 
-    // Idle: invoke official agentapi send-message --as-user with shell: false argument array.
+    // Idle: invoke official agentapi send-message --as-user through packages/subprocess (shell: false).
     const command = agentApiExe || 'agentapi';
     const args = [
       ...(agentApiExe ? ['agentapi'] : []),
@@ -714,12 +707,17 @@ export async function startAntigravityAppBridgeServer(
       sessionId,
       request.prompt,
     ];
+    const runner = options.commandRunner ?? runCommand;
 
     let execResult: { stdout: string; stderr?: string; exitCode?: number };
     try {
-      execResult = options.commandRunner
-        ? await options.commandRunner({ command, args, env, signal: AbortSignal.timeout(timeoutMs) })
-        : await execAgentApiDefault(command, args, { timeoutMs, env });
+      execResult = await runner({
+        command,
+        args,
+        env,
+        signal: AbortSignal.timeout(timeoutMs),
+        maxOutputBytes: DEFAULT_AGENTAPI_MAX_BUFFER_BYTES,
+      });
     } catch (error) {
       if (error instanceof CommandNotStartedError) {
         return {
@@ -729,8 +727,13 @@ export async function startAntigravityAppBridgeServer(
           error: error.message,
         };
       }
-      const message = error instanceof Error ? error.message : String(error);
-      if (isNotFoundDetail(undefined, undefined, message)) {
+      const errRecord = error as { stdout?: unknown; stderr?: unknown; exitCode?: unknown };
+      const errStdout = typeof errRecord?.stdout === 'string' ? errRecord.stdout : '';
+      const errStderr = typeof errRecord?.stderr === 'string' ? errRecord.stderr : '';
+      const errMessage = error instanceof Error ? error.message : String(error);
+      const parsedErrStdout = parseOptionalJson(errStdout);
+      const combinedErr = [errStderr.trim(), errStdout.trim(), errMessage].filter(Boolean).join(' ');
+      if (isNotFoundDetail(undefined, parsedErrStdout, combinedErr)) {
         if (allowNotFoundFallback) {
           const created = await createConversation({
             workspacePath: request.workspacePath,
@@ -754,11 +757,12 @@ export async function startAntigravityAppBridgeServer(
           error: `Antigravity conversation ${sessionId} not found`,
         };
       }
+      const exitSuffix = typeof errRecord?.exitCode === 'number' ? ` (exit ${errRecord.exitCode})` : '';
       return {
         ok: false,
         retryable: false,
         code: 'AGENTAPI_FAILED',
-        error: message,
+        error: `agentapi send-message failed${exitSuffix}: ${errMessage}`,
       };
     }
 
@@ -854,8 +858,9 @@ export async function startAntigravityAppBridgeServer(
   };
 
   const activeSockets = new Set<Socket>();
-  const server: Server = createServer(socket => {
+  const server: Server = createServer({ allowHalfOpen: true }, socket => {
     activeSockets.add(socket);
+    let dispatched = false;
     let settled = false;
     let totalBytes = 0;
     const chunks: Buffer[] = [];
@@ -870,6 +875,8 @@ export async function startAntigravityAppBridgeServer(
     };
 
     const idleTimer = setTimeout(() => {
+      if (dispatched || settled) return;
+      dispatched = true;
       respondAndClose({
         ok: false,
         retryable: true,
@@ -880,7 +887,8 @@ export async function startAntigravityAppBridgeServer(
     idleTimer.unref();
 
     const processLine = (line: string) => {
-      if (settled) return;
+      if (dispatched || settled) return;
+      dispatched = true;
       clearTimeout(idleTimer);
       void handleRequestLine(line).then(
         response => respondAndClose(response),
@@ -895,10 +903,11 @@ export async function startAntigravityAppBridgeServer(
     };
 
     socket.on('data', chunk => {
-      if (settled) return;
+      if (dispatched || settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
       totalBytes += buf.length;
       if (totalBytes > MAX_ANTIGRAVITY_BRIDGE_FRAME_BYTES) {
+        dispatched = true;
         respondAndClose({
           ok: false,
           retryable: true,
@@ -917,11 +926,12 @@ export async function startAntigravityAppBridgeServer(
     });
 
     socket.on('end', () => {
-      if (settled) return;
+      if (dispatched || settled) return;
       const full = Buffer.concat(chunks, totalBytes).toString('utf8').trim();
       if (full) {
         processLine(full);
       } else {
+        dispatched = true;
         settled = true;
         clearTimeout(idleTimer);
         socket.end();

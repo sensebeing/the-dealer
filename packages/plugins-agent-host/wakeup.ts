@@ -506,15 +506,23 @@ export function createAgentHostWakeupDriver(
     commandRunner?: CommandRunner;
     stdioSpawner?: StdioProcessSpawner;
     agySettingsPath?: string;
-    antigravitySocketPath?: string;
+    antigravitySocketPath?: string | (() => string | undefined);
     antigravityBridgeTimeoutMs?: number;
-    geminiDir?: string;
+    geminiDir?: string | (() => string | undefined);
   } = {},
 ): WakeupDriver {
   return {
     name: 'agent-host',
     async deliver({ store, mailboxId, now, signal }) {
       try {
+        const antigravitySocketPath =
+          typeof options.antigravitySocketPath === 'function'
+            ? options.antigravitySocketPath()
+            : options.antigravitySocketPath;
+        const geminiDir =
+          typeof options.geminiDir === 'function'
+            ? options.geminiDir()
+            : options.geminiDir;
         const delivered = await deliverAgentHostWakeTarget(
           store,
           options.commandRunner ?? runCommand,
@@ -524,9 +532,9 @@ export function createAgentHostWakeupDriver(
             signal,
             stdioSpawner: options.stdioSpawner,
             agySettingsPath: options.agySettingsPath,
-            antigravitySocketPath: options.antigravitySocketPath,
+            antigravitySocketPath,
             antigravityBridgeTimeoutMs: options.antigravityBridgeTimeoutMs,
-            geminiDir: options.geminiDir,
+            geminiDir,
           },
         );
         return {

@@ -65,9 +65,9 @@ export interface AgentOptions {
   cwd?: string;
   commandRunner?: CommandRunner;
   stdioSpawner?: StdioProcessSpawner;
-  antigravitySocketPath?: string;
+  antigravitySocketPath?: string | (() => string | undefined);
   antigravityBridgeTimeoutMs?: number;
-  geminiDir?: string;
+  geminiDir?: string | (() => string | undefined);
 }
 
 export function createAgentPtyExecutorPlugin(options: AgentOptions = {}): ExecutorPlugin {
@@ -202,21 +202,80 @@ function buildAgentHostWakeTargetPatch(
   };
 }
 
+function resolveDynamicString(value: string | (() => string | undefined) | undefined): string | undefined {
+  return typeof value === 'function' ? value() : value;
+}
+
+/**
+ * Single authoritative effective-config resolver shared by `prepareAgentDelivery` and
+ * `syncAgentHostTopicWakeTarget`, combining payload, topic binding, executorConfig defaults,
+ * plugin options, and receiver projectRoot consistently across enqueue, refresh, and restart.
+ */
+function resolveEffectiveAgentHostConfig(input: {
+  payload?: Record<string, unknown>;
+  binding?: AgentHostTopicBinding;
+  executorConfig?: Partial<AgentOptions>;
+  options?: Partial<AgentOptions>;
+  projectRoot?: string;
+}) {
+  const { payload, binding, executorConfig, options, projectRoot } = input;
+  const workspacePath = optionalHostString(
+    binding?.workspacePath ?? binding?.repoRoot ?? projectRoot ?? executorConfig?.cwd ?? options?.cwd,
+    'workspacePath',
+  );
+  const interactiveCommand = optionalHostString(
+    binding?.interactiveCommand ?? executorConfig?.command ?? options?.command,
+    'interactiveCommand',
+  );
+  const agentProfile = optionalHostString(
+    payload?.agentProfile ?? binding?.agentProfile ?? executorConfig?.agentProfile ?? options?.agentProfile,
+    'agentProfile',
+  );
+  const targetBot = optionalHostString(
+    payload?.targetBot ?? binding?.targetBot ?? executorConfig?.targetBot ?? options?.targetBot,
+    'targetBot',
+  );
+  const explicitSessionId = optionalHostString(
+    payload?.sessionId ?? binding?.sessionId ?? executorConfig?.sessionId ?? options?.sessionId,
+    'sessionId',
+  );
+  const configuredSessionId = explicitSessionId?.trim() ? explicitSessionId : undefined;
+  const rotateAfterMs = optionalPositiveInteger(
+    binding?.rotateAfterMs ?? executorConfig?.rotateAfterMs ?? options?.rotateAfterMs,
+    'rotateAfterMs',
+  );
+  const rotateAfterWaves = optionalPositiveInteger(binding?.rotateAfterWaves, 'rotateAfterWaves');
+  return {
+    workspacePath,
+    interactiveCommand,
+    agentProfile,
+    targetBot,
+    explicitSessionId,
+    configuredSessionId,
+    rotateAfterMs,
+    rotateAfterWaves,
+    wakeupPrefix: binding?.wakeupPrefix,
+    coalesceMs: binding?.coalesceMs,
+  };
+}
+
 /**
  * Sync an existing stream wake target when a named `agent-host` topic binding changes
  * (for example after `apply-preset` updates rotation thresholds, workspacePath, or switches host).
- * Only touches stream bindings (`wave` / `fixed`) whose resolved mailbox matches `mailboxId`.
+ * Uses the same effective configuration resolver as `prepareAgentDelivery` so executorConfig
+ * defaults (such as `cwd` or pinned `sessionId`) are preserved across restart and binding refresh.
  */
 export function syncAgentHostTopicWakeTarget(ctx: {
   kind: string;
   mailboxId: string;
   binding: AgentHostTopicBinding;
   projectRoot?: string;
+  executorConfig?: Partial<AgentOptions>;
   store: MailboxStore;
   addressing?: MailboxTopicBinding;
   hostAgent?: SupportedAgentHost;
 }): void {
-  const { binding, mailboxId, projectRoot, store } = ctx;
+  const { binding, mailboxId, projectRoot, executorConfig, store } = ctx;
   const effectiveMode = ctx.addressing?.mode ?? normalizeConversationModeInput(binding) ?? 'spawn';
   if (effectiveMode !== 'wave' && effectiveMode !== 'fixed') return;
   if (binding.mailboxId === undefined && binding.streamKey === undefined && effectiveMode !== 'wave') return;
@@ -239,31 +298,28 @@ export function syncAgentHostTopicWakeTarget(ctx: {
   } catch {
     return;
   }
-  const workspacePath = binding.workspacePath ?? projectRoot;
-  const configuredSessionId = binding.sessionId?.trim() ? binding.sessionId : undefined;
-  const rotateAfterMs = optionalPositiveInteger(binding.rotateAfterMs, 'rotateAfterMs');
-  const rotateAfterWaves = optionalPositiveInteger(binding.rotateAfterWaves, 'rotateAfterWaves');
+  const effective = resolveEffectiveAgentHostConfig({ binding, executorConfig, projectRoot });
   const patch = buildAgentHostWakeTargetPatch(current, {
     hostAgent,
     conversationMode: effectiveMode,
-    configuredSessionId,
-    workspacePath,
-    interactiveCommand: binding.interactiveCommand,
-    agentProfile: binding.agentProfile,
-    targetBot: binding.targetBot,
-    rotateAfterMs,
-    wakeupPrefix: binding.wakeupPrefix,
-    coalesceMs: binding.coalesceMs,
-    rotateAfterWaves,
+    configuredSessionId: effective.configuredSessionId,
+    workspacePath: effective.workspacePath,
+    interactiveCommand: effective.interactiveCommand,
+    agentProfile: effective.agentProfile,
+    targetBot: effective.targetBot,
+    rotateAfterMs: effective.rotateAfterMs,
+    wakeupPrefix: effective.wakeupPrefix,
+    coalesceMs: effective.coalesceMs,
+    rotateAfterWaves: effective.rotateAfterWaves,
   });
   const driverConfig: Record<string, unknown> = { ...(patch.driverConfig ?? {}) };
-  if (workspacePath === undefined) driverConfig.workspacePath = undefined;
-  if (binding.agentProfile === undefined) driverConfig.agentProfile = undefined;
-  if (rotateAfterMs === undefined) driverConfig.rotateAfterMs = undefined;
+  if (effective.workspacePath === undefined) driverConfig.workspacePath = undefined;
+  if (effective.agentProfile === undefined) driverConfig.agentProfile = undefined;
+  if (effective.rotateAfterMs === undefined) driverConfig.rotateAfterMs = undefined;
   store.upsertWakeTarget(mailboxId, {
     ...patch,
     driverConfig,
-    rotateAfterWaves,
+    rotateAfterWaves: effective.rotateAfterWaves,
   });
 }
 
@@ -316,22 +372,20 @@ function prepareAgentDelivery(
   const mailboxId = conversationMode === 'spawn'
     ? addressing.mailboxId !== undefined ? boundMailboxId : resolveSpawnMailboxId(envelope.id)
     : resolveMailboxId(envelope, addressing, threadLocalMailbox, 'inbox-only');
-  const cwd = binding?.workspacePath ?? binding?.repoRoot ?? config.cwd ?? options.cwd;
-  const command = config.command ?? options.command;
-  const agentProfile = optionalHostString(
-    payload.agentProfile ?? binding?.agentProfile ?? config.agentProfile ?? options.agentProfile, 'agentProfile',
-  );
-  const targetBot = optionalHostString(
-    payload.targetBot ?? binding?.targetBot ?? config.targetBot ?? options.targetBot, 'targetBot',
-  );
-  const explicitSessionId = optionalHostString(
-    payload.sessionId ?? binding?.sessionId ?? config.sessionId ?? options.sessionId, 'sessionId',
-  );
-  const configuredSessionId = explicitSessionId?.trim() ? explicitSessionId : undefined;
+  const effective = resolveEffectiveAgentHostConfig({
+    payload,
+    binding,
+    executorConfig: config,
+    options,
+  });
+  const cwd = effective.workspacePath;
+  const command = effective.interactiveCommand;
+  const agentProfile = effective.agentProfile;
+  const targetBot = effective.targetBot;
+  const explicitSessionId = effective.explicitSessionId;
+  const configuredSessionId = effective.configuredSessionId;
   const sessionId = resolveAgentSessionId(mailboxId, explicitSessionId, agent ?? 'codex');
-  const rotateAfterMs = optionalPositiveInteger(
-    binding?.rotateAfterMs ?? config.rotateAfterMs ?? options.rotateAfterMs, 'rotateAfterMs',
-  );
+  const rotateAfterMs = effective.rotateAfterMs;
   const terminalPrompt = typeof payload.terminalPrompt === 'string' ? payload.terminalPrompt.trim() : undefined;
   const hostAgent = agent ?? 'codex';
   const promptText = singleLine(terminalPrompt || renderWave(promptBatch));
@@ -350,9 +404,9 @@ function prepareAgentDelivery(
     agentProfile,
     targetBot,
     rotateAfterMs,
-    wakeupPrefix: binding?.wakeupPrefix,
-    coalesceMs: binding?.coalesceMs,
-    rotateAfterWaves: binding?.rotateAfterWaves,
+    wakeupPrefix: effective.wakeupPrefix,
+    coalesceMs: effective.coalesceMs,
+    rotateAfterWaves: effective.rotateAfterWaves,
   };
   return {
     type: 'host',
@@ -441,9 +495,9 @@ function createAgentExecutorPlugin(
                   title: conversationTitle,
                   model: delivery.agentProfile,
                   promptText: delivery.promptText,
-                  socketPath: options.antigravitySocketPath ?? config.antigravitySocketPath,
-                  geminiDir: options.geminiDir ?? config.geminiDir,
-                  timeoutMs: options.antigravityBridgeTimeoutMs ?? config.antigravityBridgeTimeoutMs,
+                  socketPath: resolveDynamicString(config.antigravitySocketPath) ?? resolveDynamicString(options.antigravitySocketPath),
+                  geminiDir: resolveDynamicString(config.geminiDir) ?? resolveDynamicString(options.geminiDir),
+                  timeoutMs: config.antigravityBridgeTimeoutMs ?? options.antigravityBridgeTimeoutMs,
                   signal: context.signal,
                 }).catch(rethrowBeforeCommandStart)
               : await checkedCommand(runner, { ...delivery.request, signal: context.signal }).catch(rethrowBeforeCommandStart);
@@ -510,9 +564,9 @@ function createAgentExecutorPlugin(
                 signal: context.signal,
                 stdioSpawner,
                 agySettingsPath,
-                antigravitySocketPath: options.antigravitySocketPath ?? config.antigravitySocketPath,
-                antigravityBridgeTimeoutMs: options.antigravityBridgeTimeoutMs ?? config.antigravityBridgeTimeoutMs,
-                geminiDir: options.geminiDir ?? config.geminiDir,
+                antigravitySocketPath: resolveDynamicString(config.antigravitySocketPath) ?? resolveDynamicString(options.antigravitySocketPath),
+                antigravityBridgeTimeoutMs: config.antigravityBridgeTimeoutMs ?? options.antigravityBridgeTimeoutMs,
+                geminiDir: resolveDynamicString(config.geminiDir) ?? resolveDynamicString(options.geminiDir),
               });
               woke = true;
               return { ...receipt, woke, ...commandOutput(response) };

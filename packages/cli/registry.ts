@@ -20,8 +20,8 @@ export interface BuiltinExecutorDeps {
   projectRoots: Record<string, string>;
   commandRunner: CommandRunner;
   stdioSpawner?: StdioProcessSpawner;
-  geminiDir?: string;
-  antigravitySocketPath?: string;
+  geminiDir?: string | (() => string | undefined);
+  antigravitySocketPath?: string | (() => string | undefined);
   antigravityBridgeTimeoutMs?: number;
   resolveTopicBinding: (kind: string, streamKey?: string) => (TopicBindingConfig & MailboxTopicBinding & { repoRoot?: string }) | undefined;
   resolveMailboxBinding: (kind: string, streamKey?: string) => MailboxTopicBinding | undefined;
@@ -36,7 +36,7 @@ export interface ExecutorDescriptor {
   acceptsInboxOnly?: boolean;
   validateBinding?(binding: TopicBindingConfig, kind: string): void;
   toMailboxBinding?(binding: TopicBindingConfig, executorConfig?: ExecutorConfig, payload?: Record<string, unknown>): MailboxTopicBinding;
-  syncTopicWakeTarget?(ctx: { kind: string; mailboxId: string; binding: TopicBindingConfig; projectRoot?: string; store: MailboxStore; wave: RuntimeConfig['wave']; addressing: MailboxTopicBinding }): void;
+  syncTopicWakeTarget?(ctx: { kind: string; mailboxId: string; binding: TopicBindingConfig; projectRoot?: string; executorConfig?: Record<string, unknown>; store: MailboxStore; wave: RuntimeConfig['wave']; addressing: MailboxTopicBinding }): void;
   pinDeliveredInboundMailbox?(store: MailboxStore, mailboxId: string, target: WakeTargetState): string;
   create(deps: BuiltinExecutorDeps): { plugin: ExecutorPlugin; runtimeConfig?: Record<string, unknown> };
 }
