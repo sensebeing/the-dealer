@@ -1491,9 +1491,24 @@ export class OrcaTerminalSendRefusedError extends Error {
   }
 }
 
-function orcaTerminalSendRefusal(send: unknown): OrcaTerminalSendRefusedError | undefined {
-  if (!isRecord(send) || send.accepted !== false) return undefined;
-  return new OrcaTerminalSendRefusedError(typeof send.refusedReason === 'string' ? send.refusedReason : undefined);
+function orcaTerminalSendRefusal(parsed: unknown): OrcaTerminalSendRefusedError | undefined {
+  if (!isRecord(parsed)) return undefined;
+  const send = isRecord(parsed.result) ? parsed.result.send : undefined;
+  if (isRecord(send) && send.accepted === false) {
+    return new OrcaTerminalSendRefusedError(typeof send.refusedReason === 'string' ? send.refusedReason : undefined);
+  }
+  if (
+    parsed.ok === false &&
+    isRecord(parsed.error) &&
+    isRecord(parsed.error.data) &&
+    parsed.error.data.effectsApplied === false
+  ) {
+    const code = typeof parsed.error.code === 'string' && parsed.error.code.trim()
+      ? parsed.error.code.trim()
+      : undefined;
+    return new OrcaTerminalSendRefusedError(code);
+  }
+  return undefined;
 }
 
 /** Send one line (plus Enter) to a terminal; the caller must have proven it idle first. */
@@ -1525,8 +1540,8 @@ export async function sendOrcaTerminalText(
         return returned;
       }, request);
     } catch (error) {
-      // Orca emits its refusal receipt before exiting 1. Preserve stdout whether the runner
-      // returned the non-zero status or attached it to a rejection.
+      // Orca emits its refusal receipt or pre-effect RPC error before exiting 1. Preserve stdout
+      // whether the runner returned the non-zero status or attached it to a rejection.
       const failed = returned ?? (error as { stdout?: unknown; exitCode?: unknown } | null);
       if (typeof failed?.exitCode === 'number' && failed.exitCode !== 0 && typeof failed.stdout === 'string') {
         let parsed;
@@ -1535,16 +1550,15 @@ export async function sendOrcaTerminalText(
         } catch {
           throw error;
         }
-        const refusal = orcaTerminalSendRefusal(parsed?.result?.send);
+        const refusal = orcaTerminalSendRefusal(parsed);
         if (refusal) throw refusal;
       }
       throw error;
     }
     const parsed = JSON.parse(output.stdout);
-    if (parsed?.ok === false) throw new Error('Orca terminal send failed');
-    const send = parsed?.result?.send;
-    const refusal = orcaTerminalSendRefusal(send);
+    const refusal = orcaTerminalSendRefusal(parsed);
     if (refusal) throw refusal;
+    if (parsed?.ok === false) throw new Error('Orca terminal send failed');
     return parsed;
   };
   let parsed: unknown;

@@ -5632,6 +5632,214 @@ test('Orca terminal send keeps unverified command failures intact', async () => 
   }), 'orca', 'tab', 'wake'), { message: 'orca exited 1: transport disconnected' });
 });
 
+test('Orca terminal sends classify top-level pre-effect RPC refusals only when effectsApplied is false', async () => {
+  const blockedPayload = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'agent_prompt_blocked',
+      message: 'Terminal is waiting on a permission dialog',
+      data: { effectsApplied: false },
+    },
+  });
+  for (const mode of ['reject-exit-1', 'return-exit-1', 'return-exit-0'] as const) {
+    const runner: CommandRunner = async () => {
+      const output = { stdout: blockedPayload, exitCode: mode === 'return-exit-0' ? 0 : 1 };
+      if (mode === 'reject-exit-1') throw Object.assign(new Error('orca exited 1'), output);
+      return output;
+    };
+    await assert.rejects(sendOrcaTerminalText(runner, 'orca', 'tab', 'wake'), (error: unknown) => {
+      assert.ok(error instanceof OrcaTerminalSendRefusedError);
+      assert.equal(error.refusedReason, 'agent_prompt_blocked');
+      assert.equal(error.message, 'Orca terminal send refused: agent_prompt_blocked');
+      return true;
+    });
+  }
+
+  const stalePayload = JSON.stringify({
+    ok: false,
+    error: { code: 'terminal_handle_stale', data: { effectsApplied: false } },
+  });
+  await assert.rejects(
+    sendOrcaTerminalText(async () => ({ stdout: stalePayload, exitCode: 1 }), 'orca', 'tab', 'wake'),
+    (error: unknown) => {
+      assert.ok(error instanceof OrcaTerminalSendRefusedError);
+      assert.equal(error.refusedReason, 'terminal_handle_stale');
+      return true;
+    },
+  );
+
+  // Top-level missing sender refusal with effectsApplied: false still triggers the single --allow-self retry.
+  const retryCalls: CommandRequest[] = [];
+  await sendOrcaTerminalText(async request => {
+    retryCalls.push(request);
+    if (request.args.includes('--allow-self')) return { stdout: '{"ok":true}' };
+    return {
+      stdout: JSON.stringify({
+        ok: false,
+        error: { code: 'no_active_sender_terminal', data: { effectsApplied: false } },
+      }),
+      exitCode: 1,
+    };
+  }, 'orca', 'tab', 'wake');
+  assert.equal(retryCalls.length, 2);
+  assert.equal(retryCalls[1].args.includes('--allow-self'), true);
+
+  // Errors without explicit effectsApplied: false (mid-write races or effectsApplied: true) must NOT be classified as refusals.
+  const nonRefusalPayloads = [
+    JSON.stringify({
+      ok: false,
+      error: { code: 'agent_prompt_blocked', data: { orchestrationRequestId: 'req-1' } },
+    }),
+    JSON.stringify({
+      ok: false,
+      error: { code: 'agent_prompt_blocked', data: { effectsApplied: true } },
+    }),
+  ];
+  for (const stdout of nonRefusalPayloads) {
+    for (const exitCode of [1, 0]) {
+      await assert.rejects(
+        sendOrcaTerminalText(async () => ({ stdout, exitCode }), 'orca', 'tab', 'wake'),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.equal(error instanceof OrcaTerminalSendRefusedError, false);
+          return true;
+        },
+      );
+    }
+  }
+
+  // Signal-interrupted exits (exitCode: null) are never trusted as pre-effect refusals.
+  const signalInterrupted = Object.assign(new Error('process interrupted'), {
+    stdout: blockedPayload,
+    exitCode: null,
+  });
+  await assert.rejects(
+    sendOrcaTerminalText(async () => { throw signalInterrupted; }, 'orca', 'tab', 'wake'),
+    (error: unknown) => {
+      assert.equal(error, signalInterrupted);
+      assert.equal(error instanceof OrcaTerminalSendRefusedError, false);
+      return true;
+    },
+  );
+});
+
+test('Orca wake redrive defers top-level effectsApplied:false refusals and fences mid-write errors', async t => {
+  const root = directory(t);
+
+  // Case 1: top-level error with effectsApplied: false defers retry and recovers once dialog clears.
+  {
+    const store = new MailboxStore(join(root, 'pre-effect.json'));
+    t.after(() => store.close());
+    const mailboxId = 'task:pre-effect-refusal';
+    const { runner: inventory, state } = fakeOrcaWorkspace(root, [
+      { handle: 'tab', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ' },
+    ]);
+    store.enqueue([alert('pre-effect-blocked')], {
+      mailboxId,
+      wakeTarget: {
+        driver: 'orca-terminal',
+        driverConfig: { workspacePath: root, terminalHandle: 'tab', agent: 'antigravity' },
+      },
+    });
+    let sendOutput: { stdout: string; exitCode: number } = {
+      stdout: JSON.stringify({
+        ok: false,
+        error: {
+          code: 'agent_prompt_blocked',
+          message: 'Terminal blocked by permission dialog',
+          data: { effectsApplied: false },
+        },
+      }),
+      exitCode: 1,
+    };
+    const runner: CommandRunner = async request => {
+      if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+      state.calls.push(request);
+      return sendOutput;
+    };
+    const service = new WakeupRedriveService({
+      store,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    const deferred = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(deferred.woke, false);
+    assert.match(deferred.reason ?? '', /agent_prompt_blocked/);
+
+    const afterRefusal = store.getWakeTarget(mailboxId)!;
+    assert.equal(afterRefusal.pendingWake, true);
+    assert.equal(afterRefusal.deliveryInDoubt, undefined);
+    assert.match(afterRefusal.lastWakeError ?? '', /agent_prompt_blocked/);
+    assert.equal(terminalSends(state.calls).length, 1);
+
+    sendOutput = {
+      ...orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }),
+      exitCode: 0,
+    };
+    const recovered = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(recovered.woke, true, recovered.reason);
+    assert.equal(terminalSends(state.calls).length, 2);
+    const afterRecovery = store.getWakeTarget(mailboxId)!;
+    assert.equal(afterRecovery.pendingWake, false);
+    assert.equal(afterRecovery.deliveryInDoubt, undefined);
+  }
+
+  // Case 2: control — same error code without effectsApplied: false must fence under deliveryInDoubt.
+  {
+    const store = new MailboxStore(join(root, 'mid-write.json'));
+    t.after(() => store.close());
+    const mailboxId = 'task:mid-write-blocked';
+    const { runner: inventory, state } = fakeOrcaWorkspace(root, [
+      { handle: 'tab', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ' },
+    ]);
+    store.enqueue([alert('mid-write-blocked')], {
+      mailboxId,
+      wakeTarget: {
+        driver: 'orca-terminal',
+        driverConfig: { workspacePath: root, terminalHandle: 'tab', agent: 'antigravity' },
+      },
+    });
+    let sendOutput: { stdout: string; exitCode: number } = {
+      stdout: JSON.stringify({
+        ok: false,
+        error: {
+          code: 'agent_prompt_blocked',
+          message: 'Blocked after writing input',
+          data: { orchestrationRequestId: 'req-1' },
+        },
+      }),
+      exitCode: 1,
+    };
+    const runner: CommandRunner = async request => {
+      if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+      state.calls.push(request);
+      return sendOutput;
+    };
+    const service = new WakeupRedriveService({
+      store,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    const fenced = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(fenced.woke, false);
+
+    const afterFence = store.getWakeTarget(mailboxId)!;
+    assert.equal(afterFence.pendingWake, false);
+    assert.equal(afterFence.deliveryInDoubt, true);
+    assert.equal(terminalSends(state.calls).length, 1);
+
+    sendOutput = {
+      ...orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }),
+      exitCode: 0,
+    };
+    const stillFenced = await service.flushMailbox(mailboxId, { force: true });
+    assert.equal(stillFenced.woke, false);
+    assert.equal(terminalSends(state.calls).length, 1);
+  }
+});
+
 test('Orca terminal sends verify observed turns and retain legacy receipt compatibility', async () => {
   const options = { waitSubmit: 15, expectedAgent: 'antigravity' } as const;
   for (const { send, detail, retryable } of orcaReceiptFailures) {
