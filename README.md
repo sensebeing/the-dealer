@@ -172,17 +172,18 @@ Pass a `--host` and `--mode` pair to `dealer setup binding-preset` or `dealer se
 | `claude-spawn` | `--host claude-code --mode spawn` | `claude-code` (`mode: spawn`) |
 | `claude-fixed` | `--host claude-code --mode fixed` | `claude-code` (`mode: fixed`) |
 | `antigravity-spawn` | `--host antigravity --mode spawn` (or `--host antigravity-cli --mode spawn`) | `orca` (`agent: antigravity`, `mode: spawn`) / `antigravity-cli` (`mode: spawn`) |
-| `antigravity-fixed` | `--host antigravity --mode fixed` (or `--host antigravity-app --mode fixed`) | `orca` (`agent: antigravity`, `mode: fixed`) / `antigravity-app` (`mode: fixed`) |
+| `antigravity-fixed` | `--host antigravity --mode fixed` (or `--host antigravity-app --mode fixed [--rotate-after-waves 10 --rotate-after-ms 86400000]`) | `orca` (`agent: antigravity`, `mode: fixed`) / `antigravity-app` (`mode: fixed`, built-in Sidecar AF_UNIX bridge, no external CLI) |
 | `lark-mirror` | `apply-preset --notify-lark` | Marks the binding for Lark mirroring (configure `larkNotify` credentials in `~/.dealer/config.json`) |
 
 ```sh
 dealer node up --profile codex-dev --json
 dealer setup binding-preset --host codex --mode fixed --topic collab.request.v4 --session-id <thread> --json
 dealer setup apply-preset --host codex --mode fixed --topic collab.request.v4 --session-id <thread> --set-default --json
+dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <receiver-repo> --rotate-after-waves 10 --rotate-after-ms 86400000 --json
 dealer setup apply-preset --host orca --mode spawn --project <project-id> --workspace-path <receiver-repo> --agent codex --json
 ```
 
-`binding-preset` prints a proposed patch without modifying disk state. `apply-preset` writes the binding to `~/.dealer/config.json`, enables required executors, and hot-reloads a running daemon. Link project-specific patches with `dealer project link <repo> --user-patch <file> --json`.
+`binding-preset` prints a proposed patch without modifying disk state. `apply-preset` writes the binding to `~/.dealer/config.json`, enables required executors, refreshes existing stream wake targets, and hot-reloads a running daemon (for `--host antigravity-app` outside `inbox-only`, it also atomically installs and enables the built-in Antigravity App Sidecar bridge without needing an external CLI). Link project-specific patches with `dealer project link <repo> --user-patch <file> --json`.
 
 ## Extend in three tiers
 

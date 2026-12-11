@@ -12,6 +12,8 @@ export interface CommandRequest {
   input?: string;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  /** Optional combined stdout+stderr byte cap; exceeding it terminates the process with an error. */
+  maxOutputBytes?: number;
 }
 
 export type CommandRunner = (
@@ -83,27 +85,50 @@ export const runCommand: CommandRunner = request =>
       reject(new CommandNotStartedError(error));
       return;
     }
+    let settled = false;
     let started = false;
+    let outputBytes = 0;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
     child.once('spawn', () => { started = true; });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+    const appendOutput = (stream: 'stdout' | 'stderr', chunk: string) => {
+      if (settled) return;
+      if (request.maxOutputBytes !== undefined) {
+        outputBytes += Buffer.byteLength(chunk, 'utf8');
+        if (outputBytes > request.maxOutputBytes) {
+          try { child.kill(); } catch { /* child already exited */ }
+          finish(() => reject(new Error(`${request.command} output exceeded ${request.maxOutputBytes} bytes`)));
+          return;
+        }
+      }
+      if (stream === 'stdout') stdout += chunk;
+      else stderr += chunk;
+    };
     child.stdout.on('data', chunk => {
-      stdout += chunk;
+      appendOutput('stdout', chunk);
     });
     child.stderr.on('data', chunk => {
-      stderr += chunk;
+      appendOutput('stderr', chunk);
     });
-    child.on('error', error => reject(
+    child.on('error', error => finish(() => reject(
       started || child.pid !== undefined ? error : new CommandNotStartedError(error),
-    ));
-    child.on('close', code =>
+    )));
+    child.on('close', code => finish(() =>
       code === 0
         ? resolve({ stdout, stderr, exitCode: code })
         : reject(Object.assign(new Error(`${request.command} exited ${code}: ${(stderr || stdout).trim()}`), { stdout, stderr, exitCode: code })),
-    );
-    child.stdin.on('error', reject);
+    ));
+    child.stdin.on('error', error => {
+      if ((error as NodeJS.ErrnoException).code === 'EPIPE' && request.input === undefined) return;
+      finish(() => reject(error));
+    });
     child.stdin.end(request.input);
   });
 

@@ -4,7 +4,7 @@ import { normalizeConversationModeInput } from '../core-types/index.ts';
 import type { MailboxStore, MailboxTopicBinding, WakeTargetState, WakeupRedriveService } from '../mailbox/index.ts';
 import type { CommandRunner, StdioProcessSpawner } from '../subprocess/index.ts';
 import { createInboxExecutorPlugin, createNotifyExecutorPlugin } from '../plugins-executor/index.ts';
-import { AGENT_HOST_DESCRIPTORS, assertValidCodexOptions, createAgentPtyExecutorPlugin, createNamedHostExecutorPlugin, normalizeAgentHost, parseAgentHost, usesAgentHostInvocation } from '../plugins-agent-host/index.ts';
+import { AGENT_HOST_DESCRIPTORS, assertValidCodexOptions, createAgentPtyExecutorPlugin, createNamedHostExecutorPlugin, normalizeAgentHost, parseAgentHost, syncAgentHostTopicWakeTarget, usesAgentHostInvocation } from '../plugins-agent-host/index.ts';
 import { createOrcaExecutorPlugin, createOrcaSpawnExecutorPlugin, createOrcaWaveExecutorPlugin, validateOrcaBinding, orcaMailboxBinding, syncOrcaTopicWakeTarget, pinDeliveredOrcaMailbox } from '../plugins-orca/index.ts';
 import { createDedupCasPolicyPlugin } from '../plugins-policy/index.ts';
 import type { DedupCasOptions } from '../plugins-policy/index.ts';
@@ -20,6 +20,9 @@ export interface BuiltinExecutorDeps {
   projectRoots: Record<string, string>;
   commandRunner: CommandRunner;
   stdioSpawner?: StdioProcessSpawner;
+  geminiDir?: string | (() => string | undefined);
+  antigravitySocketPath?: string | (() => string | undefined);
+  antigravityBridgeTimeoutMs?: number;
   resolveTopicBinding: (kind: string, streamKey?: string) => (TopicBindingConfig & MailboxTopicBinding & { repoRoot?: string }) | undefined;
   resolveMailboxBinding: (kind: string, streamKey?: string) => MailboxTopicBinding | undefined;
 }
@@ -33,7 +36,7 @@ export interface ExecutorDescriptor {
   acceptsInboxOnly?: boolean;
   validateBinding?(binding: TopicBindingConfig, kind: string): void;
   toMailboxBinding?(binding: TopicBindingConfig, executorConfig?: ExecutorConfig, payload?: Record<string, unknown>): MailboxTopicBinding;
-  syncTopicWakeTarget?(ctx: { kind: string; mailboxId: string; binding: TopicBindingConfig; projectRoot?: string; store: MailboxStore; wave: RuntimeConfig['wave']; addressing: MailboxTopicBinding }): void;
+  syncTopicWakeTarget?(ctx: { kind: string; mailboxId: string; binding: TopicBindingConfig; projectRoot?: string; executorConfig?: Record<string, unknown>; store: MailboxStore; wave: RuntimeConfig['wave']; addressing: MailboxTopicBinding }): void;
   pinDeliveredInboundMailbox?(store: MailboxStore, mailboxId: string, target: WakeTargetState): string;
   create(deps: BuiltinExecutorDeps): { plugin: ExecutorPlugin; runtimeConfig?: Record<string, unknown> };
 }
@@ -100,7 +103,10 @@ function mailboxBinding(binding: TopicBindingConfig, mode: AgentConversationMode
 function agentOptions(deps: BuiltinExecutorDeps) {
   return { ...deps.config, store: deps.store, wakeup: deps.wakeup,
     resolveTopicBinding: deps.resolveTopicBinding, commandRunner: deps.commandRunner,
-    ...(deps.stdioSpawner ? { stdioSpawner: deps.stdioSpawner } : {}) };
+    ...(deps.stdioSpawner ? { stdioSpawner: deps.stdioSpawner } : {}),
+    ...(deps.geminiDir ? { geminiDir: deps.geminiDir } : {}),
+    ...(deps.antigravitySocketPath ? { antigravitySocketPath: deps.antigravitySocketPath } : {}),
+    ...(deps.antigravityBridgeTimeoutMs !== undefined ? { antigravityBridgeTimeoutMs: deps.antigravityBridgeTimeoutMs } : {}) };
 }
 
 export function createDefaultHostPluginRegistry(): HostPluginRegistry {
@@ -124,6 +130,7 @@ export function createDefaultHostPluginRegistry(): HostPluginRegistry {
           assertValidCodexOptions({ agentProfile: binding.agentProfile });
         }
       },
+      syncTopicWakeTarget: ctx => syncAgentHostTopicWakeTarget({ ...ctx, hostAgent: host.host }),
       create: deps => ({ plugin: createNamedHostExecutorPlugin(host.executor, host.host, agentOptions(deps)) }),
     });
   }

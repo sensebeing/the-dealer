@@ -149,17 +149,18 @@ flowchart LR
 | `claude-spawn` | `--host claude-code --mode spawn` | `claude-code` (`mode: spawn`) |
 | `claude-fixed` | `--host claude-code --mode fixed` | `claude-code` (`mode: fixed`) |
 | `antigravity-spawn` | `--host antigravity --mode spawn`（或 `--host antigravity-cli --mode spawn`） | `orca`（`agent: antigravity`, `mode: spawn`）/ `antigravity-cli`（`mode: spawn`） |
-| `antigravity-fixed` | `--host antigravity --mode fixed`（或 `--host antigravity-app --mode fixed`） | `orca`（`agent: antigravity`, `mode: fixed`）/ `antigravity-app`（`mode: fixed`） |
+| `antigravity-fixed` | `--host antigravity --mode fixed`（或 `--host antigravity-app --mode fixed [--rotate-after-waves 10 --rotate-after-ms 86400000]`） | `orca`（`agent: antigravity`, `mode: fixed`）/ `antigravity-app`（`mode: fixed`，内置 Sidecar AF_UNIX 桥接，无需外部 CLI） |
 | `lark-mirror` | `apply-preset --notify-lark` | 开启该绑定的飞书镜像（在 `~/.dealer/config.json` 中配置 `larkNotify` 凭证与目标） |
 
 ```sh
 dealer node up --profile codex-dev --json
 dealer setup binding-preset --host codex --mode fixed --topic collab.request.v4 --session-id <thread> --json
 dealer setup apply-preset --host codex --mode fixed --topic collab.request.v4 --session-id <thread> --set-default --json
+dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <receiver-repo> --rotate-after-waves 10 --rotate-after-ms 86400000 --json
 dealer setup apply-preset --host orca --mode spawn --project <project-id> --workspace-path <receiver-repo> --agent codex --json
 ```
 
-`binding-preset` 仅输出建议配置片段；`apply-preset` 会将绑定写入 `~/.dealer/config.json`、启用对应执行器并热更新运行中的守护进程。项目级配置可通过 `dealer project link <repo> --user-patch <file> --json` 挂载。
+`binding-preset` 仅输出建议配置片段；`apply-preset` 会将绑定写入 `~/.dealer/config.json`、启用对应执行器、同步刷新现有流式队列绑定并热更新运行中的守护进程（对非 `inbox-only` 的 `--host antigravity-app` 还会自动原子安装并启用内置 Antigravity App Sidecar 桥接，无需安装外部 CLI）。项目级配置可通过 `dealer project link <repo> --user-patch <file> --json` 挂载。
 
 ## 三层渐进式扩展
 

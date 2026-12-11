@@ -10,6 +10,7 @@ import {
 } from './hosts.ts';
 import type { SupportedAgentHost, ActiveConversationMode } from './hosts.ts';
 import { runCodexAppServerTurn } from './codex-app-server.ts';
+import { runAntigravityAppTurn } from './antigravity-app.ts';
 import { checkedCommand, runCommand, singleLine } from '../subprocess/index.ts';
 import type { CommandRunner, StdioProcessSpawner } from '../subprocess/index.ts';
 import {
@@ -136,12 +137,14 @@ function minPreviewSequence(
   return Math.max(0, Math.min(min, maxSequence));
 }
 
-const MAX_CODEX_THREAD_NAME_LENGTH = 80;
+const MAX_CONVERSATION_TITLE_LENGTH = 80;
 
-export interface CodexThreadNamePreview {
+export interface AgentHostConversationTitlePreview {
   readonly latestQueued?: { readonly envelope: Pick<MessageEnvelope, 'subject'> };
   readonly items: readonly { readonly envelope: Pick<MessageEnvelope, 'subject'> }[];
 }
+
+export type CodexThreadNamePreview = AgentHostConversationTitlePreview;
 
 function formatLocalMonthDay(now: number): string {
   const date = new Date(now);
@@ -153,15 +156,15 @@ function formatLocalMonthDay(now: number): string {
 function capThreadName(value: string): string {
   const normalized = singleLine(value);
   const chars = Array.from(normalized);
-  if (chars.length <= MAX_CODEX_THREAD_NAME_LENGTH) return normalized;
-  return `${chars.slice(0, MAX_CODEX_THREAD_NAME_LENGTH - 1).join('').trimEnd()}…`;
+  if (chars.length <= MAX_CONVERSATION_TITLE_LENGTH) return normalized;
+  return `${chars.slice(0, MAX_CONVERSATION_TITLE_LENGTH - 1).join('').trimEnd()}…`;
 }
 
-/** Build a concise, single-line sidebar title (<= 80 chars) for a newly started Codex thread. */
-export function buildCodexThreadName(
+/** Build a concise, single-line sidebar title (<= 80 chars) for a newly started host conversation/thread. */
+export function buildAgentHostConversationTitle(
   mailboxId: string,
   mode: ActiveConversationMode,
-  preview: CodexThreadNamePreview,
+  preview: AgentHostConversationTitlePreview,
   options: { now?: number; rotates?: boolean } = {},
 ): string {
   if (mode === 'spawn') {
@@ -175,6 +178,9 @@ export function buildCodexThreadName(
   }
   return capThreadName(`Dealer · ${label}`);
 }
+
+/** Backward-compatible alias for `buildAgentHostConversationTitle`. */
+export const buildCodexThreadName = buildAgentHostConversationTitle;
 
 /** Single authoritative predicate for whether an agent-host wake target is due to rotate sessions. */
 export function isAgentHostRotationDue(
@@ -259,7 +265,7 @@ function rotatedSessionId(
   now: number,
 ): string | undefined {
   const canonical = normalizeAgentHost(hostAgent);
-  if (canonical === 'codex' || canonical === 'antigravity') return undefined;
+  if (canonical === 'codex' || canonical === 'antigravity' || canonical === 'antigravity-app') return undefined;
   if (canonical === 'claude-code') {
     return `${resolveAgentSessionId(mailboxId, undefined, hostAgent)}_r${now}`;
   }
@@ -280,6 +286,9 @@ export async function deliverAgentHostWakeTarget(
     now?: number;
     stdioSpawner?: StdioProcessSpawner;
     agySettingsPath?: string;
+    antigravitySocketPath?: string;
+    antigravityBridgeTimeoutMs?: number;
+    geminiDir?: string;
   } = {},
 ): Promise<{ pointer: string; stdout: string; stderr?: string; rotated?: boolean }> {
   const now = options.now ?? Date.now();
@@ -304,9 +313,14 @@ export async function deliverAgentHostWakeTarget(
           target.sessionStartedAt !== undefined
         ? 'fixed'
         : (target.conversationMode ?? 'fixed');
-    const effectiveSessionId = shouldRotate
+    const rawEffectiveSessionId = shouldRotate
       ? rotatedSessionId(target.hostAgent, mailboxId, now)
       : target.sessionId;
+    const legacyFakeAntigravitySession =
+      canonicalHost === 'antigravity-app' &&
+      rawEffectiveSessionId !== undefined &&
+      rawEffectiveSessionId === mailboxId;
+    const effectiveSessionId = legacyFakeAntigravitySession ? undefined : rawEffectiveSessionId;
     const invocation = buildAgentHostInvocation({
       agent: target.hostAgent,
       conversationMode: effectiveMode,
@@ -321,7 +335,7 @@ export async function deliverAgentHostWakeTarget(
     const mayTrustWorkspace = options.agySettingsPath !== undefined || runner === runCommand;
     if (
       mayTrustWorkspace &&
-      (canonicalHost === 'antigravity' || canonicalHost === 'antigravity-app') &&
+      canonicalHost === 'antigravity' &&
       target.workspacePath
     ) {
       trustAntigravityWorkspace(target.workspacePath, options.agySettingsPath);
@@ -339,22 +353,32 @@ export async function deliverAgentHostWakeTarget(
       throw new Error(`Cannot rotate session while delivery lease ${fence.leaseId} is outstanding`);
     }
     deliveryBegun = true;
-    const resumeThread = effectiveMode === 'fixed' || (effectiveMode === 'wave' && Boolean(effectiveSessionId));
-    const allowActiveWriterFallback = canonicalHost === 'codex' && resumeThread && !hasOutstandingLease;
-    const canFallbackOnActiveWriter = (): boolean => {
+    const resumeConversation =
+      effectiveMode === 'fixed'
+        ? Boolean(effectiveSessionId)
+        : effectiveMode === 'wave' && Boolean(effectiveSessionId);
+    const allowActiveWriterFallback = canonicalHost === 'codex' && resumeConversation && !hasOutstandingLease;
+    const allowAntigravityNotFoundFallback =
+      canonicalHost === 'antigravity-app' &&
+      resumeConversation &&
+      !hasOutstandingLease &&
+      (effectiveMode === 'wave' || effectiveSessionId !== target.configuredSessionId);
+    const canSafelyFallbackRotation = (): boolean => {
       const latestTarget = store.getWakeTarget(mailboxId);
       if (!latestTarget || (latestTarget.bindingRevision ?? 0) !== expectedRevision) return false;
       return !store.check({ mailboxId, peek: true }).deliveryId;
     };
-    const threadName = !resumeThread || allowActiveWriterFallback
-      ? buildCodexThreadName(mailboxId, effectiveMode, preview, {
-          now,
-          rotates:
-            target.rotateAfterWaves !== undefined ||
-            target.rotateAfterMs !== undefined ||
-            allowActiveWriterFallback,
-        })
-      : undefined;
+    const conversationTitle =
+      !resumeConversation || allowActiveWriterFallback || allowAntigravityNotFoundFallback
+        ? buildAgentHostConversationTitle(mailboxId, effectiveMode, preview, {
+            now,
+            rotates:
+              target.rotateAfterWaves !== undefined ||
+              target.rotateAfterMs !== undefined ||
+              allowActiveWriterFallback ||
+              allowAntigravityNotFoundFallback,
+          })
+        : undefined;
     const codexOutput =
       canonicalHost === 'codex'
         ? await runCodexAppServerTurn({
@@ -362,29 +386,52 @@ export async function deliverAgentHostWakeTarget(
             cwd: target.workspacePath,
             mode: effectiveMode,
             sessionId: effectiveSessionId,
-            threadName,
+            threadName: conversationTitle,
             promptText: pointer,
             agentProfile: target.agentProfile,
             signal: options.signal,
             stdioSpawner: options.stdioSpawner,
-            fallbackOnActiveWriter: allowActiveWriterFallback ? canFallbackOnActiveWriter : false,
+            fallbackOnActiveWriter: allowActiveWriterFallback ? canSafelyFallbackRotation : false,
+          })
+        : undefined;
+    const antigravityOutput =
+      canonicalHost === 'antigravity-app'
+        ? await runAntigravityAppTurn({
+            mode: effectiveMode,
+            sessionId: effectiveSessionId,
+            allowNotFoundFallback: allowAntigravityNotFoundFallback ? canSafelyFallbackRotation : false,
+            workspacePath: target.workspacePath,
+            title: conversationTitle,
+            model: target.agentProfile,
+            promptText: pointer,
+            socketPath: options.antigravitySocketPath,
+            geminiDir: options.geminiDir,
+            timeoutMs: options.antigravityBridgeTimeoutMs,
+            signal: options.signal,
           })
         : undefined;
     const output =
       codexOutput ??
+      antigravityOutput ??
       (await checkedCommand(runner, {
         ...invocation,
         cwd: target.workspacePath,
         signal: options.signal,
       }));
-    const rotatedByActiveWriter = Boolean(codexOutput?.rotatedFromThreadId);
-    const rotatedSession = shouldRotate || rotatedByActiveWriter;
+    const rotatedByFallback = Boolean(codexOutput?.rotatedFromThreadId || antigravityOutput?.rotatedFromId);
+    const rotatedSession = shouldRotate || rotatedByFallback || legacyFakeAntigravitySession;
+    const continuationMode: ActiveConversationMode =
+      canonicalHost === 'antigravity-app' && target.conversationMode === 'fixed'
+        ? 'fixed'
+        : rotatedByFallback
+          ? 'wave'
+          : effectiveMode;
     const continuation = resolveAgentHostContinuation(
       target.hostAgent,
       mailboxId,
-      rotatedByActiveWriter ? undefined : effectiveSessionId,
+      rotatedByFallback ? undefined : effectiveSessionId,
       output.stdout,
-      rotatedByActiveWriter ? 'wave' : effectiveMode,
+      continuationMode,
     );
     const sessionStartedAt = continuation.sessionId
       ? (rotatedSession || !target.sessionId || continuation.sessionId !== target.sessionId
@@ -459,12 +506,23 @@ export function createAgentHostWakeupDriver(
     commandRunner?: CommandRunner;
     stdioSpawner?: StdioProcessSpawner;
     agySettingsPath?: string;
+    antigravitySocketPath?: string | (() => string | undefined);
+    antigravityBridgeTimeoutMs?: number;
+    geminiDir?: string | (() => string | undefined);
   } = {},
 ): WakeupDriver {
   return {
     name: 'agent-host',
     async deliver({ store, mailboxId, now, signal }) {
       try {
+        const antigravitySocketPath =
+          typeof options.antigravitySocketPath === 'function'
+            ? options.antigravitySocketPath()
+            : options.antigravitySocketPath;
+        const geminiDir =
+          typeof options.geminiDir === 'function'
+            ? options.geminiDir()
+            : options.geminiDir;
         const delivered = await deliverAgentHostWakeTarget(
           store,
           options.commandRunner ?? runCommand,
@@ -474,6 +532,9 @@ export function createAgentHostWakeupDriver(
             signal,
             stdioSpawner: options.stdioSpawner,
             agySettingsPath: options.agySettingsPath,
+            antigravitySocketPath,
+            antigravityBridgeTimeoutMs: options.antigravityBridgeTimeoutMs,
+            geminiDir,
           },
         );
         return {
