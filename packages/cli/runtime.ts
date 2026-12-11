@@ -174,6 +174,14 @@ function parseControlArgv(body: string): string[] {
   return argv;
 }
 
+function parseNumberedStreamSlot(slotStreamKey: string): { baseStream: string; slotIndex: number } | undefined {
+  const match = /^(.+):([1-9]\d*)$/.exec(slotStreamKey);
+  if (!match) return undefined;
+  const slotIndex = Number(match[2]);
+  if (!Number.isSafeInteger(slotIndex)) return undefined;
+  return { baseStream: match[1], slotIndex };
+}
+
 export function defaultStateDir(): string {
   return resolve(process.env.DEALER_STATE_DIR ?? join(homedir(), '.dealer'));
 }
@@ -889,7 +897,7 @@ export class DealerNodeRuntime {
       const patchPath = resolve(userPatchPath ?? join(this.stateDir, 'projects', `${manifest.projectId}.patch.json`));
       const userPatch: Record<string, any> | undefined = existsSync(patchPath) ? readPatch(patchPath) : undefined;
       const bindings = userPatch?.topicBindings === undefined ? {} : userPatch.topicBindings;
-      validateTopicBindings(bindings, this.config.executors, this.registry);
+      validateTopicBindings(bindings, this.config.executors, this.registry, this.config.executorConfig);
       for (const [kind, binding] of Object.entries(bindings)) {
         for (const [otherId, other] of this.loadedProjects) {
           const previous = other.userPatch?.topicBindings?.[kind];
@@ -1102,30 +1110,54 @@ export class DealerNodeRuntime {
     return { address, baseStream, match: undefined };
   }
 
-  /**
-   * The composition root owns topic-binding precedence, so only it may decide whether an
-   * uninitialized numbered slot actually inherits its base stream's binding. An explicit slot
-   * binding (any executor, including one that never persists a wake target) suppresses
-   * inheritance; otherwise the slot must resolve through `resolveTopicBindingMatch` to the same
-   * effective base binding that owns `baseMailboxId`. A missing wake target is never evidence.
-   */
-  private slotInheritsBaseWakeTarget(mailboxId: string, baseMailboxId: string): boolean {
-    if (!mailboxId.startsWith('stream:')) return false;
-    const slotStreamKey = mailboxId.slice('stream:'.length);
-    const baseStream = baseStreamKeyOf(slotStreamKey);
-    if (!baseStream || baseMailboxId !== `stream:${baseStream}`) return false;
+  private collectTopicBindings(): [string, TopicBindingConfig][] {
     const bindings: [string, TopicBindingConfig][] = [];
     for (const project of this.loadedProjects.values()) {
       for (const entry of Object.entries(project.userPatch?.topicBindings ?? {})) bindings.push(entry);
     }
     for (const entry of Object.entries(this.config.topicBindings ?? {})) bindings.push(entry);
-    for (const [key, binding] of bindings) {
-      if (
-        binding.mailboxId === mailboxId ||
-        binding.streamKey === slotStreamKey ||
-        resolveTopicAddress(key).streamKey === slotStreamKey
-      ) {
-        return false;
+    return bindings;
+  }
+
+  private isSlotExplicitlyBound(
+    mailboxId: string,
+    slotStreamKey: string,
+    bindings: readonly [string, TopicBindingConfig][] = this.collectTopicBindings(),
+  ): boolean {
+    return bindings.some(([key, binding]) =>
+      binding.mailboxId === mailboxId ||
+      binding.streamKey === slotStreamKey ||
+      resolveTopicAddress(key).streamKey === slotStreamKey,
+    );
+  }
+
+  /**
+   * The composition root owns topic-binding precedence, so only it may decide whether an
+   * uninitialized numbered slot actually inherits its base stream's binding. An explicit slot
+   * binding (any executor, including one that never persists a wake target) suppresses
+   * inheritance; otherwise the slot must belong to a pooled `maxConcurrency` wave binding or
+   * resolve through `resolveTopicBindingMatch` to the same effective base binding that owns
+   * `baseMailboxId`. A missing wake target is never evidence.
+   */
+  private slotInheritsBaseWakeTarget(mailboxId: string, baseMailboxId: string): boolean {
+    if (!mailboxId.startsWith('stream:')) return false;
+    const slotStreamKey = mailboxId.slice('stream:'.length);
+    const parsed = parseNumberedStreamSlot(slotStreamKey);
+    if (!parsed || baseMailboxId !== `stream:${parsed.baseStream}`) return false;
+    const { baseStream, slotIndex } = parsed;
+    const bindings = this.collectTopicBindings();
+    if (this.isSlotExplicitlyBound(mailboxId, slotStreamKey, bindings)) return false;
+    const seenKeys = new Set<string>();
+    for (const [key] of bindings) {
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const effective = this.resolveTopicBinding(key)?.binding;
+      if (!effective || effective.maxConcurrency === undefined || slotIndex < 2 || slotIndex > effective.maxConcurrency) {
+        continue;
+      }
+      const addressing = this.registry.toMailboxBinding(effective, this.config.executorConfig);
+      if (addressing.mode === 'wave' && resolveBoundMailboxId(key, addressing) === baseMailboxId) {
+        return true;
       }
     }
     const topics = new Set<string>();
@@ -1279,6 +1311,27 @@ export class DealerNodeRuntime {
     const explicitGeminiDir = options.geminiDir !== undefined ? resolve(options.geminiDir) : undefined;
     const effectiveGeminiDir = explicitGeminiDir ?? this.resolveAntigravityGeminiDir();
     const effectiveSocketPath = this.resolveAntigravitySocketPath();
+    const executorConfig: Record<string, Record<string, unknown>> = {
+      ...preset.executorConfig,
+      ...(host === 'antigravity-app' && mode !== 'inbox-only' && explicitGeminiDir !== undefined
+        ? { 'antigravity-app': { ...preset.executorConfig['antigravity-app'], geminiDir: explicitGeminiDir } }
+        : {}),
+    };
+    const defaultExecutor = options.setDefault ? preset.defaultExecutor : this.config.defaultExecutor;
+    const nextConfig: RuntimeConfig = {
+      ...structuredClone(this.config),
+      executors: [...new Set([...this.config.executors, preset.binding.executor, defaultExecutor])],
+      topicBindings: { ...this.config.topicBindings, [preset.topic]: preset.binding },
+      executorConfig: {
+        ...structuredClone(this.config.executorConfig),
+        ...Object.fromEntries(
+          Object.entries(executorConfig).map(([name, config]) => [name, { ...this.config.executorConfig[name], ...config }]),
+        ),
+      },
+      defaultExecutor,
+      ...(preset.larkNotify ? { larkNotify: preset.larkNotify } : {}),
+    };
+    validateConfig(nextConfig, { executorOverrides: this.options.executorOverrides, registry: this.registry });
     const sidecar =
       host === 'antigravity-app' && mode !== 'inbox-only'
         ? installAntigravityAppSidecar({
@@ -1287,22 +1340,9 @@ export class DealerNodeRuntime {
             socketPath: effectiveSocketPath,
           })
         : undefined;
-    const executorConfig: Record<string, Record<string, unknown>> = {
-      ...preset.executorConfig,
-      ...(host === 'antigravity-app' && mode !== 'inbox-only' && explicitGeminiDir !== undefined
-        ? { 'antigravity-app': { ...preset.executorConfig['antigravity-app'], geminiDir: explicitGeminiDir } }
-        : {}),
-    };
-    const defaultExecutor = options.setDefault ? preset.defaultExecutor : this.config.defaultExecutor;
-    this.config.executors = [...new Set([...this.config.executors, preset.binding.executor, defaultExecutor])];
-    this.config.topicBindings = { ...this.config.topicBindings, [preset.topic]: preset.binding };
-    for (const [name, config] of Object.entries(executorConfig)) {
-      this.config.executorConfig[name] = { ...this.config.executorConfig[name], ...config };
-    }
-    this.config.defaultExecutor = defaultExecutor;
-    if (preset.larkNotify) {
-      this.config.larkNotify = preset.larkNotify;
-      if (this.started) await this.activateLarkNotifier();
+    this.config = nextConfig;
+    if (preset.larkNotify && this.started) {
+      await this.activateLarkNotifier();
     }
     for (const name of this.config.executors) this.registerConfiguredExecutor?.(name);
     this.refreshTopicBindings();
@@ -1320,10 +1360,8 @@ export class DealerNodeRuntime {
   }
 
   private refreshTopicBindings(): void {
-    const kinds = new Set(Object.keys(this.config.topicBindings ?? {}));
-    for (const project of this.loadedProjects.values()) {
-      for (const kind of Object.keys(project.userPatch?.topicBindings ?? {})) kinds.add(kind);
-    }
+    const bindings = this.collectTopicBindings();
+    const kinds = new Set(bindings.map(([kind]) => kind));
     const wakeTargets = this.mailbox.listWakeTargets();
     const syncBinding = (
       kind: string,
@@ -1348,15 +1386,35 @@ export class DealerNodeRuntime {
     for (const kind of kinds) {
       const resolved = this.resolveTopicBinding(kind)!;
       const baseMailboxId = syncBinding(kind, resolved);
-      if (kind === DEFAULT_TOPIC_BINDING_KEY || resolved.binding.mailboxId !== undefined || !baseMailboxId?.startsWith('stream:')) continue;
-      const { topic } = resolveTopicAddress(kind);
+      if (!baseMailboxId?.startsWith('stream:')) continue;
+      if (kind !== DEFAULT_TOPIC_BINDING_KEY && resolved.binding.mailboxId === undefined) {
+        const { topic } = resolveTopicAddress(kind);
+        for (const target of wakeTargets) {
+          if (baseStreamKeyOf(target.mailboxId) !== baseMailboxId) continue;
+          const slotStreamKey = target.mailboxId.slice('stream:'.length);
+          const slotKind = `${topic}:${slotStreamKey}`;
+          if (kinds.has(slotKind) || this.isSlotExplicitlyBound(target.mailboxId, slotStreamKey, bindings)) continue;
+          const slot = this.resolveTopicBinding(topic, slotStreamKey);
+          if (slot) syncBinding(slotKind, slot, target.mailboxId);
+        }
+        continue;
+      }
+      if ((resolved.binding.maxConcurrency ?? 1) <= 1) continue;
+      const addressing = this.registry.toMailboxBinding(resolved.binding, this.config.executorConfig);
+      if (addressing.mode !== 'wave') continue;
       for (const target of wakeTargets) {
         if (baseStreamKeyOf(target.mailboxId) !== baseMailboxId) continue;
-        const slotStreamKey = target.mailboxId.slice('stream:'.length);
-        const slotKind = `${topic}:${slotStreamKey}`;
-        if (kinds.has(slotKind)) continue;
-        const slot = this.resolveTopicBinding(topic, slotStreamKey);
-        if (slot) syncBinding(slotKind, slot, target.mailboxId);
+        if (!this.slotInheritsBaseWakeTarget(target.mailboxId, baseMailboxId)) continue;
+        this.registry.executor(resolved.binding.executor)?.syncTopicWakeTarget?.({
+          kind,
+          mailboxId: target.mailboxId,
+          binding: resolved.binding,
+          projectRoot: resolved.projectRoot,
+          executorConfig: this.config.executorConfig[resolved.binding.executor],
+          store: this.mailbox,
+          wave: this.config.wave,
+          addressing,
+        });
       }
     }
   }
