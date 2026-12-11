@@ -1220,10 +1220,13 @@ test('bridge server dispatches half-closed requests at most once, rejects invali
 });
 
 test('executorConfig defaults survive refreshTopicBindings/restart and persisted --gemini-dir routes live + restarted deliveries', async t => {
-  const root = tempDir(t, 'dealer-agy-persist-');
-  const stateDir = join(root, 'state');
-  const customGemini = join(root, 'custom-gemini');
-  const workspaceDir = join(root, 'repo');
+  // Keep derived AF_UNIX socket path strictly below macOS (104B) and Linux (108B) sun_path limits.
+  const shortTmpBase = existsSync('/tmp') ? '/tmp' : tmpdir();
+  const root = mkdtempSync(join(shortTmpBase, 'dg-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, 's');
+  const customGemini = join(root, 'g');
+  const workspaceDir = join(root, 'r');
   mkdirSync(workspaceDir, { recursive: true });
   mkdirSync(join(customGemini, 'config', 'projects'), { recursive: true });
   writeFileSync(
@@ -1236,6 +1239,7 @@ test('executorConfig defaults survive refreshTopicBindings/restart and persisted
 
   // Start bridge server on the customGemini default socket path (no socket override needed).
   const expectedSocket = resolveAntigravityBridgeSocketPath({ geminiDir: customGemini });
+  assert.ok(Buffer.byteLength(expectedSocket, 'utf8') < 103, `AF_UNIX socket path too long: ${expectedSocket}`);
   let createdCount = 0;
   let getCount = 0;
   const bridge = await startAntigravityAppBridgeServer({
