@@ -689,8 +689,11 @@ mailboxes and includes updated queue counts.
 
 A driver persists `beginWakeDelivery` before an external boundary and settles only observed
 sequences. Confirmed delivery may atomically pin its session mailbox and delivered thread routes;
-mail arriving during delivery remains pending. Proven command non-starts and Orca send receipts
-with `accepted: false` back off. Unknown outcomes remain fenced across mail arrivals, forced
+mail arriving during delivery remains pending. Proven command non-starts, Orca send receipts
+with `accepted: false`, and Orca top-level `ok: false` RPC errors carrying authoritative
+`error.data.effectsApplied === false` back off as pre-effect refusals; `ok: false` errors
+without `effectsApplied: false` (including mid-write races or older hosts) remain fenced
+under `deliveryInDoubt`. Unknown outcomes remain fenced across mail arrivals, forced
 flushes and restarts. An Orca pointer fence records the queued batch and binding that authorized
 the send. A fresh claim or acknowledgement can clear it when the lease includes a recorded item
 and the binding revision still matches. The same transaction pins any delivered session and its
