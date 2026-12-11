@@ -1136,4 +1136,41 @@ test('9. pooled route preparation failure rejects before any earlier group in th
   );
   assert.equal(store.list({ mailboxId: 'stream:first' }).items.length, 0);
   assert.equal(store.list({ mailboxId: 'stream:pooled-bad' }).items.length, 0);
+
+  // 9c. Workspace rebinding on a pooled slot preserves undefined deletion markers (clears obsolete terminalHandle, paneKey, sessionId)
+  const wsOld = join(root, 'ws-old');
+  const wsNew = join(root, 'ws-new');
+  mkdirSync(wsOld, { recursive: true });
+  mkdirSync(wsNew, { recursive: true });
+  store.upsertWakeTarget('stream:rebind-pool', {
+    driver: 'orca-terminal',
+    driverConfig: {
+      workspacePath: wsOld,
+      terminalHandle: 'term-old',
+      paneKey: 'term-old:root',
+      sessionId: 'sess-old',
+    },
+  });
+  const rebindExecutor = createOrcaExecutorPlugin({
+    store,
+    resolveTopicBinding: () => ({
+      executor: 'orca',
+      mode: 'wave',
+      mailboxId: 'stream:rebind-pool',
+      workspacePath: wsNew,
+      agent: 'codex',
+      maxConcurrency: 3,
+    }),
+  });
+  const rebound = await rebindExecutor.execute(
+    [makeEnvelope('rebind-msg', { semantic: { type: 'message', threadId: 't-rebind' } })],
+    makeContext(),
+    {},
+  );
+  assert.equal(rebound.mailboxId, 'stream:rebind-pool');
+  const reboundTarget = store.getWakeTarget('stream:rebind-pool');
+  assert.equal(reboundTarget?.driverConfig?.workspacePath, wsNew);
+  assert.equal(reboundTarget?.driverConfig?.terminalHandle, undefined, 'workspace rebind must clear obsolete terminalHandle');
+  assert.equal(reboundTarget?.driverConfig?.paneKey, undefined, 'workspace rebind must clear obsolete paneKey');
+  assert.equal(reboundTarget?.driverConfig?.sessionId, undefined, 'workspace rebind must clear obsolete sessionId');
 });

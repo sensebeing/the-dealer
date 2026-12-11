@@ -28,13 +28,13 @@ import {
 } from '../plugins-agent-host/hosts.ts';
 import {
   hasPinnedOrcaTarget,
+  readOrcaDriverConfig,
   resolveOrcaManagedAutoCreateWorkspace,
   resolveOrcaWaveRotateAfterWaves,
   createOrcaTerminalWakeupDriver,
   deliverSpawnedOrcaTerminalWakeup,
   launchFencedOrcaWorkspaceTerminal,
   orcaSessionMailboxIdFor,
-  serializeOrcaDriverConfig,
 } from './wakeup.ts';
 import { checkedCommand, runCommand } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
@@ -755,7 +755,7 @@ async function prepareOrcaWaveBatch(
       hasTopicBinding: preparedConfig.hasTopicBinding,
       authoritativeConfig: false,
     });
-    const driverConfig = serializeOrcaDriverConfig({
+    const driverConfig = {
       ...identityPatch.driverConfig,
       orcaCommand: command,
       ...(preparedConfig.repoRoot ? { repoRoot: preparedConfig.repoRoot } : {}),
@@ -763,7 +763,8 @@ async function prepareOrcaWaveBatch(
       ...(preparedConfig.runId ? { runId: preparedConfig.runId } : {}),
       ...(preparedConfig.cwd ? { workspacePath: preparedConfig.cwd } : {}),
       workspaceComment,
-    });
+    };
+    readOrcaDriverConfig({ driverConfig });
     return {
       ...identityPatch,
       coalesceMs: preparedConfig.coalesceMs,
