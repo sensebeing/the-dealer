@@ -16,6 +16,7 @@ import type { MailboxStore, MailboxTopicBinding, WakeTargetState, WakeupRedriveS
 import { checkedCommand, singleLine, runCommand } from '../subprocess/index.ts';
 import type { CommandRequest, CommandRunner, StdioProcessSpawner } from '../subprocess/index.ts';
 import { runCodexAppServerTurn } from './codex-app-server.ts';
+import { runAntigravityAppTurn } from './antigravity-app.ts';
 import {
   prepareInboxDeliveries,
   executeDeliveryGroups,
@@ -27,16 +28,18 @@ import {
   rethrowBeforeCommandStart,
 } from '../plugins-executor/index.ts';
 import {
-  buildCodexThreadName,
+  buildAgentHostConversationTitle,
   deliverAgentHostWakeTarget,
   readAgentHostDriverConfig,
   serializeAgentHostDriverConfig,
 } from './wakeup.ts';
 
 export interface AgentHostTopicBinding extends MailboxTopicBinding {
+  executor?: string;
   agent?: SupportedAgentHost;
   workspacePath?: string;
   repoRoot?: string;
+  interactiveCommand?: string;
   agentProfile?: string;
   targetBot?: string;
   sessionId?: string;
@@ -62,6 +65,9 @@ export interface AgentOptions {
   cwd?: string;
   commandRunner?: CommandRunner;
   stdioSpawner?: StdioProcessSpawner;
+  antigravitySocketPath?: string;
+  antigravityBridgeTimeoutMs?: number;
+  geminiDir?: string;
 }
 
 export function createAgentPtyExecutorPlugin(options: AgentOptions = {}): ExecutorPlugin {
@@ -196,6 +202,71 @@ function buildAgentHostWakeTargetPatch(
   };
 }
 
+/**
+ * Sync an existing stream wake target when a named `agent-host` topic binding changes
+ * (for example after `apply-preset` updates rotation thresholds, workspacePath, or switches host).
+ * Only touches stream bindings (`wave` / `fixed`) whose resolved mailbox matches `mailboxId`.
+ */
+export function syncAgentHostTopicWakeTarget(ctx: {
+  kind: string;
+  mailboxId: string;
+  binding: AgentHostTopicBinding;
+  projectRoot?: string;
+  store: MailboxStore;
+  addressing?: MailboxTopicBinding;
+  hostAgent?: SupportedAgentHost;
+}): void {
+  const { binding, mailboxId, projectRoot, store } = ctx;
+  const effectiveMode = ctx.addressing?.mode ?? normalizeConversationModeInput(binding) ?? 'spawn';
+  if (effectiveMode !== 'wave' && effectiveMode !== 'fixed') return;
+  if (binding.mailboxId === undefined && binding.streamKey === undefined && effectiveMode !== 'wave') return;
+  const resolvedMailboxId = resolveBoundMailboxId(
+    ctx.kind,
+    ctx.addressing ?? {
+      ...(binding.mailboxId !== undefined ? { mailboxId: binding.mailboxId } : {}),
+      ...(binding.streamKey !== undefined ? { streamKey: binding.streamKey } : {}),
+      mode: effectiveMode,
+    },
+  );
+  if (resolvedMailboxId !== mailboxId) return;
+  const current = store.getWakeTarget(mailboxId);
+  if (!current) return;
+  const rawHost = ctx.hostAgent ?? binding.agent ?? binding.executor;
+  if (!rawHost) return;
+  let hostAgent: SupportedAgentHost;
+  try {
+    hostAgent = parseAgentHost(rawHost);
+  } catch {
+    return;
+  }
+  const workspacePath = binding.workspacePath ?? projectRoot;
+  const configuredSessionId = binding.sessionId?.trim() ? binding.sessionId : undefined;
+  const rotateAfterMs = optionalPositiveInteger(binding.rotateAfterMs, 'rotateAfterMs');
+  const rotateAfterWaves = optionalPositiveInteger(binding.rotateAfterWaves, 'rotateAfterWaves');
+  const patch = buildAgentHostWakeTargetPatch(current, {
+    hostAgent,
+    conversationMode: effectiveMode,
+    configuredSessionId,
+    workspacePath,
+    interactiveCommand: binding.interactiveCommand,
+    agentProfile: binding.agentProfile,
+    targetBot: binding.targetBot,
+    rotateAfterMs,
+    wakeupPrefix: binding.wakeupPrefix,
+    coalesceMs: binding.coalesceMs,
+    rotateAfterWaves,
+  });
+  const driverConfig: Record<string, unknown> = { ...(patch.driverConfig ?? {}) };
+  if (workspacePath === undefined) driverConfig.workspacePath = undefined;
+  if (binding.agentProfile === undefined) driverConfig.agentProfile = undefined;
+  if (rotateAfterMs === undefined) driverConfig.rotateAfterMs = undefined;
+  store.upsertWakeTarget(mailboxId, {
+    ...patch,
+    driverConfig,
+    rotateAfterWaves,
+  });
+}
+
 function prepareAgentDelivery(
   envelope: MessageEnvelope,
   promptBatch: readonly MessageEnvelope[],
@@ -295,7 +366,7 @@ function prepareAgentDelivery(
     cwd,
     request: { ...invocation, cwd },
     buildWakeTargetPatch: lockedCurrent => buildAgentHostWakeTargetPatch(lockedCurrent, desiredWakeTarget),
-    ...(canonicalHost === 'antigravity' || canonicalHost === 'antigravity-app' ? { trustWorkspace: cwd } : {}),
+    ...(canonicalHost === 'antigravity' ? { trustWorkspace: cwd } : {}),
   };
 }
 
@@ -346,22 +417,36 @@ function createAgentExecutorPlugin(
           if (delivery.type !== 'host') throw beforeExternalEffect(new Error('Inbox delivery requires a mailbox store'));
           trustWorkspace(delivery);
           const stdioSpawner = options.stdioSpawner ?? config.stdioSpawner;
-          const threadName = delivery.mode === 'spawn' && envelopes[0]?.subject?.trim()
-            ? buildCodexThreadName(delivery.mailboxId, 'spawn', { items: [{ envelope: envelopes[0] }] })
+          const canonicalHost = normalizeAgentHost(delivery.host);
+          const conversationTitle = delivery.mode === 'spawn' && envelopes[0]?.subject?.trim()
+            ? buildAgentHostConversationTitle(delivery.mailboxId, 'spawn', { items: [{ envelope: envelopes[0] }] })
             : undefined;
-          const output = normalizeAgentHost(delivery.host) === 'codex'
+          const output = canonicalHost === 'codex'
             ? await runCodexAppServerTurn({
                 command: delivery.command ?? delivery.request.command,
                 cwd: delivery.cwd,
                 mode: delivery.mode,
                 sessionId: delivery.sessionId,
-                threadName,
+                threadName: conversationTitle,
                 promptText: delivery.promptText,
                 agentProfile: delivery.agentProfile,
                 signal: context.signal,
                 stdioSpawner,
               }).catch(rethrowBeforeCommandStart)
-            : await checkedCommand(runner, { ...delivery.request, signal: context.signal }).catch(rethrowBeforeCommandStart);
+            : canonicalHost === 'antigravity-app'
+              ? await runAntigravityAppTurn({
+                  mode: delivery.mode,
+                  sessionId: delivery.sessionId,
+                  workspacePath: delivery.cwd,
+                  title: conversationTitle,
+                  model: delivery.agentProfile,
+                  promptText: delivery.promptText,
+                  socketPath: options.antigravitySocketPath ?? config.antigravitySocketPath,
+                  geminiDir: options.geminiDir ?? config.geminiDir,
+                  timeoutMs: options.antigravityBridgeTimeoutMs ?? config.antigravityBridgeTimeoutMs,
+                  signal: context.signal,
+                }).catch(rethrowBeforeCommandStart)
+              : await checkedCommand(runner, { ...delivery.request, signal: context.signal }).catch(rethrowBeforeCommandStart);
           return { executor: name, executionId: randomUUID(), ...commandOutput(output) };
         }
 
@@ -425,6 +510,9 @@ function createAgentExecutorPlugin(
                 signal: context.signal,
                 stdioSpawner,
                 agySettingsPath,
+                antigravitySocketPath: options.antigravitySocketPath ?? config.antigravitySocketPath,
+                antigravityBridgeTimeoutMs: options.antigravityBridgeTimeoutMs ?? config.antigravityBridgeTimeoutMs,
+                geminiDir: options.geminiDir ?? config.geminiDir,
               });
               woke = true;
               return { ...receipt, woke, ...commandOutput(response) };

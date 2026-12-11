@@ -17,6 +17,7 @@ import {
   resolveAgentHostSessionLink,
   resolveAgentSessionId,
   runCodexAppServerTurn,
+  startAntigravityAppBridgeServer,
 } from '../packages/plugins-agent-host/index.ts';
 import { WakeupRedriveService, createInboxExecutorPlugin } from '../packages/index.ts';
 import test from 'node:test';
@@ -1434,11 +1435,32 @@ test('new host executor factories use host invocation mode', async t => {
   assert.equal(fakeCodex.sessions.at(-1)!.request.command, 'codex');
   assert.deepEqual(fakeCodex.sessions.at(-1)!.request.args, ['app-server', '--stdio']);
   assert.equal(fakeCodex.sessions.at(-1)!.threadMethod, 'thread/start');
+  const agyRoot = directory(t);
+  const agySocket = join(agyRoot, 'bridge.sock');
+  const agyRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const agyBridge = await startAntigravityAppBridgeServer({
+    socketPath: agySocket,
+    geminiDir: join(agyRoot, 'gemini'),
+    lsAddress: '127.0.0.1:49999',
+    csrfToken: 'test-csrf',
+    fetchImpl: async (input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      agyRequests.push({ url: String(input), body });
+      return new Response(
+        JSON.stringify({ conversation: { id: 'agy-conv-spawn-1', state: { runState: 'RUN_STATE_RUNNING' } } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  t.after(() => agyBridge.close());
+  await createAntigravityAppExecutorPlugin({ antigravitySocketPath: agySocket }).execute([message()], context, {});
+  assert.equal(agyRequests.length, 1);
+  assert.match(agyRequests[0].url, /ConversationService\/CreateConversation$/);
+  assert.deepEqual(agyRequests[0].body.tags, ['dealer']);
   const cases = [
     [createAntigravityCliExecutorPlugin, 'agy', ['run', '--dangerously-skip-permissions']],
     [createClaudeAppExecutorPlugin, 'claude-app', ['send', '--session-mode', 'spawn']],
     [createChatgptAppExecutorPlugin, 'dot', ['send', '--session-mode', 'spawn']],
-    [createAntigravityAppExecutorPlugin, 'antigravity-app', ['send', '--session-mode', 'spawn']],
   ] as const;
   for (const [factory, command, prefix] of cases) {
     const calls: CommandRequest[] = [];

@@ -96,6 +96,8 @@ const stringFlags = [
   'checkout-dir',
   'home-dir',
   'gemini-dir',
+  'rotate-after-waves',
+  'rotate-after-ms',
 ] as const;
 
 const QUEUE_USAGE = 'dealer queue <status|unfence> [--mailbox <id>] [--all] [--json]';
@@ -1431,6 +1433,9 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     }
     if (group === 'setup' && ['binding-preset', 'apply-preset'].includes(action)) {
       v.root = resolve(String(v.root ?? process.cwd()));
+      if (v['gemini-dir'] !== undefined) {
+        v['gemini-dir'] = resolve(String(v['gemini-dir']));
+      }
     }
     if (group === 'network' && action === 'mount' && target && !target.startsWith('dealer-net:')) {
       v.root = resolve(String(v.root ?? process.cwd()));
@@ -1480,14 +1485,18 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     if (group === 'setup' && action !== 'apply-preset') {
       let result: unknown;
       if (action === 'probe') {
-        result = probeDealerSetup({ stateDir, cwd: v.root });
+        result = probeDealerSetup({ stateDir, cwd: v.root, geminiDir: v['gemini-dir'] });
       } else if (action === 'binding-preset') {
+        const rotateAfterWaves = positiveInteger(v['rotate-after-waves'], '--rotate-after-waves');
+        const rotateAfterMs = positiveInteger(v['rotate-after-ms'], '--rotate-after-ms');
         const presetOptions = {
           host: required(v.host, '--host') as SupportedAgentHost,
           mode: v.mode as AgentConversationMode | undefined,
           topic: v.topic, projectId: v.project, workspacePath: v['workspace-path'],
           agent: v.agent as Parameters<typeof resolveAgentBindingPreset>[0]['agent'], agentProfile: v['agent-profile'],
           targetBot: v['target-bot'], sessionId: v['session-id'], notifyLark: v['notify-lark'], cwd: v.root,
+          ...(rotateAfterWaves !== undefined ? { rotateAfterWaves } : {}),
+          ...(rotateAfterMs !== undefined ? { rotateAfterMs } : {}),
         };
         result = options.runtime ? options.runtime.previewAgentPreset(presetOptions)
           : resolveAgentBindingPreset(presetOptions, { ...readAgentPresetContext(stateDir), cwd: v.root });
@@ -1661,6 +1670,8 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     let result: unknown;
     const network = v.network as string | undefined;
     if (group === 'setup' && action === 'apply-preset') {
+      const rotateAfterWaves = positiveInteger(v['rotate-after-waves'], '--rotate-after-waves');
+      const rotateAfterMs = positiveInteger(v['rotate-after-ms'], '--rotate-after-ms');
       result = await runtime.applyAgentPreset({
         host: required(v.host, '--host') as SupportedAgentHost,
         mode: v.mode as AgentConversationMode | undefined,
@@ -1668,6 +1679,9 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         agent: v.agent as Parameters<typeof resolveAgentBindingPreset>[0]['agent'], agentProfile: v['agent-profile'],
         targetBot: v['target-bot'], sessionId: v['session-id'],
         notifyLark: v['notify-lark'], setDefault: v['set-default'], cwd: v.root,
+        geminiDir: v['gemini-dir'],
+        ...(rotateAfterWaves !== undefined ? { rotateAfterWaves } : {}),
+        ...(rotateAfterMs !== undefined ? { rotateAfterMs } : {}),
       });
     } else if (group === 'ask' || group === 'reply' || group === 'settle') {
       result = await runSessionCommand(runtime, group, action, v, caller);

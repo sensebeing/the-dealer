@@ -206,6 +206,7 @@ or `dealer gate mode approval_required` when approval is required. `orca`, `clau
 ```sh
 dealer node up --profile codex-dev --json
 dealer setup apply-preset --host codex --mode fixed --session-id <thread> --set-default --json
+dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <repo> --rotate-after-waves 10 --rotate-after-ms 86400000 --json
 ```
 
 `apply-preset` persists the topic binding (defaulting to the catch-all `'*'` →
@@ -214,8 +215,14 @@ executor settings. It works offline or through the running daemon, taking effect
 without a restart. Omit `--set-default` to preserve the node's current default.
 `--mode inbox-only` selects durable manual intake. Supported selectors include
 `--project`, `--workspace-path`, `--agent`, `--agent-profile`, `--target-bot`,
-and `--session-id`; `--notify-lark` enables mailbox eligibility and node notifications,
-but does not configure Lark credentials.
+`--session-id`, `--rotate-after-waves`, and `--rotate-after-ms`; `--notify-lark` enables
+mailbox eligibility and node notifications, but does not configure Lark credentials.
+For `--host antigravity-app` (any mode other than `inbox-only`), no external `antigravity-app`
+CLI is required: `apply-preset` atomically installs and enables the built-in Antigravity App
+Sidecar bridge (`the-dealer-antigravity-app`) under `~/.gemini/config/` (hot-loaded by
+Antigravity.app) and refreshes existing stream wake targets immediately. `dealer setup probe`
+reports `antigravityApp` readiness (`appInstalled`, `sidecarInstalled`, `sidecarEnabled`,
+`bridgeSocketPresent`, `matchedProjectId`).
 
 For compatibility, `apply-preset` applies the same bindings as `binding-preset`:
 `binding-preset` and `apply-preset` emit first-class executors (`orca`, `claude-app`, `chatgpt-app`, `antigravity-app`, `claude-code`, `codex-cli`, `antigravity-cli`, or `inbox` when `--mode inbox-only`) with second-level `mode` (`spawn`, `wave`, `fixed`, `inbox-only`), while preserving backward compatibility for legacy `orca-spawn`, `orca-wave`, `codex`, `antigravity`, and `agent-pty` bindings. `--set-default` selects the named host executor for unbound

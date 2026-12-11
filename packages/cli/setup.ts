@@ -9,7 +9,7 @@ import { resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves 
 import { findExecutable } from '../subprocess/index.ts';
 import type { AgentConversationMode } from '../core-types/index.ts';
 import type { SupportedAgentHost } from '../plugins-agent-host/index.ts';
-import { assertValidCodexOptions } from '../plugins-agent-host/index.ts';
+import { assertValidCodexOptions, probeAntigravityAppSidecar } from '../plugins-agent-host/index.ts';
 import { DEFAULT_TOPIC_BINDING_KEY, normalizeConversationModeInput } from '../core-types/index.ts';
 
 export { AGENT_HOST_DESCRIPTORS as AGENT_HOST_CATALOG } from '../plugins-agent-host/hosts.ts';
@@ -23,23 +23,43 @@ function readOptionalJson(path: string): any {
 export function probeDealerSetup(options: {
   stateDir?: string;
   cwd?: string;
+  geminiDir?: string;
+  antigravitySocketPath?: string;
   env?: NodeJS.ProcessEnv;
   pathLookup?: (command: string, env: NodeJS.ProcessEnv) => string | undefined;
+  appLookup?: (name: string, env: NodeJS.ProcessEnv) => string | undefined;
 } = {}) {
   const env = options.env ?? process.env;
   const cwd = resolve(options.cwd ?? process.cwd());
   const stateDir = resolve(options.stateDir ?? env.DEALER_STATE_DIR ?? join(env.HOME ?? homedir(), '.dealer'));
   const lookup = options.pathLookup ?? ((command, environment) => findExecutable(command, environment, !options.env));
+  const lookupApp = options.appLookup ?? ((name, environment) =>
+    [join('/Applications', `${name}.app`), join(environment.HOME ?? homedir(), 'Applications', `${name}.app`)].find(existsSync));
   const commands = [...new Set([...AGENT_HOST_CATALOG.map(entry => entry.command), 'lark-cli'])];
   const clis = Object.fromEntries(commands.map(command => [command, lookup(command, env) ?? null]));
   const config = readOptionalJson(join(stateDir, 'config.json'));
   const project = readOptionalJson(join(cwd, '.dealer/project.json'));
-  const apps = Object.fromEntries(['Orca', 'Antigravity', 'Claude', 'Codex', 'ChatGPT', 'Grok'].map(name => [name,
-    [join('/Applications', `${name}.app`), join(env.HOME ?? homedir(), 'Applications', `${name}.app`)].find(existsSync) ?? null,
+  const apps = Object.fromEntries(['Orca', 'Antigravity', 'Claude', 'Codex', 'ChatGPT', 'Grok'].map(name => [
+    name,
+    lookupApp(name, env) ?? null,
   ]));
-  const recommendedHost = clis.orca ? 'orca' : AGENT_HOST_CATALOG.find(host => host.surface === 'cli' && host.host !== 'antigravity' && host.host !== 'antigravity-cli' && clis[host.command])?.host ?? (clis.agy ? 'antigravity' : AGENT_HOST_CATALOG.find(host => host.surface === 'app' && host.app && apps[host.app] && clis[host.command])?.host ?? null);
+  const antigravityApp = probeAntigravityAppSidecar({
+    geminiDir: options.geminiDir,
+    env,
+    workspacePath: cwd,
+    socketPath: options.antigravitySocketPath,
+    appPath: apps.Antigravity,
+  });
+  const recommendedHost = clis.orca
+    ? 'orca'
+    : AGENT_HOST_CATALOG.find(host => host.surface === 'cli' && host.host !== 'antigravity' && host.host !== 'antigravity-cli' && clis[host.command])?.host
+      ?? (apps.Antigravity
+        ? 'antigravity-app'
+        : clis.agy
+          ? 'antigravity'
+          : AGENT_HOST_CATALOG.find(host => host.surface === 'app' && host.app && apps[host.app] && clis[host.command])?.host ?? null);
   return {
-    cwd, stateDir, clis, apps, recommendedHost, agentCatalog: AGENT_HOST_CATALOG,
+    cwd, stateDir, clis, apps, antigravityApp, recommendedHost, agentCatalog: AGENT_HOST_CATALOG,
     project: project ? redactProjectManifest(project) : project,
     onboarding: project ? {
       networkTopology: project.onboarding?.networkTopology ?? (typeof project.defaultNetworkId === 'string' && project.defaultNetworkId !== 'local' ? 'fixed' : 'selectable'),
@@ -121,8 +141,10 @@ export function buildAgentBindingPreset(options: {
   targetBot?: string;
   sessionId?: string;
   notifyLark?: boolean;
-  /** Session-tab rotation threshold for a managed fixed workspace; defaults to one wave. */
+  /** Session rotation threshold in acknowledged waves. */
   rotateAfterWaves?: number;
+  /** Session rotation age threshold in milliseconds for non-Orca agent-host streams. */
+  rotateAfterMs?: number;
 }) {
   const host = options.host === 'claude' ? 'claude-code' : options.host;
   const entry = DEFAULT_HOST_PLUGIN_REGISTRY.hostPreset(host);
@@ -166,12 +188,21 @@ export function buildAgentBindingPreset(options: {
           })(),
         }
       : {}),
+    ...(!managed && (mode === 'fixed' || mode === 'wave')
+      ? {
+          ...(options.rotateAfterWaves !== undefined ? { rotateAfterWaves: options.rotateAfterWaves } : {}),
+          ...(options.rotateAfterMs !== undefined ? { rotateAfterMs: options.rotateAfterMs } : {}),
+        }
+      : {}),
   };
   validateTopicBindings({ [topic]: binding }, [executor]);
   const executorConfig = managed && mode === 'spawn'
     ? { [executor]: { agent: binding.agent, interactive: true, ...(binding.workspacePath ? { cwd: binding.workspacePath } : {}) } }
     : {};
-  return { topic, binding, executorConfig, defaultExecutor: mode === 'inbox-only' ? 'inbox' : entry.defaultExecutor, summary: `${host}: ${mode} via ${executor}; configure receiver project roots and host CLI before enabling delivery.` };
+  const summary = host === 'antigravity-app' && mode !== 'inbox-only'
+    ? `${host}: ${mode} via ${executor}; apply-preset installs and enables the built-in Antigravity App Sidecar bridge.`
+    : `${host}: ${mode} via ${executor}; configure receiver project roots and host CLI before enabling delivery.`;
+  return { topic, binding, executorConfig, defaultExecutor: mode === 'inbox-only' ? 'inbox' : entry.defaultExecutor, summary };
 }
 
 /** Project defaults and node notification effects shared by preview and application. */

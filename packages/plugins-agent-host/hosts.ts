@@ -41,24 +41,30 @@ export function resolveAgentSessionId(
 ): string | undefined {
   if (sessionId?.trim()) return sessionId;
   const host = normalizeAgentHost(agent);
-  if (host === 'codex' || host === 'antigravity') return undefined;
+  if (host === 'codex' || host === 'antigravity' || host === 'antigravity-app') return undefined;
   if (host === 'claude-code')
     return mailboxId.replace(/[^A-Za-z0-9.]/gu, (char) => `_x${char.codePointAt(0)!.toString(16)}_`);
   return mailboxId;
 }
 
-function extractCodexIdentityFromRecord(value: unknown): string | undefined {
+const CODEX_IDENTITY_KEYS = ['threadId', 'thread_id', 'sessionId', 'session_id'] as const;
+const ANTIGRAVITY_APP_IDENTITY_KEYS = ['conversationId', 'conversation_id', 'sessionId', 'session_id'] as const;
+
+function extractHostIdentityFromRecord(value: unknown, keys: readonly string[]): string | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const receipt = value as Record<string, unknown>;
-  const identity = [receipt.threadId, receipt.thread_id, receipt.sessionId, receipt.session_id].find(
-    (id): id is string => typeof id === 'string' && id.trim().length > 0,
-  );
-  return identity;
+  for (const key of keys) {
+    const candidate = receipt[key];
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
-function extractCodexSessionId(stdout: string): string | undefined {
+function extractHostIdentityFromStdout(stdout: string, keys: readonly string[]): string | undefined {
   try {
-    const identity = extractCodexIdentityFromRecord(JSON.parse(stdout));
+    const identity = extractHostIdentityFromRecord(JSON.parse(stdout), keys);
     if (identity) return identity;
   } catch {
     // Fall through to line-delimited JSONL output.
@@ -67,7 +73,7 @@ function extractCodexSessionId(stdout: string): string | undefined {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      const identity = extractCodexIdentityFromRecord(JSON.parse(trimmed));
+      const identity = extractHostIdentityFromRecord(JSON.parse(trimmed), keys);
       if (identity) return identity;
     } catch {
       // Ignore non-JSON lines.
@@ -86,7 +92,10 @@ export function resolveAgentHostContinuation(
   const host = normalizeAgentHost(agent);
   let resolved = resolveAgentSessionId(mailboxId, sessionId, agent);
   if (host === 'codex' && (mode === 'spawn' || (mode === 'wave' && !sessionId?.trim()))) {
-    resolved = extractCodexSessionId(stdout);
+    resolved = extractHostIdentityFromStdout(stdout, CODEX_IDENTITY_KEYS);
+  }
+  if (host === 'antigravity-app' && (mode === 'spawn' || !sessionId?.trim())) {
+    resolved = extractHostIdentityFromStdout(stdout, ANTIGRAVITY_APP_IDENTITY_KEYS);
   }
   if (host === 'antigravity' || !resolved)
     return { hostAgent: undefined, conversationMode: undefined, sessionId: undefined };
@@ -171,15 +180,13 @@ export function buildAgentHostInvocation(options: {
         ],
       };
     case 'antigravity-app':
-      if (!session) throw new Error('Antigravity app requires a session');
       return {
         command,
         args: [
           'send',
           '--session-mode',
           mode,
-          '--session-key',
-          session,
+          ...(session ? ['--session-key', session] : []),
           ...(cwd ? ['--workspace', cwd] : []),
           '--message',
           promptText,
@@ -377,8 +384,8 @@ export const AGENT_HOST_DESCRIPTORS = [
     surface: 'app',
     app: 'Antigravity',
     modes: CONVERSATION_MODES,
-    selectors: ['workspacePath'],
-    description: 'Antigravity app bridge.',
+    selectors: ['workspacePath', 'sessionId'],
+    description: 'Antigravity desktop app via built-in Sidecar AF_UNIX bridge (no external CLI required).',
   },
   {
     host: 'codex-cli',

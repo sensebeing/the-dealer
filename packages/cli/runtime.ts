@@ -1,6 +1,6 @@
 import { createNotifyExecutorPlugin, createInboxExecutorPlugin, serializeThreadDeliveries } from '../plugins-executor/index.ts';
 import { createOrcaWakeupDrivers } from '../plugins-orca/index.ts';
-import { createAgentHostWakeupDriver, resolveAgentHostSessionLink } from '../plugins-agent-host/index.ts';
+import { createAgentHostWakeupDriver, installAntigravityAppSidecar, resolveAgentHostSessionLink } from '../plugins-agent-host/index.ts';
 import { createDefaultHostPluginRegistry } from './registry.ts';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, chmodSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
@@ -128,6 +128,9 @@ export interface DealerRuntimeOptions {
   transport?: TransportPluginOptions;
   commandRunner?: CommandRunner;
   stdioSpawner?: StdioProcessSpawner;
+  geminiDir?: string;
+  antigravitySocketPath?: string;
+  antigravityBridgeTimeoutMs?: number;
   executorOverrides?: ExecutorPlugin[];
   /** System-manager custody; defaults to probing this process's environment. */
   supervised?: boolean;
@@ -569,6 +572,9 @@ export class DealerNodeRuntime {
           createAgentHostWakeupDriver({
             commandRunner: this.options.commandRunner ?? runCommand,
             stdioSpawner: this.options.stdioSpawner,
+            geminiDir: this.options.geminiDir,
+            antigravitySocketPath: this.options.antigravitySocketPath,
+            antigravityBridgeTimeoutMs: this.options.antigravityBridgeTimeoutMs,
           }),
         ],
         flushIntervalMs: this.config.wave?.flushIntervalMs ?? 1_000,
@@ -1232,10 +1238,30 @@ export class DealerNodeRuntime {
     });
   }
 
-  async applyAgentPreset(options: Parameters<typeof buildAgentBindingPreset>[0] & { setDefault?: boolean; cwd?: string }) {
+  async applyAgentPreset(
+    options: Parameters<typeof buildAgentBindingPreset>[0] & {
+      setDefault?: boolean;
+      cwd?: string;
+      geminiDir?: string;
+    },
+  ) {
     const preset = this.previewAgentPreset(options);
     const host = options.host === 'claude' ? 'claude-code' : options.host;
     const mode = options.mode ?? options.conversationMode ?? 'fixed';
+    const sidecarWorkspacePath =
+      preset.binding.workspacePath ??
+      (preset.binding.projectId
+        ? this.config.projects.find(project => project.projectId === preset.binding.projectId)?.rootPath
+        : undefined) ??
+      options.cwd;
+    const sidecar =
+      host === 'antigravity-app' && mode !== 'inbox-only'
+        ? installAntigravityAppSidecar({
+            geminiDir: options.geminiDir ?? this.options.geminiDir,
+            workspacePath: sidecarWorkspacePath,
+            socketPath: this.options.antigravitySocketPath,
+          })
+        : undefined;
     const defaultExecutor = options.setDefault ? preset.defaultExecutor : this.config.defaultExecutor;
     this.config.executors = [...new Set([...this.config.executors, preset.binding.executor, defaultExecutor])];
     this.config.topicBindings = { ...this.config.topicBindings, [preset.topic]: preset.binding };
@@ -1250,7 +1276,16 @@ export class DealerNodeRuntime {
     for (const name of this.config.executors) this.registerConfiguredExecutor?.(name);
     this.refreshTopicBindings();
     this.persist();
-    return { applied: preset.topic, host, mode, defaultExecutor, binding: preset.binding, executorConfig: preset.executorConfig, ...(preset.larkNotify ? { larkNotify: preset.larkNotify } : {}) };
+    return {
+      applied: preset.topic,
+      host,
+      mode,
+      defaultExecutor,
+      binding: preset.binding,
+      executorConfig: preset.executorConfig,
+      ...(preset.larkNotify ? { larkNotify: preset.larkNotify } : {}),
+      ...(sidecar ? { sidecar } : {}),
+    };
   }
 
   private refreshTopicBindings(): void {
@@ -1448,6 +1483,9 @@ export class DealerNodeRuntime {
             store: this.mailbox, wakeup: this.wakeups, wave: this.config.wave,
             projectRoots: linkedProjectRoots, commandRunner: runner,
             stdioSpawner: this.options.stdioSpawner,
+            geminiDir: this.options.geminiDir,
+            antigravitySocketPath: this.options.antigravitySocketPath,
+            antigravityBridgeTimeoutMs: this.options.antigravityBridgeTimeoutMs,
             resolveTopicBinding: this.executorTopicBinding, resolveMailboxBinding: this.resolveTopicMailboxBinding,
           });
           const registration = ctx.services.dispatcher.registerExecutor(
