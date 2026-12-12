@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
 import { findExecutable, runCommand } from '../subprocess/index.ts';
 import type { CommandRunner } from '../subprocess/index.ts';
@@ -118,6 +118,20 @@ export interface DealerServiceMutationResult {
   status: DealerServiceStatus;
 }
 
+export type ManagedServiceStartResult =
+  | { managed: false }
+  | { managed: true; status: unknown };
+
+export interface ManagedServiceDiscovery {
+  managed: boolean;
+  label?: string;
+  plistPath?: string;
+  serviceTarget?: string;
+  checkoutDir?: string;
+  installed?: boolean;
+  loaded?: boolean;
+}
+
 interface ParsedLaunchAgentPlist {
   label?: string;
   programArguments: string[];
@@ -149,6 +163,7 @@ interface ResolvedServiceTarget {
   env: NodeJS.ProcessEnv;
   advertisedHost?: string;
   disableAutoUpdate?: boolean;
+  duplicatePlists: string[];
 }
 
 const SERVICE_GUIDANCE: DealerServiceGuidance = {
@@ -159,23 +174,22 @@ const SERVICE_GUIDANCE: DealerServiceGuidance = {
 };
 
 function normalizePathForIdentity(targetPath: string): string {
-  const resolved = resolve(targetPath);
-  if (existsSync(resolved)) {
-    try {
-      return realpathSync(resolved);
-    } catch {
-      return resolved;
+  let current = resolve(targetPath);
+  const missingSegments: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return resolve(targetPath);
     }
+    missingSegments.unshift(basename(current));
+    current = parent;
   }
-  const parent = dirname(resolved);
-  if (parent !== resolved && existsSync(parent)) {
-    try {
-      return join(realpathSync(parent), resolved.slice(parent.length + (parent.endsWith('/') ? 0 : 1)));
-    } catch {
-      return resolved;
-    }
+  try {
+    const realAncestor = realpathSync(current);
+    return missingSegments.length > 0 ? join(realAncestor, ...missingSegments) : realAncestor;
+  } catch {
+    return resolve(targetPath);
   }
-  return resolved;
 }
 
 export function resolveServiceLabel(stateDir: string, homeDir: string, explicitLabel?: string): string {
@@ -413,6 +427,70 @@ export function parseLaunchAgentPlist(xml: string): ParsedLaunchAgentPlist | und
   };
 }
 
+interface DiscoveredInstalledPlist {
+  label: string;
+  plistPath: string;
+  parsed: ParsedLaunchAgentPlist;
+  checkoutDir?: string;
+}
+
+function checkoutDirFromPlist(parsed: ParsedLaunchAgentPlist): string | undefined {
+  const dealerdArg = parsed.programArguments.find(arg => arg.endsWith('/bin/dealerd.js'));
+  if (!dealerdArg) {
+    return undefined;
+  }
+  return dirname(dirname(dealerdArg));
+}
+
+function discoverInstalledPlistsForStateDir(homeDir: string, stateDir: string): DiscoveredInstalledPlist[] {
+  const launchAgentsDir = join(homeDir, 'Library', 'LaunchAgents');
+  if (!existsSync(launchAgentsDir)) {
+    return [];
+  }
+  const normalizedTarget = normalizePathForIdentity(stateDir);
+  let entries: string[];
+  try {
+    entries = readdirSync(launchAgentsDir).filter(name => name.endsWith('.plist')).sort();
+  } catch {
+    return [];
+  }
+  const matches: DiscoveredInstalledPlist[] = [];
+  for (const name of entries) {
+    const plistPath = join(launchAgentsDir, name);
+    let xml: string;
+    try {
+      xml = readFileSync(plistPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const parsed = parseLaunchAgentPlist(xml);
+    if (!parsed) {
+      continue;
+    }
+    const plistStateDir = parsed.environmentVariables.DEALER_STATE_DIR;
+    if (!plistStateDir || normalizePathForIdentity(plistStateDir) !== normalizedTarget) {
+      continue;
+    }
+    const isDealerJob =
+      parsed.programArguments.some(arg => arg.endsWith('dealerd.js') || arg.endsWith('/dealerd')) ||
+      (typeof parsed.label === 'string' && parsed.label.startsWith(DEFAULT_LAUNCHD_LABEL));
+    if (!isDealerJob) {
+      continue;
+    }
+    const label = parsed.label?.trim() || name.slice(0, -'.plist'.length);
+    if (!LAUNCHD_LABEL_PATTERN.test(label)) {
+      continue;
+    }
+    matches.push({
+      label,
+      plistPath,
+      parsed,
+      checkoutDir: checkoutDirFromPlist(parsed),
+    });
+  }
+  return matches;
+}
+
 function resolveServiceTarget(options: DealerServiceOptions): ResolvedServiceTarget {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -427,13 +505,24 @@ function resolveServiceTarget(options: DealerServiceOptions): ResolvedServiceTar
   const dealerdPath = join(checkoutDir, 'bin', 'dealerd.js');
   const nodePath = options.nodePath ? resolve(options.nodePath) : resolveStableNodePath(process.execPath, env);
   const logPath = join(stateDir, 'logs', 'dealerd.log');
-  const label = resolveServiceLabel(stateDir, homeDir, options.label);
+  let label = resolveServiceLabel(stateDir, homeDir, options.label);
+  let plistPath = supported ? join(homeDir, 'Library', 'LaunchAgents', `${label}.plist`) : null;
+  let duplicatePlists: string[] = [];
+  if (supported && plistPath) {
+    const discovered = discoverInstalledPlistsForStateDir(homeDir, stateDir);
+    if (options.label === undefined && !existsSync(plistPath) && discovered.length > 0) {
+      label = discovered[0]!.label;
+      plistPath = discovered[0]!.plistPath;
+    }
+    duplicatePlists = discovered
+      .map(entry => entry.plistPath)
+      .filter(candidate => candidate !== plistPath);
+  }
   const uid = supported
     ? (options.uid ?? (typeof process.getuid === 'function' ? process.getuid() : null))
     : null;
   const domainTarget = supported && uid !== null ? `gui/${uid}` : null;
   const serviceTarget = domainTarget ? `${domainTarget}/${label}` : null;
-  const plistPath = supported ? join(homeDir, 'Library', 'LaunchAgents', `${label}.plist`) : null;
   const advertisedHost = options.advertisedHost ?? (env.DEALER_ADVERTISED_HOST?.trim() || undefined);
   const disableAutoUpdate = env.DEALER_DISABLE_AUTO_UPDATE === '1' || env.DEALER_AUTO_UPDATE === '0';
   return {
@@ -454,6 +543,7 @@ function resolveServiceTarget(options: DealerServiceOptions): ResolvedServiceTar
     env,
     advertisedHost,
     disableAutoUpdate,
+    duplicatePlists,
   };
 }
 
@@ -552,6 +642,12 @@ function inspectPlistOnDisk(target: ResolvedServiceTarget): {
   const issues: DealerServiceIssue[] = driftReasons.length > 0
     ? [{ code: 'plist_drift', message: `LaunchAgent plist has configuration drift: ${driftReasons.join('; ')}` }]
     : [];
+  if (target.duplicatePlists.length > 0) {
+    issues.push({
+      code: 'plist_drift',
+      message: `Multiple LaunchAgent plists claim DEALER_STATE_DIR ${target.stateDir}: ${[target.plistPath, ...target.duplicatePlists].join(', ')}`,
+    });
+  }
   return {
     installed: true,
     enabledInPlist: parsed.runAtLoad === true && parsed.keepAlive === true && driftReasons.length === 0,
@@ -888,11 +984,12 @@ async function convergeManagedService(
     return { action, changed: false, status: before };
   }
 
-  // Stop an unsupervised daemon BEFORE touching launchd so a deferred drain leaves the
-  // existing node undisturbed instead of creating a competing process or half-installed job.
-  if (before.running && !before.loaded) {
-    const stopped = await hooks.stopDaemon(target.stateDir, { force: options.force });
-    if (stopped.deferred && !options.force) {
+  // Route every running daemon (supervised or detached) through incarnation-bound graceful
+  // drain BEFORE booting out or mutating the LaunchAgent, so busy dispatches/wakeups are
+  // never aborted unless --force is explicitly supplied.
+  if (before.running && !options.force) {
+    const stopped = await hooks.stopDaemon(target.stateDir, { force: false });
+    if (stopped.deferred) {
       return {
         action,
         changed: false,
@@ -984,6 +1081,25 @@ export async function disableDealerService(
   const runner = options.commandRunner ?? runCommand;
   const before = await inspectDealerService(options);
 
+  // Drain any live daemon BEFORE disabling or booting out the LaunchAgent so active
+  // dispatches and wakeups finish cleanly or defer without interrupting external effects.
+  if (before.running && !options.force) {
+    const drained = await hooks.stopDaemon(target.stateDir, { force: false });
+    if (drained.deferred) {
+      return {
+        action: 'disable',
+        changed: false,
+        disabled: false,
+        stopped: false,
+        deferred: true,
+        status: await inspectDealerService(options),
+      };
+    }
+    if (!drained.stopped && drained.running) {
+      throw new Error(`Existing daemon in ${target.stateDir} did not stop; retry or pass --force`);
+    }
+  }
+
   const disableResult = await execLaunchctl(runner, ['disable', target.serviceTarget], target.env);
   if (disableResult.exitCode !== 0 && !isNotLoadedLaunchctlError(disableResult)) {
     throw new Error(formatCommandFailure(`launchctl disable ${target.serviceTarget}`, disableResult));
@@ -1024,21 +1140,99 @@ export async function disableDealerService(
 }
 
 /**
- * If a macOS LaunchAgent for `stateDir` is already installed and loaded, ask launchd to start
- * it rather than spawning a competing detached daemon that would steal `runtime.lock`.
+ * Authoritative supervisor custody lookup for a state directory. Distinguishes confirmed
+ * unmanaged state (`managed: false`), managed custody (`managed: true`), and launchd errors
+ * (which always throw instead of silently falling back to detached launches).
  */
-export async function kickstartManagedServiceIfLoaded(
+export async function findManagedServiceForStateDir(
   options: DealerServiceOptions,
-): Promise<boolean> {
+): Promise<ManagedServiceDiscovery> {
   const target = resolveServiceTarget(options);
-  if (!target.supported || !target.plistPath || !target.serviceTarget || !existsSync(target.plistPath)) {
-    return false;
+  if (!target.supported || !target.plistPath || !target.serviceTarget) {
+    return { managed: false };
   }
+  const installed = existsSync(target.plistPath);
   const runner = options.commandRunner ?? runCommand;
   const printResult = await execLaunchctl(runner, ['print', target.serviceTarget], target.env);
-  if (printResult.exitCode !== 0) {
-    return false;
+  let loaded = false;
+  if (printResult.exitCode === 0) {
+    loaded = true;
+  } else if (!isNotLoadedLaunchctlError(printResult)) {
+    throw new Error(formatCommandFailure(`launchctl print ${target.serviceTarget}`, printResult));
   }
-  const kickstartResult = await execLaunchctl(runner, ['kickstart', target.serviceTarget], target.env);
-  return kickstartResult.exitCode === 0;
+  if (!installed && !loaded) {
+    return { managed: false };
+  }
+  let checkoutDir: string | undefined;
+  if (installed) {
+    try {
+      const parsed = parseLaunchAgentPlist(readFileSync(target.plistPath, 'utf8'));
+      checkoutDir = parsed ? checkoutDirFromPlist(parsed) : undefined;
+    } catch {
+      checkoutDir = undefined;
+    }
+  }
+  return {
+    managed: true,
+    label: target.label,
+    plistPath: target.plistPath,
+    serviceTarget: target.serviceTarget,
+    checkoutDir,
+    installed,
+    loaded,
+  };
+}
+
+/**
+ * Consult OS supervisor custody before any detached daemon spawn. Returns `{ managed: false }`
+ * ONLY when absence of a LaunchAgent for `stateDir` has been positively verified. Never falls
+ * back silently on launchctl errors, unloaded plists, incompatible flags/checkouts, or failed
+ * supervised startup readiness.
+ */
+export async function startManagedServiceIfPresent(
+  options: DealerServiceOptions,
+  hooks: Pick<DealerServiceLifecycleHooks, 'waitForReady' | 'readLogTail'>,
+  constraints: { hasStartupConfigFlags?: boolean; requestedCheckoutDir?: string } = {},
+): Promise<ManagedServiceStartResult> {
+  const target = resolveServiceTarget(options);
+  const discovered = await findManagedServiceForStateDir(options);
+  if (!discovered.managed || !discovered.serviceTarget || !discovered.label) {
+    return { managed: false };
+  }
+  if (constraints.hasStartupConfigFlags) {
+    throw new Error(
+      `State directory ${target.stateDir} is managed by LaunchAgent ${discovered.label}; disable keepalive with '${SERVICE_GUIDANCE.disable}' before changing startup flags via 'node up', or update config.json and run 'dealer node restart --json'.`,
+    );
+  }
+  if (
+    constraints.requestedCheckoutDir !== undefined &&
+    discovered.checkoutDir !== undefined &&
+    normalizePathForIdentity(constraints.requestedCheckoutDir) !== normalizePathForIdentity(discovered.checkoutDir)
+  ) {
+    throw new Error(
+      `State directory ${target.stateDir} is managed by LaunchAgent ${discovered.label} for checkout ${discovered.checkoutDir}, which conflicts with requested checkout ${constraints.requestedCheckoutDir}; run '${SERVICE_GUIDANCE.repair}' with --checkout-dir or '${SERVICE_GUIDANCE.disable}' first.`,
+    );
+  }
+  if (!discovered.loaded) {
+    throw new Error(
+      `LaunchAgent ${discovered.label} is installed for ${target.stateDir} at ${discovered.plistPath} but is not loaded in launchd; run '${SERVICE_GUIDANCE.repair}' to reload it or '${SERVICE_GUIDANCE.disable}' before starting detached.`,
+    );
+  }
+  const runner = options.commandRunner ?? runCommand;
+  const kickstartResult = await execLaunchctl(runner, ['kickstart', discovered.serviceTarget], target.env);
+  if (kickstartResult.exitCode !== 0) {
+    throw new Error(formatCommandFailure(`launchctl kickstart ${discovered.serviceTarget}`, kickstartResult));
+  }
+  const ready = await hooks.waitForReady(
+    target.stateDir,
+    discovered.checkoutDir ?? target.checkoutDir,
+    options.startupTimeoutMs,
+  );
+  if (!ready) {
+    const logTail = hooks.readLogTail?.(target.logPath) ?? '';
+    throw new Error(
+      `LaunchAgent ${discovered.serviceTarget} did not become ready as a supervised daemon${logTail ? `: ${logTail}` : ''}`,
+    );
+  }
+  return { managed: true, status: ready };
 }

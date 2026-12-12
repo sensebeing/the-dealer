@@ -29,8 +29,8 @@ import {
   disableDealerService,
   enableDealerService,
   inspectDealerService,
-  kickstartManagedServiceIfLoaded,
   repairDealerService,
+  startManagedServiceIfPresent,
 } from './service.ts';
 import type { DealerServiceLifecycleHooks, DealerServiceOptions } from './service.ts';
 import { defaultAdvertisedHost } from '../transport/index.ts';
@@ -879,13 +879,14 @@ export async function ensureDaemonRunning(
   if (ready) {
     return ready;
   }
-  if (checkoutDir === undefined && !liveDaemonOwner(stateDir)) {
-    const kickstarted = await kickstartManagedServiceIfLoaded({ stateDir });
-    if (kickstarted) {
-      const supervisedReady = await waitForSupervisedDaemonReady(stateDir, undefined, startupTimeoutMs);
-      if (supervisedReady) {
-        return supervisedReady;
-      }
+  if (!liveDaemonOwner(stateDir)) {
+    const managed = await startManagedServiceIfPresent(
+      { stateDir, startupTimeoutMs },
+      defaultServiceHooks(),
+      { requestedCheckoutDir: checkoutDir },
+    );
+    if (managed.managed) {
+      return managed.status;
     }
   }
   try {
@@ -1695,19 +1696,20 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         stdout(rpcStatus.stdout.join('\n'));
         return 0;
       }
-      if (!hasStartupConfigFlags) {
-        const kickstarted = await kickstartManagedServiceIfLoaded({ stateDir });
-        if (kickstarted) {
-          const ready = await waitForSupervisedDaemonReady(
-            stateDir,
-            undefined,
-            options.daemonStartupTimeoutMs ?? DAEMON_STARTUP_TIMEOUT_MS,
-          );
-          if (ready) {
-            stdout(JSON.stringify(ready));
-            return 0;
-          }
-        }
+      const managed = await startManagedServiceIfPresent(
+        {
+          stateDir,
+          startupTimeoutMs: options.daemonStartupTimeoutMs ?? DAEMON_STARTUP_TIMEOUT_MS,
+          ...(v.label !== undefined ? { label: String(v.label) } : {}),
+          ...(v['home-dir'] !== undefined ? { homeDir: resolve(String(v['home-dir'])) } : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+        },
+        defaultServiceHooks(),
+        { hasStartupConfigFlags },
+      );
+      if (managed.managed) {
+        stdout(JSON.stringify(managed.status));
+        return 0;
       }
       stdout(JSON.stringify(await launchDaemon(argv, stateDir)));
       return 0;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import {
   DEFAULT_LAUNCHD_LABEL,
   disableDealerService,
   enableDealerService,
+  findManagedServiceForStateDir,
   inspectDealerService,
   liveDaemonOwner,
   parseLaunchAgentPlist,
@@ -19,6 +20,7 @@ import {
   repairDealerService,
   resolveServiceLabel,
   runDealerCli,
+  startManagedServiceIfPresent,
   stopDaemonIfRunning,
   writeDaemonFingerprint,
 } from '../packages/cli/index.ts';
@@ -103,6 +105,8 @@ function createFakeLaunchctlRunner(state: {
   launchdState?: string;
   bootstrapFailuresRemaining?: number;
   failPrint?: boolean;
+  failKickstart?: boolean;
+  label?: string;
 } = {}): { runner: CommandRunner; calls: CommandRequest[] } {
   const calls: CommandRequest[] = [];
   const runner: CommandRunner = async request => {
@@ -134,7 +138,7 @@ function createFakeLaunchctlRunner(state: {
       return ok(lines.join('\n'));
     }
     if (sub === 'print-disabled') {
-      const label = DEFAULT_LAUNCHD_LABEL;
+      const label = state.label ?? DEFAULT_LAUNCHD_LABEL;
       return ok(state.disabled ? `{\n\t"${label}" => disabled\n}` : `{\n\t"${label}" => enabled\n}`);
     }
     if (sub === 'enable') {
@@ -164,6 +168,9 @@ function createFakeLaunchctlRunner(state: {
       return ok();
     }
     if (sub === 'kickstart') {
+      if (state.failKickstart) {
+        return fail(1, 'Kickstart failed: permission denied');
+      }
       if (!state.loaded) {
         return fail(113, `Could not find service "${rest[0]}"`);
       }
@@ -185,6 +192,247 @@ test('resolveServiceLabel isolates custom stateDirs and validates explicit label
   assert.notEqual(customA, customB);
   assert.equal(resolveServiceLabel('/tmp/dealer-custom-a', home, 'ai.sensebeing.custom_1'), 'ai.sensebeing.custom_1');
   assert.throws(() => resolveServiceLabel('/tmp/dealer-custom-a', home, 'bad label/with spaces'), /Invalid service label/);
+});
+
+test('nested nonexistent stateDir under symlinked ancestor keeps identical label before and after enable/disable', async t => {
+  const root = makeTempDir('dealer-symlink-label-');
+  const homeDir = join(root, 'home');
+  const realBase = join(root, 'real-base');
+  const linkBase = join(root, 'link-base');
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(realBase, { recursive: true });
+  symlinkSync(realBase, linkBase, 'dir');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const nestedStateDir = join(linkBase, 'missing-parent', 'missing-child', 'state');
+  const labelBefore = resolveServiceLabel(nestedStateDir, homeDir);
+  const fakeState = { loaded: false, disabled: false, pid: null as number | null, label: labelBefore };
+  const { runner, calls } = createFakeLaunchctlRunner(fakeState);
+  const hooks: DealerServiceLifecycleHooks = {
+    stopDaemon: async dir => {
+      rmSync(join(dir, 'runtime.lock'), { recursive: true, force: true });
+      rmSync(join(dir, 'runtime-fingerprint.json'), { force: true });
+      return { running: false, stopped: true };
+    },
+    waitForStopped: async () => true,
+    waitForReady: async dir => {
+      writeFakeLiveLock(dir, { pid: process.pid, supervised: true });
+      return { running: true, supervised: true };
+    },
+  };
+
+  const enabled = await enableDealerService({
+    stateDir: nestedStateDir,
+    homeDir,
+    checkoutDir: WORKTREE_ROOT,
+    platform: 'darwin',
+    uid: 501,
+    commandRunner: runner,
+  }, hooks);
+  const labelAfter = resolveServiceLabel(nestedStateDir, homeDir);
+  assert.equal(labelAfter, labelBefore);
+  assert.equal(enabled.status.label, labelBefore);
+  assert.equal(enabled.status.healthy, true);
+
+  const disabled = await disableDealerService({
+    stateDir: nestedStateDir,
+    homeDir,
+    checkoutDir: WORKTREE_ROOT,
+    platform: 'darwin',
+    uid: 501,
+    commandRunner: runner,
+  }, hooks);
+  assert.equal(disabled.status.label, labelBefore);
+  assert.equal(disabled.disabled, true);
+  assert.equal(disabled.stopped, true);
+  assert.equal(existsSync(enabled.status.plistPath!), false);
+  assert.ok(calls.some(c => c.args[0] === 'bootout' && c.args[1] === `gui/501/${labelBefore}`));
+});
+
+test('busy supervised enable, repair, and disable defer before bootout/disable without --force and succeed with --force', async t => {
+  const root = makeTempDir('dealer-service-busy-');
+  const homeDir = root;
+  const stateDir = join(homeDir, '.dealer');
+  mkdirSync(stateDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const fakeState = { loaded: true, disabled: false, pid: process.pid as number | null };
+  const { runner, calls } = createFakeLaunchctlRunner(fakeState);
+  const plistPath = join(homeDir, 'Library', 'LaunchAgents', `${DEFAULT_LAUNCHD_LABEL}.plist`);
+  mkdirSync(join(homeDir, 'Library', 'LaunchAgents'), { recursive: true });
+  const driftedXml = renderLaunchAgentPlist({
+    label: DEFAULT_LAUNCHD_LABEL,
+    nodePath: process.execPath,
+    dealerdPath: join(WORKTREE_ROOT, 'bin', 'dealerd.js'),
+    stateDir,
+    homeDir,
+    logPath: join(stateDir, 'logs', 'dealerd.log'),
+    pathEnv: buildLaunchdPath(process.env, homeDir, process.execPath),
+  }).replace('<key>KeepAlive</key>\n\t<true/>', '<key>KeepAlive</key>\n\t<false/>');
+  writeFileSync(plistPath, driftedXml, 'utf8');
+  writeFakeLiveLock(stateDir, { pid: process.pid, supervised: true });
+
+  const busyHooks: DealerServiceLifecycleHooks = {
+    stopDaemon: async (_dir, opts) => {
+      if (opts?.force) {
+        rmSync(join(stateDir, 'runtime.lock'), { recursive: true, force: true });
+        rmSync(join(stateDir, 'runtime-fingerprint.json'), { force: true });
+        return { running: false, stopped: true };
+      }
+      return { running: true, stopped: false, deferred: true, supervised: true };
+    },
+    waitForStopped: async () => true,
+    waitForReady: async dir => {
+      writeFakeLiveLock(dir, { pid: process.pid, supervised: true });
+      return { running: true, supervised: true };
+    },
+  };
+
+  for (const [name, fn] of [
+    ['enable', enableDealerService],
+    ['repair', repairDealerService],
+    ['disable', disableDealerService],
+  ] as const) {
+    const startIdx = calls.length;
+    const res = await fn({
+      stateDir,
+      homeDir,
+      checkoutDir: WORKTREE_ROOT,
+      platform: 'darwin',
+      uid: 501,
+      commandRunner: runner,
+    }, busyHooks);
+    assert.equal(res.deferred, true, `${name} must defer while supervised daemon is busy`);
+    assert.equal(res.changed, false, `${name} must not report changes when deferred`);
+    if (name === 'disable') {
+      assert.equal(res.disabled, false);
+      assert.equal(res.stopped, false);
+    }
+    const invoked = calls.slice(startIdx).map(c => c.args[0]);
+    assert.equal(invoked.includes('bootout'), false, `${name} must not bootout before graceful drain`);
+    assert.equal(invoked.includes('disable'), false, `${name} must not disable before graceful drain`);
+    assert.equal(existsSync(plistPath), true, `${name} must preserve plist when deferred`);
+    assert.equal(readFileSync(plistPath, 'utf8'), driftedXml, `${name} must not overwrite plist when deferred`);
+  }
+
+  // With --force, disable proceeds past deferral and removes the LaunchAgent cleanly.
+  const forcedDisable = await disableDealerService({
+    stateDir,
+    homeDir,
+    checkoutDir: WORKTREE_ROOT,
+    platform: 'darwin',
+    uid: 501,
+    force: true,
+    commandRunner: runner,
+  }, busyHooks);
+  assert.equal(forcedDisable.disabled, true);
+  assert.equal(forcedDisable.stopped, true);
+  assert.equal(existsSync(plistPath), false);
+});
+
+test('startManagedServiceIfPresent discovers custom labels, enforces custody boundaries, and never falls back silently', async t => {
+  const root = makeTempDir('dealer-service-custody-');
+  const homeDir = join(root, 'home');
+  const stateDir = join(root, 'custom-state');
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const customLabel = 'com.example.custom-dealer';
+  const fakeState = { loaded: false, disabled: false, pid: null as number | null, label: customLabel, failPrint: false, failKickstart: false };
+  const { runner } = createFakeLaunchctlRunner(fakeState);
+  const hooks: DealerServiceLifecycleHooks = {
+    stopDaemon: async () => ({ running: false, stopped: true }),
+    waitForStopped: async () => true,
+    waitForReady: async dir => {
+      writeFakeLiveLock(dir, { pid: process.pid, supervised: true });
+      return { running: true, supervised: true };
+    },
+  };
+
+  // Unmanaged stateDir positively reports managed: false.
+  const unmanaged = await startManagedServiceIfPresent(
+    { stateDir, homeDir, checkoutDir: WORKTREE_ROOT, platform: 'darwin', uid: 501, commandRunner: runner },
+    hooks,
+  );
+  assert.deepEqual(unmanaged, { managed: false });
+
+  // Install with explicit custom --label.
+  const enabled = await enableDealerService(
+    { stateDir, homeDir, checkoutDir: WORKTREE_ROOT, label: customLabel, platform: 'darwin', uid: 501, commandRunner: runner },
+    hooks,
+  );
+  assert.equal(enabled.status.label, customLabel);
+
+  // Subsequent discovery & status WITHOUT --label still find the custom-labeled LaunchAgent.
+  const discovered = await findManagedServiceForStateDir({
+    stateDir,
+    homeDir,
+    platform: 'darwin',
+    uid: 501,
+    commandRunner: runner,
+  });
+  assert.equal(discovered.managed, true);
+  assert.equal(discovered.label, customLabel);
+  assert.equal(discovered.loaded, true);
+
+  // Startup flags or mismatched checkoutDir are rejected while managed (never fall back to detached).
+  await assert.rejects(
+    () => startManagedServiceIfPresent(
+      { stateDir, homeDir, platform: 'darwin', uid: 501, commandRunner: runner },
+      hooks,
+      { hasStartupConfigFlags: true },
+    ),
+    new RegExp(customLabel),
+  );
+  await assert.rejects(
+    () => startManagedServiceIfPresent(
+      { stateDir, homeDir, platform: 'darwin', uid: 501, commandRunner: runner },
+      hooks,
+      { requestedCheckoutDir: join(root, 'other-checkout') },
+    ),
+    /conflicts with requested checkout/,
+  );
+
+  // Kickstart failure throws loudly (no silent detached fallback).
+  fakeState.failKickstart = true;
+  await assert.rejects(
+    () => startManagedServiceIfPresent(
+      { stateDir, homeDir, platform: 'darwin', uid: 501, commandRunner: runner },
+      hooks,
+    ),
+    /Kickstart failed: permission denied/,
+  );
+  fakeState.failKickstart = false;
+
+  // Readiness failure throws loudly (no silent detached fallback).
+  await assert.rejects(
+    () => startManagedServiceIfPresent(
+      { stateDir, homeDir, platform: 'darwin', uid: 501, commandRunner: runner },
+      { waitForReady: async () => undefined },
+    ),
+    /did not become ready as a supervised daemon/,
+  );
+
+  // Installed-but-unloaded plist fails closed (no silent detached fallback).
+  fakeState.loaded = false;
+  await assert.rejects(
+    () => startManagedServiceIfPresent(
+      { stateDir, homeDir, platform: 'darwin', uid: 501, commandRunner: runner },
+      hooks,
+    ),
+    /not loaded in launchd/,
+  );
+
+  // Unexpected launchctl print IPC error throws loudly.
+  fakeState.failPrint = true;
+  await assert.rejects(
+    () => startManagedServiceIfPresent(
+      { stateDir, homeDir, platform: 'darwin', uid: 501, commandRunner: runner },
+      hooks,
+    ),
+    /Unexpected launchd IPC error/,
+  );
 });
 
 test('renderLaunchAgentPlist escapes XML, preserves keepalive invariants, and passes plutil on macOS', t => {
