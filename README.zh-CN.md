@@ -36,7 +36,9 @@ self-update/autoUpdate）时，将 https://github.com/sensebeing/the-dealer.git 
 运行 `npx skills add sensebeing/the-dealer --global --agent '*'` 安装技能，
 保留已有配置。随后按已安装的 the-dealer-setup 技能引导我选择宿主预设
 （orca-dev、codex-dev、claude-dev 或 antigravity-dev）与会话模式（spawn、wave、fixed
-或 inbox-only），启动 dealerd 并完成本机自回环验证。
+或 inbox-only），启动 dealerd，在 macOS 上启用原生 launchd 自动保活
+（`dealer service enable --json` 并用 `dealer service status --json` 核验
+`supervised: true` 与 `healthy: true`），最后完成本机自回环验证。
 ```
 
 ### 提示词 2：邀请队友或你的第二台机器
@@ -70,6 +72,26 @@ Claude Code 也可通过插件市场安装技能：
 /plugin marketplace add sensebeing/the-dealer
 /plugin install the-dealer@the-dealer
 ```
+
+### 自动保活托管（macOS 原生 `launchd`）
+
+在 macOS 上，仅运行 `dealer node up` 启动的是游离守护进程（`supervised: false`），系统重启或进程异常退出后不会自动拉起。首次安装后——或为已有安装补配保活——请启用原生 `launchd` LaunchAgent（`~/Library/LaunchAgents/ai.sensebeing.the-dealer.plist`）：
+
+```sh
+# 启用登录自启与意外退出自动恢复（会自动平滑接管已有游离 dealerd，避免重复进程）
+dealer service enable --json
+
+# 查看保活状态、plist 路径、launchd 托管状态、PID 归属与异常诊断
+dealer service status --json
+
+# 修复配置漂移、失效路径、launchd 禁用标记或游离进程占位
+dealer service repair --json
+
+# 主动停用并移除 LaunchAgent（立即停止进程且重启后不再自启）
+dealer service disable --json
+```
+
+启用保活后，`dealer node down` 仅排空并结束当前进程实例，随后 `launchd` 会自动拉起新实例；如需彻底停用请使用 `dealer service disable --json`。Linux 等其他平台可通过 `systemd`（自动设置 `INVOCATION_ID` 或显式设置 `DEALER_SUPERVISED=1`）前台托管 `dealerd`。
 
 ## 三种渐进式协作场景
 
@@ -176,8 +198,9 @@ dealer setup apply-preset --host orca --mode spawn --project <project-id> --work
 
 | 命令 | 用途 |
 | --- | --- |
-| `dealer setup probe --json` | 探测本机已安装的 Agent CLI 与脱敏后的节点配置。 |
+| `dealer setup probe --json` | 探测本机已安装的 Agent CLI、保活状态与脱敏后的节点配置。 |
 | `dealer node up --profile orca-dev --json` / `dealer node status --json` | 启动 `dealerd` 或查看守护进程状态。 |
+| `dealer service <enable\|status\|disable\|repair> --json` | 启用、查看状态、主动停用或修复 macOS `launchd` 登录自启与异常自恢复保活。 |
 | `dealer network mount <id> --passphrase '<secret>' --gate approval_required --json` | 使用共享密钥挂载协作网络。 |
 | `dealer network invite <id> --ttl 1h --json` | 生成 `dealer-net://v1/...` 网络邀请链接。 |
 | `dealer network mount '<invite>' --json` / `dealer network unmount <id> --json` | 加入或卸载指定协作网络。 |

@@ -100,6 +100,21 @@ passphrase; its expiry limits importing, not continued network access.
 ## 3. Enable same-machine collaboration first
 
 Run `dealer node up --profile personal-dev --member <member> --name <node> --json`.
+On macOS, immediately enable native `launchd` keepalive so `dealerd` starts
+automatically on login and recovers from crashes without manual CLI invocation
+(this also works to backfill existing unsupervised installs without spawning
+duplicate processes):
+
+```sh
+dealer service enable --json
+dealer service status --json
+```
+
+Verify `healthy: true` and `supervised: true` in the status output. To repair a
+drifted plist, broken path, disabled override, or detached daemon conflict, run
+`dealer service repair --json`. To explicitly stop `dealerd` and disable login
+auto-start, run `dealer service disable --json`. (Check `probe.service` during
+Step 1 to see whether an existing installation still needs keepalive enabled.)
 If the project has no manifest, run `dealer project init --root <repo> --id <id>
 --network <chosen-network> --json`; then `dealer project link <repo> --json`.
 The default local scope supports `send`, `ask`, `reply`, `settle` and durable

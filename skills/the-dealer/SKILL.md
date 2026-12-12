@@ -404,7 +404,16 @@ replies to the caller's worktree mailbox unless that caller is already the
 topic's bound workspace/mailbox; non-Orca callers continue to use the topic binding.
 # Lifecycle and updates
 
-Use `dealer node down` for a graceful drain and shutdown, or `dealer node restart` to drain and start again; if the drain cannot quiesce, the daemon keeps serving and the result reports `stopped:false` (`--force` is the explicit override). `dealer self-update` fast-forwards a clean `main` checkout and repairs installed skill links. Running daemons expose a `runtimeFingerprint`; edits to host or linked project files are detected by the daemon's own watcher, which schedules an idle-gated automatic drain and restart. Ordinary commands never restart the daemon synchronously.
+On macOS, manage persistent login auto-start and crash recovery with the native `launchd` service commands:
+
+```sh
+dealer service enable --json   # install/enable LaunchAgent and hand over custody from any detached daemon
+dealer service status --json   # read-only check of plist, launchd loaded/disabled state, PID custody, and issues
+dealer service repair --json   # rewrite canonical plist, clear disabled overrides, reconcile launchd
+dealer service disable --json  # disable, bootout, stop dealerd, and remove plist (persists across reboots)
+```
+
+Use `dealer node down` for a graceful drain and shutdown, or `dealer node restart` to drain and start again; if the drain cannot quiesce, the daemon keeps serving and the result reports `stopped:false` (`--force` is the explicit override). When `launchd` keepalive is enabled, `dealer node down` stops the current incarnation and `launchd` respawns a replacement—use `dealer service disable --json` to stop persistently. `dealer node up` adopts an already-live daemon or kickstarts a loaded `launchd` service instead of spawning a duplicate process. `dealer self-update` fast-forwards a clean `main` checkout and repairs installed skill links. Running daemons expose a `runtimeFingerprint`; edits to host or linked project files are detected by the daemon's own watcher, which schedules an idle-gated automatic drain and restart. Ordinary commands never restart the daemon synchronously.
 
 Orca conversation identity and continuation policy belong to the receiver-owned
 `plugins-orca` driver configuration; the generic mailbox stores opaque

@@ -11,6 +11,7 @@ import type { AgentConversationMode } from '../core-types/index.ts';
 import type { SupportedAgentHost } from '../plugins-agent-host/index.ts';
 import { assertValidCodexOptions, probeAntigravityAppSidecar } from '../plugins-agent-host/index.ts';
 import { DEFAULT_TOPIC_BINDING_KEY, normalizeConversationModeInput } from '../core-types/index.ts';
+import { probeDealerServiceConfig } from './service.ts';
 
 export { AGENT_HOST_DESCRIPTORS as AGENT_HOST_CATALOG } from '../plugins-agent-host/hosts.ts';
 import { AGENT_HOST_DESCRIPTORS as AGENT_HOST_CATALOG } from '../plugins-agent-host/hosts.ts';
@@ -70,6 +71,7 @@ export function probeDealerSetup(options: {
           : AGENT_HOST_CATALOG.find(host => host.surface === 'app' && host.app && apps[host.app] && clis[host.command])?.host ?? null);
   return {
     cwd, stateDir, clis, apps, antigravityApp, recommendedHost, agentCatalog: AGENT_HOST_CATALOG,
+    service: probeDealerServiceConfig({ stateDir, env }),
     project: project ? redactProjectManifest(project) : project,
     onboarding: project ? {
       networkTopology: project.onboarding?.networkTopology ?? (typeof project.defaultNetworkId === 'string' && project.defaultNetworkId !== 'local' ? 'fixed' : 'selectable'),
@@ -126,7 +128,9 @@ export function buildOnboardingPrompts(options: {
     `Network topology is fixed to ${networkId}; do not ask to choose local or another network topology.`,
     'Before applying presets, check command -v lark-cli or ~/.local/bin/lark-cli. If missing, install with npx @larksuite/cli@latest install. Use the discovered executable for all subsequent lark-cli commands. Run LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1 LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1 lark-cli auth status --json --verify. If not_configured, run lark-cli config init --new. If not logged in or expired, run lark-cli auth login --recommend, then re-verify auth status with the same environment flags.',
     ...(teammate ? [`Ask for the teammate’s member handle before continuing; replace ${quote(peerMember)} below with their chosen handle. Ask for their Agent App (${AGENT_HOST_CATALOG.map(entry => entry.host).join(', ')}) and mode (${CONVERSATION_MODES.join(', ')}).`] : []),
-    `dealer node up --member ${quote(identity)} --name ${quote(nodeName)} --json`, mount,
+    `dealer node up --member ${quote(identity)} --name ${quote(nodeName)} --json`,
+    'On macOS, enable automatic launchd keepalive (login auto-start and crash recovery) with dealer service enable --json and verify supervised=true and healthy=true via dealer service status --json (to stop persistently later, use dealer service disable --json; to repair drift or backfill an existing install, use dealer service repair --json).',
+    mount,
     ...(options.projectId ? [`Link this local repository using dealer project link . --json; verify its projectId is ${quote(options.projectId)}.`] : []),
     ...(teammate ? [`Generate dealer setup binding-preset ${presetOptions} --json (add --target-bot for grok-bot execution), then apply the reviewed preset with dealer setup apply-preset ${presetOptions} --json using the same options (add --set-default only to change the node default).`] : []),
     `dealer peers list --network ${quote(networkId)} --json`,
