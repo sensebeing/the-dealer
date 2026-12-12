@@ -948,6 +948,7 @@ async function verifyOrcaTerminalComposerSurface(
     return { idle: false, reason: 'Target agent is not ready in terminal' };
   }
   const hasAgent = Boolean(expectedAgent || terminal.agentIdentity);
+  const composerAgent = terminal.agentIdentity ?? expectedAgent;
 
   const requiresAntigravityPrompt = (surface: string, fromScreen: boolean): boolean =>
     expectedAgent === 'antigravity' ||
@@ -958,15 +959,15 @@ async function verifyOrcaTerminalComposerSurface(
     if (typeof surface !== 'string') {
       return requirePreview ? { idle: false, reason: 'Terminal composer is unverifiable' } : { idle: true };
     }
-    if (fromScreen && hasAgent && !hasOrcaComposerPrompt(surface) && isCollapsedOrcaScreen(surface)) {
+    if (fromScreen && hasAgent && !hasOrcaComposerPrompt(surface, composerAgent) && isCollapsedOrcaScreen(surface)) {
       return {
         idle: false,
         reason: 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)',
       };
     }
-    if (requiresAntigravityPrompt(surface, fromScreen) && !hasOrcaComposerPrompt(surface))
+    if (requiresAntigravityPrompt(surface, fromScreen) && !hasOrcaComposerPrompt(surface, composerAgent))
       return { idle: false, reason: 'Antigravity composer prompt is not ready' };
-    if (!isOrcaComposerEmpty(surface, terminal.agentIdentity))
+    if (!isOrcaComposerEmpty(surface, composerAgent))
       return { idle: false, reason: 'Terminal composer has unsent draft' };
     return { idle: true };
   };
@@ -978,7 +979,7 @@ async function verifyOrcaTerminalComposerSurface(
       useScreen &&
       hasAgent &&
       typeof terminal.preview === 'string' &&
-      !hasOrcaComposerPrompt(terminal.preview) &&
+      !hasOrcaComposerPrompt(terminal.preview, composerAgent) &&
       isCollapsedOrcaScreen(terminal.preview);
     if ((preview.idle && !previewCollapsed) || !useScreen) return preview;
   }

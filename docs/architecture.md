@@ -704,11 +704,19 @@ Root target terminals verify `tui-idle` readiness, an empty composer, and
 the configured agent identity before pointer injection. When the target configures Antigravity
 or Orca reports `agentIdentity: 'antigravity'`, rendered screens, final pre-send checks, and
 nonempty stream previews require the `> ` composer prompt. Antigravity's official mode placeholders
-count as an empty composer even when truncated with an ellipsis in a narrow terminal.
+count as an empty composer even when truncated with an ellipsis in a narrow terminal. For Codex
+(`agentIdentity: 'codex'`), composer inspection prefers the bottom-most column-0 Unicode `› ` (U+203A) prompt
+over any preceding ASCII `>` quote lines (ignoring indented `›` continuation lines inside multiline drafts),
+strips only the validated trailing borderless footer block (at most one shortcut bar at the bottom and one
+model/context status bar immediately above it) before checking for multiline drafts, and—symmetric with
+Antigravity's mode-placeholder contract because Orca's plain-text screen surface lacks ANSI dim/style
+metadata—exempts only the single non-task meta-placeholder `› Ask Codex to do anything` (complete or
+ellipsis-truncated past `› Ask Codex to `). Task-like text (such as `Summarize recent commits` or
+`Explain this codebase`) is intentionally never exempted and fails closed as an unsent draft.
 Preflight checks consult `orca terminal read --screen` when the stream preview would block delivery
 or shows a collapsed viewport for a recognized agent.
 The final check uses the rendered screen and Orca's UI-only `draft` field, falling back to the stream preview only when the rendered screen is unavailable or unsupported.
-When a rendered screen for a recognized agent lacks the `> ` prompt and every non-empty line is at most two characters wide (for example a `2×1` background PTY collapsed to `["?"]` or vertically wrapped to two columns), the check fails closed without bypassing composer verification or stealing focus and reports `Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)`.
+When a rendered screen for a recognized agent lacks its composer prompt (`› ` or `> ` for Codex, `> ` otherwise) and every non-empty line is at most two characters wide (for example a `2×1` background PTY collapsed to `["?"]` or vertically wrapped to two columns), the check fails closed without bypassing composer verification or stealing focus and reports `Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)`.
 Workspace readiness propagates bounded, specific deferral reasons for every failure path—including composer, writability, collapsed-viewport, root or child worktree agent state and `programStatus`, unverifiable terminal counts, missing connected terminal coverage, exclusive-terminal conflicts, incomplete inventories, and `tui-idle` timeouts—without collapsing them into an opaque catch-all message.
 Workspace terminal selection and readiness use the same reuse candidates.
 Bound terminal presence has three outcomes. A connected and
