@@ -24,7 +24,15 @@ import {
 } from '../core-types/index.ts';
 import { DealerNodeRuntime, defaultStateDir, EXPECTED_INSTANCE_HEADER } from './runtime.ts';
 import { parseTrustedSenderSelector, readTrustedSendersSnapshot } from '../gate/index.ts';
-import { computeRuntimeFingerprint, DEALER_DETACHED_LAUNCH_ENV, liveDaemonFingerprint, liveDaemonOwner, selfUpdate, maybeTriggerBackgroundAutoUpdate } from './auto-update.ts';
+import { computeRuntimeFingerprint, DEALER_DETACHED_LAUNCH_ENV, liveDaemonFingerprint, liveDaemonOwner, resolveCanonicalCheckoutDir, selfUpdate, maybeTriggerBackgroundAutoUpdate } from './auto-update.ts';
+import {
+  disableDealerService,
+  enableDealerService,
+  inspectDealerService,
+  kickstartManagedServiceIfLoaded,
+  repairDealerService,
+} from './service.ts';
+import type { DealerServiceLifecycleHooks, DealerServiceOptions } from './service.ts';
 import { defaultAdvertisedHost } from '../transport/index.ts';
 import { admissionMode, readProjectManifest, readPatch, encodeNetworkInvite, decodeNetworkInvite, initProjectScaffold } from './config.ts';
 import type { RuntimeConfig } from './config.ts';
@@ -34,6 +42,7 @@ export * from './runtime.ts';
 export * from './config.ts';
 export * from './setup.ts';
 export * from './auto-update.ts';
+export * from './service.ts';
 
 const booleanFlags = ['json', 'quiet', 'force', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable', 'default-for-member'] as const;
 const stringFlags = [
@@ -96,11 +105,13 @@ const stringFlags = [
   'checkout-dir',
   'home-dir',
   'gemini-dir',
+  'label',
   'rotate-after-waves',
   'rotate-after-ms',
 ] as const;
 
 const QUEUE_USAGE = 'dealer queue <status|unfence> [--mailbox <id>] [--all] [--json]';
+const SERVICE_USAGE = 'dealer service <enable|status|disable|repair> [--force] [--label <id>] [--checkout-dir <dir>] [--home-dir <dir>] [--advertised-host <host>] [--json]';
 
 function parse(argv: string[]) {
   return parseArgs({
@@ -805,6 +816,46 @@ async function waitForSupervisorReplacement(
   return undefined;
 }
 
+async function waitForSupervisedDaemonReady(
+  stateDir: string,
+  checkoutDir?: string,
+  timeoutMs = DAEMON_STARTUP_TIMEOUT_MS,
+): Promise<unknown | undefined> {
+  const expectedFingerprint = computeRuntimeFingerprint(stateDir, resolveCanonicalCheckoutDir({ checkoutDir }));
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const probe = await probeMatchingDaemonStatus(stateDir, expectedFingerprint);
+    if (probe.state === 'ready') {
+      const status = probe.status as { supervised?: unknown } | null;
+      if (status?.supervised === true) {
+        return probe.status;
+      }
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    await waitForDaemonStateChange(stateDir, Math.min(250, remaining));
+  }
+  const final = await probeMatchingDaemonStatus(stateDir, expectedFingerprint);
+  if (final.state === 'ready' && (final.status as { supervised?: unknown } | null)?.supervised === true) {
+    return final.status;
+  }
+  return undefined;
+}
+
+function defaultServiceHooks(): DealerServiceLifecycleHooks {
+  return {
+    stopDaemon: (dir, opts) => stopDaemonIfRunning(dir, opts),
+    waitForStopped: (dir, timeoutMs) => waitForDaemonStopped(dir, undefined, undefined, timeoutMs),
+    waitForReady: (dir, checkoutDir, timeoutMs) => waitForSupervisedDaemonReady(dir, checkoutDir, timeoutMs),
+    cleanupStaleState: async dir => {
+      await probeDaemonState(dir);
+    },
+    readLogTail: logPath => readDaemonLogTail(logPath, 0),
+  };
+}
+
 export async function ensureDaemonRunning(
   stateDir: string,
   checkoutDir?: string,
@@ -827,6 +878,15 @@ export async function ensureDaemonRunning(
   const ready = await waitForOwnedDaemonReady(stateDir, expectedFingerprint, startupTimeoutMs);
   if (ready) {
     return ready;
+  }
+  if (checkoutDir === undefined && !liveDaemonOwner(stateDir)) {
+    const kickstarted = await kickstartManagedServiceIfLoaded({ stateDir });
+    if (kickstarted) {
+      const supervisedReady = await waitForSupervisedDaemonReady(stateDir, undefined, startupTimeoutMs);
+      if (supervisedReady) {
+        return supervisedReady;
+      }
+    }
   }
   try {
     return await launchDaemon([], stateDir, checkoutDir, startupTimeoutMs);
@@ -1358,7 +1418,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     if (v.help === true || group === 'help') {
       stdout(JSON.stringify({
         ok: true,
-        usage: 'dealer <send|reply|ask|settle|inbox|queue|thread|outbox|peers|network|gate|worktree|node|project|setup|route|source> [options]',
+        usage: 'dealer <send|reply|ask|settle|inbox|queue|thread|outbox|peers|network|gate|worktree|node|service|project|setup|route|source> [options]',
         commands: {
           send: 'dealer send --network <id> --topic <topic> (--to <node> | --auto-route) --subject <text> --body <text> [--thread <id>] [--idempotency-key <key>] [--attach <path>] [--json]',
           reply: 'dealer reply <messageId> --body <text> [--ack <leaseId>] [--attach <path>] [--json]',
@@ -1366,6 +1426,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
           settle: 'dealer settle <messageId> --outcome <succeeded|failed|cancelled> --summary <text> [--ack <leaseId>] [--json]',
           inbox: 'dealer inbox <check|ack|list> [--mailbox <id>] [--lease <leaseId>] [--include-acked] [--json]',
           queue: QUEUE_USAGE,
+          service: SERVICE_USAGE,
           thread: 'dealer thread <show|list|prune> [<threadId>] [--force] [--json]',
           outbox: 'dealer outbox <list|flush|requeue|drop> [--network <id>] [--status queued|delivered|failed|all] [--id <messageId>] [--node <nodeId>] [--reason <text>] [--force] [--json]',
           peers: 'dealer peers <list|resolve|prune> [--network <id>] [--node <nodeId>] [--unreachable] [--json]',
@@ -1387,7 +1448,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       if (!options.runtime) offlineMailbox = ledgers.mailbox;
       return ledgers;
     };
-    if (!options.runtime && !observesState && group !== 'self-update' && !(group === 'node' && action === 'down')) {
+    if (!options.runtime && !observesState && group !== 'self-update' && group !== 'service' && !(group === 'node' && action === 'down')) {
       updateStateDir = stateDir;
     }
     const callerEnv = options.env ?? (options.runtime || options.stateDir ? {} : process.env);
@@ -1463,7 +1524,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       }
     }
     const localSetup = group === 'setup' && !['binding-preset', 'apply-preset'].includes(action);
-    const localLifecycle = group === 'node' && ['down', 'restart', 'up'].includes(action ?? '') || group === 'self-update';
+    const localLifecycle = group === 'node' && ['down', 'restart', 'up'].includes(action ?? '') || group === 'self-update' || group === 'service';
     if (!localSetup && !localLifecycle && !options.runtime && existsSync(join(stateDir, 'control.sock'))) {
       // Ordinary commands forward to the running daemon without a synchronous restart.
       const totalTimeoutMs = controlRpcTotalTimeoutMs(group, action, v);
@@ -1585,7 +1646,69 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       ));
       return 0;
     }
+    if (!options.runtime && group === 'service') {
+      const serviceAction = action ?? 'status';
+      if (!['enable', 'status', 'disable', 'repair'].includes(serviceAction) || target !== undefined) {
+        throw new Error(`Use ${SERVICE_USAGE}`);
+      }
+      const serviceOptions: DealerServiceOptions = {
+        stateDir,
+        ...(v['home-dir'] !== undefined ? { homeDir: resolve(String(v['home-dir'])) } : {}),
+        ...(v['checkout-dir'] !== undefined ? { checkoutDir: resolve(String(v['checkout-dir'])) } : {}),
+        ...(v.label !== undefined ? { label: String(v.label) } : {}),
+        ...(v['advertised-host'] !== undefined ? { advertisedHost: String(v['advertised-host']) } : {}),
+        ...(v.force === true ? { force: true } : {}),
+        ...(options.daemonStartupTimeoutMs !== undefined ? { startupTimeoutMs: options.daemonStartupTimeoutMs } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+      };
+      const hooks = defaultServiceHooks();
+      const result = serviceAction === 'status'
+        ? await inspectDealerService(serviceOptions)
+        : serviceAction === 'enable'
+          ? await enableDealerService(serviceOptions, hooks)
+          : serviceAction === 'repair'
+            ? await repairDealerService(serviceOptions, hooks)
+            : await disableDealerService(serviceOptions, hooks);
+      stdout(JSON.stringify(result, null, v.json ? undefined : 2));
+      return 0;
+    }
     if (!options.runtime && group === 'node' && action === 'up') {
+      const hasStartupConfigFlags = (['profile', 'patch', 'member', 'name', 'skills', 'port', 'advertised-host', 'gate'] as const)
+        .some(key => v[key] !== undefined);
+      if ((await probeDaemonState(stateDir)) === 'live') {
+        if (hasStartupConfigFlags) {
+          throw new Error('Node already running; stop it before changing startup configuration');
+        }
+        const ready = await waitForOwnedDaemonReady(
+          stateDir,
+          computeRuntimeFingerprint(stateDir),
+          options.daemonStartupTimeoutMs ?? DAEMON_STARTUP_TIMEOUT_MS,
+        );
+        if (ready) {
+          stdout(JSON.stringify(ready));
+          return 0;
+        }
+        const rpcStatus = await rpc(join(stateDir, 'control.sock'), ['node', 'status', '--json'], { inactivityMs: 5_000 });
+        if (rpcStatus.code !== 0) {
+          throw new Error(rpcStatus.stderr.join('\n') || `Daemon status exited ${rpcStatus.code}`);
+        }
+        stdout(rpcStatus.stdout.join('\n'));
+        return 0;
+      }
+      if (!hasStartupConfigFlags) {
+        const kickstarted = await kickstartManagedServiceIfLoaded({ stateDir });
+        if (kickstarted) {
+          const ready = await waitForSupervisedDaemonReady(
+            stateDir,
+            undefined,
+            options.daemonStartupTimeoutMs ?? DAEMON_STARTUP_TIMEOUT_MS,
+          );
+          if (ready) {
+            stdout(JSON.stringify(ready));
+            return 0;
+          }
+        }
+      }
       stdout(JSON.stringify(await launchDaemon(argv, stateDir)));
       return 0;
     }
@@ -1604,6 +1727,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       stdout(
         JSON.stringify({
           running: false,
+          supervised: false,
           profile: config.profile,
           member: config.member,
           networks: (config.networks ?? []).map((n: { networkId: string }) => n.networkId),
@@ -1615,7 +1739,13 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
     }
     if (!options.runtime && group === 'node' && action === 'down') {
       const result = await stopDaemonIfRunning(stateDir, { force: v.force === true });
-      stdout(JSON.stringify(result, null, v.json ? undefined : 2));
+      const output = result.supervised === true && result.respawned === true
+        ? {
+            ...result,
+            hint: "Daemon is supervised by keepalive and was respawned; run 'dealer service disable --json' to stop it persistently.",
+          }
+        : result;
+      stdout(JSON.stringify(output, null, v.json ? undefined : 2));
       return 0;
     }
     if (!options.runtime && group === 'node' && action === 'restart') {

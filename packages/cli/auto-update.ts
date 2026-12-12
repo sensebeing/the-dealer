@@ -279,7 +279,9 @@ function checkoutGit(root: string, args: string[]): string {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function updateCheckoutFor(options: SelfUpdateOptions): string {
+export function resolveCanonicalCheckoutDir(
+  options: { checkoutDir?: string; homeDir?: string } = {},
+): string {
   const root = dealerRootFor(options.checkoutDir);
   if (options.checkoutDir !== undefined) {
     return root;
@@ -292,6 +294,10 @@ function updateCheckoutFor(options: SelfUpdateOptions): string {
     (!existsSync(join(root, '.git')) || checkoutGit(root, ['branch', '--show-current']) !== 'main')
     ? canonical
     : root;
+}
+
+function updateCheckoutFor(options: SelfUpdateOptions): string {
+  return resolveCanonicalCheckoutDir(options);
 }
 
 const UPDATE_SOURCE_LOCK_TIMEOUT_MS = 30_000;

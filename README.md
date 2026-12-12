@@ -37,8 +37,10 @@ and ~/.local/bin/dealerd (or run `cd ~/the-dealer && npm link`).
 Install the skills with `npx skills add sensebeing/the-dealer --global --agent '*'`,
 preserving existing configuration. Follow the installed the-dealer-setup skill
 to choose a host profile (orca-dev, codex-dev, claude-dev, or antigravity-dev)
-and conversation mode (spawn, wave, fixed, or inbox-only), start dealerd, and verify
-a local loopback message.
+and conversation mode (spawn, wave, fixed, or inbox-only), start dealerd,
+enable macOS launchd keepalive (`dealer service enable --json` and verify
+`supervised: true` / `healthy: true` via `dealer service status --json`), and
+verify a local loopback message.
 ```
 
 ### Prompt 2: Invite a teammate or your second machine
@@ -73,6 +75,26 @@ In Claude Code, you can also install the skills through its plugin marketplace:
 /plugin marketplace add sensebeing/the-dealer
 /plugin install the-dealer@the-dealer
 ```
+
+### Automatic keepalive (macOS `launchd`)
+
+On macOS, `dealer node up` alone starts a detached process (`supervised: false`) that will not survive a reboot or crash. After initial setup—or to backfill an existing installation—enable the native `launchd` LaunchAgent (`~/Library/LaunchAgents/ai.sensebeing.the-dealer.plist`):
+
+```sh
+# Enable login auto-start and crash auto-recovery (safely replaces any detached dealerd)
+dealer service enable --json
+
+# Inspect plist, launchd status, PID custody, and any configuration drift
+dealer service status --json
+
+# Repair a broken/drifted plist, cleared paths, disabled override, or competing detached daemon
+dealer service repair --json
+
+# Explicitly stop dealerd and disable auto-start across reboots
+dealer service disable --json
+```
+
+When keepalive is enabled, `dealer node down` drains and stops the current incarnation and `launchd` respawns a fresh one; use `dealer service disable --json` when you want `dealerd` to stay stopped. On Linux or other platforms, run `dealerd` in the foreground under `systemd` (`INVOCATION_ID` or `DEALER_SUPERVISED=1`).
 
 ## Three progressive scenarios
 
@@ -199,8 +221,9 @@ See [the-dealer-extend](skills/the-dealer-extend/SKILL.md) and the [plugin guide
 
 | Command | Purpose |
 | --- | --- |
-| `dealer setup probe --json` | Detect installed agent CLIs and inspect redacted node configuration. |
+| `dealer setup probe --json` | Detect installed agent CLIs, keepalive status, and inspect redacted node configuration. |
 | `dealer node up --profile orca-dev --json` / `dealer node status --json` | Start `dealerd` or inspect daemon status. |
+| `dealer service <enable\|status\|disable\|repair> --json` | Enable, inspect, disable, or repair macOS `launchd` auto-start and crash keepalive. |
 | `dealer node up --advertised-host <host> --json` | Advertise a specific routable host (or set `DEALER_ADVERTISED_HOST`). |
 | `dealer network mount <id> --passphrase '<secret>' --gate approval_required --json` | Mount a network with a shared secret. |
 | `dealer project init --root <repo> --bootstrap-peers <host:port,host:port> --json` | Scaffold a project that publishes self-hosted relay seeds in `onboarding.bootstrapPeers`. |
