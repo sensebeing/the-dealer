@@ -4016,7 +4016,15 @@ test('Codex TUI composer detection handles › prompt, borderless footer, Markdo
   ]) {
     assert.equal(isCodexFooterLine(footer), true, footer);
   }
-  for (const nonFooter of ['', '  line 2', '  Context 50% used', '  foo · bar']) {
+  for (const nonFooter of [
+    '',
+    '  line 2',
+    '  Context 50% used',
+    '  foo · bar',
+    '  ctrl+c fails in this terminal',
+    '  ctrl+c to quit is broken',
+    '  ? for shortcuts is broken',
+  ]) {
     assert.equal(isCodexFooterLine(nonFooter), false, nonFooter);
   }
 
@@ -4026,6 +4034,12 @@ test('Codex TUI composer detection handles › prompt, borderless footer, Markdo
     `› Write...\n${liveFooter}`,
     `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
     `› first line\n  line 2\n${liveFooter}`,
+    '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
+    '› \n  ›\n  gpt-5-codex · 100% context left',
+    '› \n  ctrl+c fails in this terminal\n  please fix it',
+    '› \n  ctrl+c fails in this terminal',
+    `› \n  ? for shortcuts\n${liveFooter}`,
+    '› \n  ? for shortcuts\n  please fix it',
     '> Ask Codex to do anything',
     '> \n  GPT-6.3-Astra high · ~/repo · Context 50% used',
   ]) {
@@ -4037,7 +4051,7 @@ test('Codex TUI composer detection handles › prompt, borderless footer, Markdo
   );
 });
 
-test('Codex live empty composer wakes while single-line and multi-line Codex drafts block probe and wakeup', async t => {
+test('Codex live empty composer wakes while single-line, multiline, indented-›, and footer-like drafts block workspace and terminal-only wakes', async t => {
   const liveFooter = [
     '  GPT-6.3-Astra high · ~/orca/workspaces/alter-service/queenfish · Context 87% used · weekly 94% left',
     '  ← for agents · ? for shortcuts                                                    ⚠ 1 warning · f2 to view',
@@ -4051,64 +4065,73 @@ test('Codex live empty composer wakes while single-line and multi-line Codex dra
   for (const draftScreen of [
     `> Markdown quote above composer\n› fix auth\n${liveFooter}`,
     `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
+    '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
+    '› \n  ctrl+c fails in this terminal\n  please fix it',
+    `› \n  ? for shortcuts\n${liveFooter}`,
   ]) {
-    const root = directory(t);
-    const store = new MailboxStore(join(root, 'mailbox.json'));
-    const fake = fakeOrcaWorkspace(root, [
-      { handle: 'term-codex', connected: true, writable: true, agentIdentity: 'codex', preview: draftScreen },
-    ]);
-    const runner: CommandRunner = async request => {
-      if (request.args[0] === 'terminal' && request.args[1] === 'show') {
-        return { stdout: JSON.stringify({ ok: true, result: { terminal: fake.state.terminals[0] } }) };
-      }
-      if (request.args[0] === 'terminal' && request.args[1] === 'read') {
-        return {
-          stdout: JSON.stringify({
-            ok: true,
-            result: { terminal: { source: 'screen', tail: fake.state.terminals[0].preview.split('\n') } },
-          }),
-        };
-      }
-      return fake.runner(request);
-    };
-    assert.deepEqual(
-      await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', root, undefined, {
-        readScreen: true,
-        verifyComposerLast: true,
-        expectedAgent: 'codex',
-      }),
-      { idle: false, reason: 'Terminal composer has unsent draft' },
-    );
+    for (const scoped of [false, true]) {
+      const root = directory(t);
+      const store = new MailboxStore(join(root, 'mailbox.json'));
+      const fake = fakeOrcaWorkspace(root, [
+        { handle: 'term-codex', connected: true, writable: true, agentIdentity: 'codex', preview: draftScreen },
+      ]);
+      const runner: CommandRunner = async request => {
+        if (request.args[0] === 'terminal' && request.args[1] === 'show') {
+          return { stdout: JSON.stringify({ ok: true, result: { terminal: fake.state.terminals[0] } }) };
+        }
+        if (request.args[0] === 'terminal' && request.args[1] === 'read') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { terminal: { source: 'screen', tail: fake.state.terminals[0].preview.split('\n') } },
+            }),
+          };
+        }
+        return fake.runner(request);
+      };
+      assert.deepEqual(
+        await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', scoped ? root : undefined, undefined, {
+          readScreen: true,
+          verifyComposerLast: true,
+          expectedAgent: 'codex',
+        }),
+        { idle: false, reason: 'Terminal composer has unsent draft' },
+      );
 
-    const service = new WakeupRedriveService({
-      store,
-      flushIntervalMs: 100_000,
-      drivers: createTestWakeupDrivers({ commandRunner: runner }),
-    });
-    t.after(() => service.stop());
-    store.enqueue([alert('codex-draft')], {
-      mailboxId: 'terminal:term-codex',
-      wakeTarget: {
-        driver: 'orca-terminal',
-        driverConfig: { terminalHandle: 'term-codex', workspacePath: root, agent: 'codex' },
-      },
-    });
-    const blocked = await service.flushMailbox('terminal:term-codex', { force: true });
-    assert.equal(blocked.woke, false);
-    assert.equal(terminalSends(fake.state.calls).length, 0);
+      const service = new WakeupRedriveService({
+        store,
+        flushIntervalMs: 100_000,
+        drivers: createTestWakeupDrivers({ commandRunner: runner }),
+      });
+      t.after(() => service.stop());
+      store.enqueue([alert(`codex-draft-${scoped}`)], {
+        mailboxId: 'terminal:term-codex',
+        wakeTarget: {
+          driver: 'orca-terminal',
+          driverConfig: {
+            terminalHandle: 'term-codex',
+            agent: 'codex',
+            ...(scoped ? { workspacePath: root } : {}),
+          },
+        },
+      });
+      const blocked = await service.flushMailbox('terminal:term-codex', { force: true });
+      assert.equal(blocked.woke, false);
+      assert.equal(terminalSends(fake.state.calls).length, 0);
 
-    fake.state.terminals[0].preview = emptyCodexScreen;
-    assert.deepEqual(
-      await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', root, undefined, {
-        readScreen: true,
-        verifyComposerLast: true,
-        expectedAgent: 'codex',
-      }),
-      { idle: true },
-    );
-    const woke = await service.flushMailbox('terminal:term-codex', { force: true });
-    assert.equal(woke.woke, true, woke.reason);
-    assert.equal(terminalSends(fake.state.calls).length, 1);
+      fake.state.terminals[0].preview = emptyCodexScreen;
+      assert.deepEqual(
+        await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', scoped ? root : undefined, undefined, {
+          readScreen: true,
+          verifyComposerLast: true,
+          expectedAgent: 'codex',
+        }),
+        { idle: true },
+      );
+      const woke = await service.flushMailbox('terminal:term-codex', { force: true });
+      assert.equal(woke.woke, true, woke.reason);
+      assert.equal(terminalSends(fake.state.calls).length, 1);
+    }
   }
 
   // Collapsed viewport still fails closed for Codex, whereas a minimal `›` prompt does not.

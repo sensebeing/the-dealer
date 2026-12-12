@@ -705,10 +705,11 @@ the configured agent identity before pointer injection. When the target configur
 or Orca reports `agentIdentity: 'antigravity'`, rendered screens, final pre-send checks, and
 nonempty stream previews require the `> ` composer prompt. Antigravity's official mode placeholders
 count as an empty composer even when truncated with an ellipsis in a narrow terminal. For Codex
-(`agentIdentity: 'codex'`), composer inspection prefers the bottom-most Unicode `› ` (U+203A) prompt
-over any preceding ASCII `>` quote lines, recognizes Codex's closed official empty-composer
-placeholders (complete or ellipsis-truncated with at least 8 characters of prefix), and stops
-multi-line draft scanning at Codex's borderless model/context or shortcut footer lines below `› `.
+(`agentIdentity: 'codex'`), composer inspection prefers the bottom-most column-0 Unicode `› ` (U+203A) prompt
+over any preceding ASCII `>` quote lines (ignoring indented `›` continuation lines inside multiline drafts),
+recognizes Codex's closed official empty-composer placeholders (complete or ellipsis-truncated with at least
+8 characters of prefix), and strips only the validated trailing borderless footer block (at most one shortcut
+bar at the bottom and one model/context status bar immediately above it) before checking for multiline drafts.
 Preflight checks consult `orca terminal read --screen` when the stream preview would block delivery
 or shows a collapsed viewport for a recognized agent.
 The final check uses the rendered screen and Orca's UI-only `draft` field, falling back to the stream preview only when the rendered screen is unavailable or unsupported.

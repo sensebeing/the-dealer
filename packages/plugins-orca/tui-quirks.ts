@@ -7,7 +7,8 @@ function findOrcaComposerPrompt(
 ): { index: number; firstLine: string; glyph: '>' | '›' } | undefined {
   if (agentIdentity === 'codex') {
     for (let i = lines.length - 1; i >= 0; i--) {
-      const match = /^\s*›\s*(.*)$/.exec(lines[i]);
+      // Codex renders the composer glyph at column 0; multiline draft continuations are indented.
+      const match = /^›\s*(.*)$/.exec(lines[i]);
       if (match) return { index: i, firstLine: match[1].trim(), glyph: '›' };
     }
   }
@@ -23,22 +24,35 @@ export function hasOrcaComposerPrompt(preview: string, agentIdentity?: unknown):
 }
 
 const CODEX_STATUS_BAR_PATTERN = /\bContext\s+\d+%|\b\d+%\s+(?:used|left)\b|\bcontext\s+left\b/i;
-const CODEX_SHORTCUT_BAR_PREFIXES = [
-  '? for shortcuts',
-  '← for agents',
-  'ctrl+',
-  'shift+tab',
-  'tab to queue',
-  'esc to interrupt',
-] as const;
+const CODEX_SHORTCUT_BAR_PATTERN =
+  /^(?:(?:\? for shortcuts|← for agents|shift\+tab to cycle|tab to queue(?: message)?|esc to interrupt)|ctrl\+[a-z?]\s+(?:to\s+\w+|for\s+\w+|newline|quit|exit))(?:$|\s+·\s+|\s{2,})/i;
+
+function isCodexStatusBarLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.includes('·') && CODEX_STATUS_BAR_PATTERN.test(trimmed);
+}
+
+function isCodexShortcutBarLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.length > 0 && CODEX_SHORTCUT_BAR_PATTERN.test(trimmed);
+}
 
 /** Recognize Codex's borderless model/context and shortcut footer lines below `› `. */
 export function isCodexFooterLine(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed) return false;
-  if (trimmed.includes('·') && CODEX_STATUS_BAR_PATTERN.test(trimmed)) return true;
-  const lower = trimmed.toLowerCase();
-  return CODEX_SHORTCUT_BAR_PREFIXES.some(prefix => lower.startsWith(prefix));
+  return isCodexStatusBarLine(line) || isCodexShortcutBarLine(line);
+}
+
+/**
+ * Strip only the validated trailing Codex footer region (at most one shortcut bar at the
+ * bottom and at most one model/context status bar immediately above it) so footer-like
+ * continuation lines inside an actual multiline draft are never skipped.
+ */
+function stripTrailingCodexFooter(afterPrompt: readonly string[]): readonly string[] {
+  let end = afterPrompt.length;
+  while (end > 0 && afterPrompt[end - 1].trim() === '') end--;
+  if (end > 0 && isCodexShortcutBarLine(afterPrompt[end - 1])) end--;
+  if (end > 0 && isCodexStatusBarLine(afterPrompt[end - 1])) end--;
+  return afterPrompt.slice(0, end);
 }
 
 /** A human draft or unconfirmed Pilot recommendation owns the composer until submitted. */
@@ -46,12 +60,15 @@ export function isOrcaComposerEmpty(preview: string, agentIdentity?: unknown): b
   const lines = preview.split(/\r?\n/);
   const prompt = findOrcaComposerPrompt(lines, agentIdentity);
   if (!prompt) return true;
-  const stopOnCodexFooter = agentIdentity === 'codex' && prompt.glyph === '›';
-  for (const line of lines.slice(prompt.index + 1)) {
-    if (/^\s*[─━═\-]{5,}\s*$/.test(line)) break;
-    if (stopOnCodexFooter && isCodexFooterLine(line)) break;
-    if (line.trim()) return false;
-  }
+  const afterPrompt = lines.slice(prompt.index + 1);
+  const separatorIndex = afterPrompt.findIndex(line => /^\s*[─━═\-]{5,}\s*$/.test(line));
+  const composerContinuation =
+    separatorIndex !== -1
+      ? afterPrompt.slice(0, separatorIndex)
+      : agentIdentity === 'codex' && prompt.glyph === '›'
+        ? stripTrailingCodexFooter(afterPrompt)
+        : afterPrompt;
+  if (composerContinuation.some(line => line.trim())) return false;
   const promptLine = `${prompt.glyph} ${prompt.firstLine}`;
   return (
     prompt.firstLine === '' ||
