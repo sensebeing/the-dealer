@@ -1,28 +1,63 @@
 import { singleLine } from '../subprocess/index.ts';
 export { trustAntigravityWorkspace, defaultAgentLaunchCommand } from '../plugins-agent-host/hosts.ts';
 
-function findOrcaComposerPrompt(lines: string[]): { index: number; firstLine: string } | undefined {
+function findOrcaComposerPrompt(
+  lines: string[],
+  agentIdentity?: unknown,
+): { index: number; firstLine: string; glyph: '>' | '›' } | undefined {
+  if (agentIdentity === 'codex') {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const match = /^\s*›\s*(.*)$/.exec(lines[i]);
+      if (match) return { index: i, firstLine: match[1].trim(), glyph: '›' };
+    }
+  }
   for (let i = lines.length - 1; i >= 0; i--) {
     const match = /^\s*>\s*(.*)$/.exec(lines[i]);
-    if (match) return { index: i, firstLine: match[1].trim() };
+    if (match) return { index: i, firstLine: match[1].trim(), glyph: '>' };
   }
   return undefined;
 }
 
-export function hasOrcaComposerPrompt(preview: string): boolean {
-  return findOrcaComposerPrompt(preview.split(/\r?\n/)) !== undefined;
+export function hasOrcaComposerPrompt(preview: string, agentIdentity?: unknown): boolean {
+  return findOrcaComposerPrompt(preview.split(/\r?\n/), agentIdentity) !== undefined;
+}
+
+const CODEX_STATUS_BAR_PATTERN = /\bContext\s+\d+%|\b\d+%\s+(?:used|left)\b|\bcontext\s+left\b/i;
+const CODEX_SHORTCUT_BAR_PREFIXES = [
+  '? for shortcuts',
+  '← for agents',
+  'ctrl+',
+  'shift+tab',
+  'tab to queue',
+  'esc to interrupt',
+] as const;
+
+/** Recognize Codex's borderless model/context and shortcut footer lines below `› `. */
+export function isCodexFooterLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('·') && CODEX_STATUS_BAR_PATTERN.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  return CODEX_SHORTCUT_BAR_PREFIXES.some(prefix => lower.startsWith(prefix));
 }
 
 /** A human draft or unconfirmed Pilot recommendation owns the composer until submitted. */
 export function isOrcaComposerEmpty(preview: string, agentIdentity?: unknown): boolean {
   const lines = preview.split(/\r?\n/);
-  const prompt = findOrcaComposerPrompt(lines);
+  const prompt = findOrcaComposerPrompt(lines, agentIdentity);
   if (!prompt) return true;
+  const stopOnCodexFooter = agentIdentity === 'codex' && prompt.glyph === '›';
   for (const line of lines.slice(prompt.index + 1)) {
     if (/^\s*[─━═\-]{5,}\s*$/.test(line)) break;
+    if (stopOnCodexFooter && isCodexFooterLine(line)) break;
     if (line.trim()) return false;
   }
-  return prompt.firstLine === '' || isAntigravityModePlaceholder('> ' + prompt.firstLine, agentIdentity);
+  const promptLine = `${prompt.glyph} ${prompt.firstLine}`;
+  return (
+    prompt.firstLine === '' ||
+    isAntigravityModePlaceholder(promptLine, agentIdentity) ||
+    isCodexComposerPlaceholder(promptLine, agentIdentity)
+  );
 }
 
 /**
@@ -51,6 +86,43 @@ export function isAntigravityModePlaceholder(previewLine: string, agentIdentity?
   if (modeIndex === -1 || prefix.trimEnd().length <= modeIndex + modeSeparator.length) return false;
 
   for (const placeholder of ANTIGRAVITY_MODE_PLACEHOLDERS) {
+    if (prefix.length < placeholder.length && placeholder.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+/**
+ * Codex CLI (codex-cli >= 0.177.3) renders these official empty-composer placeholders after
+ * its Unicode `› ` (U+203A) prompt, optionally truncating them with an ellipsis on narrow tabs.
+ * Only this closed vocabulary identifies placeholders; short user drafts stay protected.
+ */
+const CODEX_COMPOSER_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  'Ask Codex to do anything',
+  'Write tests for @filename',
+  'Explain this codebase',
+  'Find and fix a bug in @filename',
+  'Summarize recent commits',
+  'Improve documentation in @filename',
+]);
+
+const MIN_CODEX_PLACEHOLDER_PREFIX_LENGTH = 8;
+
+/**
+ * Recognize complete or ellipsis-truncated official placeholders on a Codex (`› `) composer.
+ * Matches `isAntigravityModePlaceholder(previewLine, agentIdentity)`, stripping an optional
+ * leading `› ` prompt while rejecting ASCII `>` lines and non-Codex agents.
+ */
+export function isCodexComposerPlaceholder(previewLine: string, agentIdentity?: unknown): boolean {
+  if (agentIdentity !== 'codex') return false;
+  const normalized = singleLine(previewLine).replace(/^›\s*/, '');
+  if (CODEX_COMPOSER_PLACEHOLDERS.has(normalized)) return true;
+
+  const prefix = normalized.replace(/(?:\.\.\.|…)$/, '');
+  if (prefix === normalized || prefix.trimEnd().length < MIN_CODEX_PLACEHOLDER_PREFIX_LENGTH) {
+    return false;
+  }
+
+  for (const placeholder of CODEX_COMPOSER_PLACEHOLDERS) {
     if (prefix.length < placeholder.length && placeholder.startsWith(prefix)) return true;
   }
   return false;

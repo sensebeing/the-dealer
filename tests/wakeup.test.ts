@@ -5,7 +5,7 @@ import { Kernel } from '../packages/kernel/index.ts';
 import { createDispatcherPlugin } from '../packages/dispatcher/index.ts';
 import { createDedupCasPolicyPlugin, DEDUP_CAS_DUPLICATE_DETAIL } from '../packages/plugins-policy/index.ts';
 import type { NodeService } from '../packages/core-types/index.ts';
-import { buildOrcaAgentLaunchCommand, canUseNativeOrcaAgentLaunch, classifyOrcaAgentActivity, launchNativeOrcaAgentTerminal, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, isAntigravityModePlaceholder, isOrcaComposerEmpty, probeOrcaTerminalIdle, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
+import { buildOrcaAgentLaunchCommand, canUseNativeOrcaAgentLaunch, classifyOrcaAgentActivity, launchNativeOrcaAgentTerminal, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, hasOrcaComposerPrompt, isAntigravityModePlaceholder, isCodexComposerPlaceholder, isCodexFooterLine, isOrcaComposerEmpty, probeOrcaTerminalIdle, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
 import { CommandNotStartedError, runCommand } from '../packages/subprocess/index.ts';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -3937,6 +3937,202 @@ test('only full or ellipsis-truncated official Antigravity mode placeholders rel
   for (const otherAgent of ['claude', 'codex', undefined]) {
     assert.equal(isAntigravityModePlaceholder(placeholders[0], otherAgent), false, String(otherAgent));
     assert.equal(isAntigravityModePlaceholder(narrowAntigravityPlaceholder, otherAgent), false, String(otherAgent));
+  }
+});
+
+test('only full or sufficiently long ellipsis-truncated official Codex placeholders relax the draft guard', () => {
+  const placeholders = [
+    'Ask Codex to do anything',
+    'Write tests for @filename',
+    'Explain this codebase',
+    'Find and fix a bug in @filename',
+    'Summarize recent commits',
+    'Improve documentation in @filename',
+  ];
+  for (const body of placeholders) {
+    const line = `› ${body}`;
+    assert.equal(isCodexComposerPlaceholder(line, 'codex'), true, line);
+    assert.equal(isCodexComposerPlaceholder(body, 'codex'), true, body);
+    assert.equal(isCodexComposerPlaceholder(`> ${body}`, 'codex'), false, `> ${body}`);
+    for (const ellipsis of ['...', '…']) {
+      const truncated = `› ${body.slice(0, 12)}${ellipsis}`;
+      assert.equal(isCodexComposerPlaceholder(truncated, 'codex'), true, truncated);
+      assert.equal(isCodexComposerPlaceholder(`${line}${ellipsis}`, 'codex'), false, `${line}${ellipsis}`);
+    }
+  }
+  assert.equal(isCodexComposerPlaceholder('› Ask Codex to do…', 'codex'), true);
+  assert.equal(isCodexComposerPlaceholder('› Ask Code…', 'codex'), true);
+  for (const draft of [
+    '› Ask...',
+    '› Write...',
+    '› Ask Cod...',
+    '› Ask Cod…',
+    '› Explain ...',
+    '› Ask Codex to do',
+    '› Ask Codex to fix bug...',
+    '› fix auth',
+    '> Ask Codex to do anything',
+  ]) {
+    assert.equal(isCodexComposerPlaceholder(draft, 'codex'), false, draft);
+  }
+  for (const otherAgent of ['antigravity', 'claude', undefined]) {
+    assert.equal(isCodexComposerPlaceholder('› Ask Codex to do anything', otherAgent), false, String(otherAgent));
+    assert.equal(isCodexComposerPlaceholder('› Ask Codex to do…', otherAgent), false, String(otherAgent));
+  }
+});
+
+test('Codex TUI composer detection handles › prompt, borderless footer, Markdown quotes, and unsent drafts', () => {
+  const liveFooter = [
+    '  GPT-6.3-Astra high · ~/orca/workspaces/alter-service/queenfish · Context 87% used · weekly 94% left',
+    '  ← for agents · ? for shortcuts                                                    ⚠ 1 warning · f2 to view',
+  ].join('\n');
+  const liveEmptyScreen = [
+    'Summary:',
+    '> quoted line from previous assistant response',
+    '',
+    '› Ask Codex to do anything',
+    liveFooter,
+  ].join('\n');
+
+  assert.equal(hasOrcaComposerPrompt(liveEmptyScreen, 'codex'), true);
+  assert.equal(hasOrcaComposerPrompt('›', 'codex'), true);
+  assert.equal(hasOrcaComposerPrompt('›', 'antigravity'), false);
+  assert.equal(isOrcaComposerEmpty(liveEmptyScreen, 'codex'), true);
+  assert.equal(isOrcaComposerEmpty(`> quote\n› Ask Codex to do…\n${liveFooter}`, 'codex'), true);
+  assert.equal(isOrcaComposerEmpty(`› \n${liveFooter}`, 'codex'), true);
+  assert.equal(isOrcaComposerEmpty(`› \n\n${liveFooter}`, 'codex'), true);
+  assert.equal(isOrcaComposerEmpty('› Ask Codex to do anything\n  gpt-5-codex · 100% context left\n  ? for shortcuts', 'codex'), true);
+
+  for (const footer of [
+    '  GPT-6.3-Astra high · ~/repo · Context 87% used · weekly 94% left',
+    '  gpt-5-codex · 100% context left',
+    '  GPT-5 · ~/repo · 42% left',
+    '  ← for agents · ? for shortcuts',
+    '  ? for shortcuts',
+    '  ctrl+c to quit',
+    '  shift+tab to cycle',
+    '  tab to queue',
+    '  esc to interrupt',
+  ]) {
+    assert.equal(isCodexFooterLine(footer), true, footer);
+  }
+  for (const nonFooter of ['', '  line 2', '  Context 50% used', '  foo · bar']) {
+    assert.equal(isCodexFooterLine(nonFooter), false, nonFooter);
+  }
+
+  for (const draftPreview of [
+    `› fix auth\n${liveFooter}`,
+    `› Ask...\n${liveFooter}`,
+    `› Write...\n${liveFooter}`,
+    `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
+    `› first line\n  line 2\n${liveFooter}`,
+    '> Ask Codex to do anything',
+    '> \n  GPT-6.3-Astra high · ~/repo · Context 50% used',
+  ]) {
+    assert.equal(isOrcaComposerEmpty(draftPreview, 'codex'), false, draftPreview);
+  }
+  assert.equal(
+    isOrcaComposerEmpty('> \n  GPT-6.3-Astra high · ~/repo · Context 50% used', 'antigravity'),
+    false,
+  );
+});
+
+test('Codex live empty composer wakes while single-line and multi-line Codex drafts block probe and wakeup', async t => {
+  const liveFooter = [
+    '  GPT-6.3-Astra high · ~/orca/workspaces/alter-service/queenfish · Context 87% used · weekly 94% left',
+    '  ← for agents · ? for shortcuts                                                    ⚠ 1 warning · f2 to view',
+  ].join('\n');
+  const emptyCodexScreen = [
+    '> Markdown quote above composer',
+    '› Ask Codex to do anything',
+    liveFooter,
+  ].join('\n');
+
+  for (const draftScreen of [
+    `> Markdown quote above composer\n› fix auth\n${liveFooter}`,
+    `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
+  ]) {
+    const root = directory(t);
+    const store = new MailboxStore(join(root, 'mailbox.json'));
+    const fake = fakeOrcaWorkspace(root, [
+      { handle: 'term-codex', connected: true, writable: true, agentIdentity: 'codex', preview: draftScreen },
+    ]);
+    const runner: CommandRunner = async request => {
+      if (request.args[0] === 'terminal' && request.args[1] === 'show') {
+        return { stdout: JSON.stringify({ ok: true, result: { terminal: fake.state.terminals[0] } }) };
+      }
+      if (request.args[0] === 'terminal' && request.args[1] === 'read') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { terminal: { source: 'screen', tail: fake.state.terminals[0].preview.split('\n') } },
+          }),
+        };
+      }
+      return fake.runner(request);
+    };
+    assert.deepEqual(
+      await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', root, undefined, {
+        readScreen: true,
+        verifyComposerLast: true,
+        expectedAgent: 'codex',
+      }),
+      { idle: false, reason: 'Terminal composer has unsent draft' },
+    );
+
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+    store.enqueue([alert('codex-draft')], {
+      mailboxId: 'terminal:term-codex',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        driverConfig: { terminalHandle: 'term-codex', workspacePath: root, agent: 'codex' },
+      },
+    });
+    const blocked = await service.flushMailbox('terminal:term-codex', { force: true });
+    assert.equal(blocked.woke, false);
+    assert.equal(terminalSends(fake.state.calls).length, 0);
+
+    fake.state.terminals[0].preview = emptyCodexScreen;
+    assert.deepEqual(
+      await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', root, undefined, {
+        readScreen: true,
+        verifyComposerLast: true,
+        expectedAgent: 'codex',
+      }),
+      { idle: true },
+    );
+    const woke = await service.flushMailbox('terminal:term-codex', { force: true });
+    assert.equal(woke.woke, true, woke.reason);
+    assert.equal(terminalSends(fake.state.calls).length, 1);
+  }
+
+  // Collapsed viewport still fails closed for Codex, whereas a minimal `›` prompt does not.
+  for (const [tail, expected] of [
+    [['?'], { idle: false, reason: 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)' }],
+    [['›'], { idle: true }],
+  ] as const) {
+    const runner: CommandRunner = async request => {
+      if (request.args[0] === 'terminal' && request.args[1] === 'show') {
+        return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-codex', connected: true, writable: true } } }) };
+      }
+      if (request.args[0] === 'terminal' && request.args[1] === 'read') {
+        return { stdout: JSON.stringify({ ok: true, result: { terminal: { source: 'screen', tail } } }) };
+      }
+      return { stdout: '{"ok":true}' };
+    };
+    assert.deepEqual(
+      await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', undefined, undefined, {
+        readScreen: true,
+        verifyComposerLast: true,
+        expectedAgent: 'codex',
+      }),
+      expected,
+    );
   }
 });
 
