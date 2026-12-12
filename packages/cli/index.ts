@@ -44,7 +44,7 @@ export * from './setup.ts';
 export * from './auto-update.ts';
 export * from './service.ts';
 
-const booleanFlags = ['json', 'quiet', 'force', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable', 'default-for-member'] as const;
+const booleanFlags = ['json', 'quiet', 'force', 'hold', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable', 'default-for-member'] as const;
 const stringFlags = [
   'host', 'mode', 'workspace-path', 'agent', 'agent-profile', 'target-bot', 'session-id', 'max-concurrency', 'peer-member',
   'thread', 'idempotency-key',
@@ -594,8 +594,8 @@ async function waitForDaemonStopped(
 
 export async function stopDaemonIfRunning(
   stateDir: string,
-  options: { force?: boolean } = {},
-): Promise<{ running: boolean; stopped: boolean; pid?: number; respawned?: boolean; deferred?: boolean; supervised?: boolean }> {
+  options: { force?: boolean; hold?: boolean } = {},
+): Promise<{ running: boolean; stopped: boolean; pid?: number; respawned?: boolean; deferred?: boolean; supervised?: boolean; held?: boolean }> {
   const probe = await probeDaemonState(stateDir);
   if (probe === 'absent') {
     return { running: false, stopped: false };
@@ -614,10 +614,12 @@ export async function stopDaemonIfRunning(
   let supervised = targetRecord?.supervised === true;
   let targetAlreadyStopped = false;
   let drainDeferred = false;
+  let held = false;
   try {
     // The daemon answers only after its own drain decision, which can take several seconds;
     // /cli-stream keepalives reset this inactivity window while it drains.
-    const result = await rpc(join(stateDir, 'control.sock'), ['node', 'down', '--json'], {
+    const downArgs = options.hold === true ? ['node', 'down', '--hold', '--json'] : ['node', 'down', '--json'];
+    const result = await rpc(join(stateDir, 'control.sock'), downArgs, {
       inactivityMs: 20_000,
       totalTimeoutMs: DEFAULT_RPC_TOTAL_TIMEOUT_MS,
       ...(targetInstanceId ? { expectedInstance: targetInstanceId } : {}),
@@ -633,6 +635,9 @@ export async function stopDaemonIfRunning(
       }
       if (parsed.deferred === true) {
         drainDeferred = true;
+      }
+      if (parsed.held === true) {
+        held = true;
       }
       if (typeof parsed.pid === 'number') {
         pid = parsed.pid;
@@ -671,6 +676,7 @@ export async function stopDaemonIfRunning(
     ...(pid ? { pid } : {}),
     ...(stopped && stillRunning ? { respawned: true } : {}),
     ...(supervised ? { supervised: true } : {}),
+    ...(held && stopped && !stillRunning ? { held: true } : {}),
   };
 }
 
@@ -1864,6 +1870,18 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
           const drained = await runtime.drainForStop({ callerControlRequests: 1 });
           if (!drained) {
             result = { ok: false, stopping: false, deferred: true, pid: process.pid, instanceId };
+          } else if (v.hold === true) {
+            // Quiesce completely while staying alive until the supervisor unloads this process
+            // via SIGTERM, preventing a KeepAlive respawn between drain and launchctl bootout.
+            result = { ok: true, stopping: true, held: true, pid: process.pid, instanceId, supervised: runtime.supervised };
+            setImmediate(() => {
+              const safetyTimer = setTimeout(() => process.exit(0), 30_000);
+              void runtime.stop().catch(error => {
+                runtime.lastError = String(error);
+                clearTimeout(safetyTimer);
+                process.exit(1);
+              });
+            });
           } else {
             result = { ok: true, stopping: true, pid: process.pid, instanceId, supervised: runtime.supervised };
             setImmediate(() => {

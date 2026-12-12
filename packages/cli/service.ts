@@ -100,8 +100,8 @@ export interface DealerServiceOptions {
 export interface DealerServiceLifecycleHooks {
   stopDaemon(
     stateDir: string,
-    options?: { force?: boolean },
-  ): Promise<{ running: boolean; stopped: boolean; pid?: number; respawned?: boolean; deferred?: boolean; supervised?: boolean }>;
+    options?: { force?: boolean; hold?: boolean },
+  ): Promise<{ running: boolean; stopped: boolean; pid?: number; respawned?: boolean; deferred?: boolean; supervised?: boolean; held?: boolean }>;
   waitForStopped(stateDir: string, timeoutMs?: number): Promise<boolean>;
   waitForReady(stateDir: string, checkoutDir: string, timeoutMs?: number): Promise<unknown | undefined>;
   cleanupStaleState?(stateDir: string): Promise<void>;
@@ -968,38 +968,110 @@ async function bootstrapWithRetry(
   throw new Error(formatCommandFailure(`launchctl bootstrap ${domainTarget} ${plistPath}`, lastResult!));
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 10_000): Promise<boolean> {
+  if (pid === process.pid) {
+    return true;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) {
+      return true;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  return !isProcessAlive(pid);
+}
+
 /**
- * Drain the live daemon before unloading or mutating its LaunchAgent. If a supervisor
- * replacement was already running (or immediately respawned with `running: true`), retry
- * graceful drain on the replacement once; never fall through to an unfenced `bootout`
- * SIGTERM while a live, un-drained replacement still owns `stateDir` without `--force`.
+ * Drain the live daemon before unloading or mutating its LaunchAgent. When unloading a loaded
+ * KeepAlive job, passes `hold: true` so the drained, fully quiesced incarnation stays alive
+ * until `launchctl bootout` unloads the job and delivers SIGTERM—preventing launchd from
+ * spawning an unfenced successor between drain and unload. Also fences any replacement that
+ * appears after `running: false` and before `bootout`, deferring rather than issuing unfenced
+ * SIGTERM without `--force`.
  */
 async function drainDaemonBeforeSupervisorUnload(
   stateDir: string,
   hooks: Pick<DealerServiceLifecycleHooks, 'stopDaemon'>,
-): Promise<{ ok: true } | { ok: false; deferred: true }> {
+  holdForUnload: boolean,
+): Promise<{ ok: true; heldPid?: number } | { ok: false; deferred: true }> {
   const maxDrainAttempts = 2;
   for (let attempt = 1; attempt <= maxDrainAttempts; attempt += 1) {
-    const stopped = await hooks.stopDaemon(stateDir, { force: false });
+    const stopped = await hooks.stopDaemon(stateDir, {
+      force: false,
+      ...(holdForUnload ? { hold: true } : {}),
+    });
     if (stopped.deferred) {
       return { ok: false, deferred: true };
     }
     if (!stopped.running) {
-      return { ok: true };
+      // Catch a replacement that claimed stateDir after the drain returned running:false.
+      if (liveDaemonOwner(stateDir) !== undefined) {
+        if (attempt < maxDrainAttempts) {
+          continue;
+        }
+        return { ok: false, deferred: true };
+      }
+      return {
+        ok: true,
+        ...(stopped.held && typeof stopped.pid === 'number' ? { heldPid: stopped.pid } : {}),
+      };
     }
     if (stopped.respawned && attempt < maxDrainAttempts) {
-      // Custody changed to a replacement incarnation before or during drain; attempt to
-      // drain that replacement cleanly before deciding whether to defer.
       continue;
     }
     if (stopped.respawned) {
-      // A live replacement still owns stateDir without having quiesced; refuse to
-      // terminate it with an unfenced SIGTERM unless --force is explicitly passed.
       return { ok: false, deferred: true };
     }
     throw new Error(`Existing daemon in ${stateDir} did not stop; retry or pass --force`);
   }
   return { ok: false, deferred: true };
+}
+
+async function unloadLoadedServiceSafely(
+  runner: CommandRunner,
+  target: ResolvedServiceTarget & { serviceTarget: string },
+  options: DealerServiceOptions,
+  hooks: DealerServiceLifecycleHooks,
+  alreadyDrained: boolean,
+): Promise<{ ok: true; bootedOut: boolean } | { ok: false; deferred: true }> {
+  let heldPid: number | undefined;
+  if (!options.force) {
+    if (alreadyDrained || liveDaemonOwner(target.stateDir) !== undefined) {
+      const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks, true);
+      if (!drain.ok) {
+        return { ok: false, deferred: true };
+      }
+      heldPid = drain.heldPid;
+    }
+    // Final fence immediately before bootout: if a successor appeared after running:false
+    // (for example on a non-held exit or during ThrottleInterval), drain it once or defer
+    // instead of terminating an unfenced serving daemon with SIGTERM.
+    if (liveDaemonOwner(target.stateDir) !== undefined) {
+      const secondDrain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks, true);
+      if (!secondDrain.ok || liveDaemonOwner(target.stateDir) !== undefined) {
+        return { ok: false, deferred: true };
+      }
+      heldPid = secondDrain.heldPid ?? heldPid;
+    }
+  }
+  const bootedOut = await bootoutIfLoaded(runner, target.serviceTarget, target.env);
+  if (heldPid !== undefined) {
+    await waitForPidExit(heldPid, 10_000);
+  }
+  if (bootedOut) {
+    await hooks.waitForStopped(target.stateDir, 10_000);
+  }
+  return { ok: true, bootedOut };
 }
 
 async function convergeManagedService(
@@ -1032,11 +1104,18 @@ async function convergeManagedService(
     return { action, changed: false, status: before };
   }
 
-  // Route every running daemon (supervised or detached, including supervisor replacements)
-  // through incarnation-bound graceful drain BEFORE booting out or mutating the LaunchAgent,
-  // so busy dispatches/wakeups are never aborted unless --force is explicitly supplied.
-  if (before.running && !options.force) {
-    const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks);
+  if (before.loaded) {
+    const unloaded = await unloadLoadedServiceSafely(runner, target, options, hooks, before.running);
+    if (!unloaded.ok) {
+      return {
+        action,
+        changed: false,
+        deferred: true,
+        status: await inspectDealerService(options),
+      };
+    }
+  } else if (before.running && !options.force) {
+    const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks, false);
     if (!drain.ok) {
       return {
         action,
@@ -1045,11 +1124,6 @@ async function convergeManagedService(
         status: await inspectDealerService(options),
       };
     }
-  }
-
-  if (before.loaded) {
-    await bootoutIfLoaded(runner, target.serviceTarget, target.env);
-    await hooks.waitForStopped(target.stateDir, 10_000);
   }
 
   if (liveDaemonOwner(target.stateDir)) {
@@ -1126,10 +1200,24 @@ export async function disableDealerService(
   const runner = options.commandRunner ?? runCommand;
   const before = await inspectDealerService(options);
 
-  // Drain any live daemon (including supervisor replacements) BEFORE disabling or booting
-  // out the LaunchAgent so active dispatches/wakeups never suffer unfenced SIGTERM without --force.
-  if (before.running && !options.force) {
-    const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks);
+  // Drain & hold any loaded supervised daemon BEFORE booting out (so KeepAlive cannot
+  // respawn an unfenced successor before bootout), then disable and remove the plist.
+  let bootedOut = false;
+  if (before.loaded) {
+    const unloaded = await unloadLoadedServiceSafely(runner, target, options, hooks, before.running);
+    if (!unloaded.ok) {
+      return {
+        action: 'disable',
+        changed: false,
+        disabled: false,
+        stopped: false,
+        deferred: true,
+        status: await inspectDealerService(options),
+      };
+    }
+    bootedOut = unloaded.bootedOut;
+  } else if (before.running && !options.force) {
+    const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks, false);
     if (!drain.ok) {
       return {
         action: 'disable',
@@ -1147,14 +1235,9 @@ export async function disableDealerService(
     throw new Error(formatCommandFailure(`launchctl disable ${target.serviceTarget}`, disableResult));
   }
 
-  const bootedOut = await bootoutIfLoaded(runner, target.serviceTarget, target.env);
   const hadPlist = existsSync(target.plistPath);
   if (hadPlist) {
     rmSync(target.plistPath, { force: true });
-  }
-
-  if (bootedOut) {
-    await hooks.waitForStopped(target.stateDir, 10_000);
   }
 
   let deferred = false;

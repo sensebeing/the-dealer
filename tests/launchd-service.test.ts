@@ -434,6 +434,83 @@ test('supervised replacement (respawned:true) is drained before bootout and defe
   assert.equal(existsSync(plistPath), false);
 });
 
+test('unloadLoadedServiceSafely requests hold:true, catches a replacement appearing after running:false before bootout, and real node down --hold keeps quiesced daemon alive until SIGTERM', async t => {
+  const root = makeTempDir('dealer-service-hold-');
+  const homeDir = join(root, 'home');
+  const stateDir = join(homeDir, '.dealer');
+  const realStateDir = join(root, 'real-hold-daemon');
+  mkdirSync(join(homeDir, 'Library', 'LaunchAgents'), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(realStateDir, { recursive: true, mode: 0o700 });
+  t.after(async () => {
+    await stopDaemonIfRunning(realStateDir, { force: true }).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1. Replacement appearing after running:false and before bootout is caught and deferred (never unfenced bootout).
+  const plistPath = join(homeDir, 'Library', 'LaunchAgents', `${DEFAULT_LAUNCHD_LABEL}.plist`);
+  writeFileSync(plistPath, renderLaunchAgentPlist({
+    label: DEFAULT_LAUNCHD_LABEL,
+    nodePath: process.execPath,
+    dealerdPath: join(WORKTREE_ROOT, 'bin', 'dealerd.js'),
+    stateDir,
+    homeDir,
+    logPath: join(stateDir, 'logs', 'dealerd.log'),
+    pathEnv: buildLaunchdPath(process.env, homeDir, process.execPath),
+  }), 'utf8');
+  writeFakeLiveLock(stateDir, { pid: process.pid, supervised: true });
+
+  const fakeState = { loaded: true, disabled: false, pid: process.pid as number | null };
+  const { runner, calls } = createFakeLaunchctlRunner(fakeState);
+  const holdFlags: Array<boolean | undefined> = [];
+  const lateReplacementHooks: DealerServiceLifecycleHooks = {
+    stopDaemon: async (dir, opts) => {
+      holdFlags.push(opts?.hold);
+      // Simulate an unfenced replacement claiming runtime.lock right as the drain reports running:false.
+      writeFakeLiveLock(dir, { pid: process.pid, instanceId: `late-replacement-${holdFlags.length}`, supervised: true });
+      return { running: false, stopped: true, supervised: true };
+    },
+    waitForStopped: async () => true,
+    waitForReady: async () => ({ running: true, supervised: true }),
+  };
+
+  const startIdx = calls.length;
+  const deferred = await disableDealerService({
+    stateDir,
+    homeDir,
+    checkoutDir: WORKTREE_ROOT,
+    platform: 'darwin',
+    uid: 501,
+    commandRunner: runner,
+  }, lateReplacementHooks);
+  assert.equal(deferred.deferred, true);
+  assert.equal(deferred.disabled, false);
+  assert.ok(holdFlags.length >= 2 && holdFlags.every(flag => flag === true), 'loaded unload must request hold:true');
+  assert.equal(calls.slice(startIdx).some(c => c.args[0] === 'bootout' || c.args[0] === 'disable'), false);
+  assert.equal(existsSync(plistPath), true);
+
+  // 2. Real daemon `node down --hold` quiesces (releases control.sock & runtime.lock) while staying alive until SIGTERM.
+  const boot = await runCliJson(
+    ['node', 'up', '--profile', 'headless-relay', '--member', 'hold-test', '--advertised-host', '127.0.0.1'],
+    realStateDir,
+  );
+  assert.equal(boot.code, 0, boot.stderr);
+  const owner = liveDaemonOwner(realStateDir);
+  assert.ok(owner?.pid);
+
+  const held = await stopDaemonIfRunning(realStateDir, { hold: true });
+  assert.equal(held.stopped, true);
+  assert.equal(held.running, false);
+  assert.equal(held.held, true);
+  assert.equal(held.pid, owner.pid);
+  assert.equal(liveDaemonOwner(realStateDir), undefined, 'quiesced daemon must release runtime.lock');
+  assert.equal(existsSync(join(realStateDir, 'control.sock')), false, 'quiesced daemon must close control.sock');
+  assert.equal(isPidAlive(owner.pid), true, 'held daemon must stay alive until supervisor SIGTERM');
+
+  process.kill(owner.pid, 'SIGTERM');
+  await waitUntil(() => !isPidAlive(owner.pid), 'held daemon to exit cleanly on SIGTERM', 5_000, 50);
+});
+
 test('startManagedServiceIfPresent discovers custom labels, enforces custody boundaries, and never falls back silently', async t => {
   const root = makeTempDir('dealer-service-custody-');
   const homeDir = join(root, 'home');
