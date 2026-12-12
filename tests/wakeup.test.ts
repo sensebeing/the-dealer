@@ -4040,6 +4040,8 @@ test('Codex TUI composer detection handles › prompt, borderless footer, Markdo
     '› \n  ctrl+c fails in this terminal',
     `› \n  ? for shortcuts\n${liveFooter}`,
     '› \n  ? for shortcuts\n  please fix it',
+    '> previous quote\n› \n  -----\n  unsent instructions\n  gpt-5-codex · 100% context left\n  ? for shortcuts',
+    '› \n  ─────\n  unsent instructions\n  gpt-5-codex · 100% context left\n  ? for shortcuts',
     '> Ask Codex to do anything',
     '> \n  GPT-6.3-Astra high · ~/repo · Context 50% used',
   ]) {
@@ -4073,6 +4075,7 @@ test('Codex live empty composer wakes while single-line, task-like, multiline, i
     '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
     '› \n  ctrl+c fails in this terminal\n  please fix it',
     `› \n  ? for shortcuts\n${liveFooter}`,
+    '> previous quote\n› \n  -----\n  unsent instructions\n  gpt-5-codex · 100% context left\n  ? for shortcuts',
   ]) {
     for (const scoped of [false, true]) {
       const root = directory(t);

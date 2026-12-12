@@ -61,13 +61,13 @@ export function isOrcaComposerEmpty(preview: string, agentIdentity?: unknown): b
   const prompt = findOrcaComposerPrompt(lines, agentIdentity);
   if (!prompt) return true;
   const afterPrompt = lines.slice(prompt.index + 1);
-  const separatorIndex = afterPrompt.findIndex(line => /^\s*[─━═\-]{5,}\s*$/.test(line));
-  const composerContinuation =
-    separatorIndex !== -1
-      ? afterPrompt.slice(0, separatorIndex)
-      : agentIdentity === 'codex' && prompt.glyph === '›'
-        ? stripTrailingCodexFooter(afterPrompt)
-        : afterPrompt;
+  let composerContinuation: readonly string[];
+  if (agentIdentity === 'codex' && prompt.glyph === '›') {
+    composerContinuation = stripTrailingCodexFooter(afterPrompt);
+  } else {
+    const separatorIndex = afterPrompt.findIndex(line => /^\s*[─━═\-]{5,}\s*$/.test(line));
+    composerContinuation = separatorIndex !== -1 ? afterPrompt.slice(0, separatorIndex) : afterPrompt;
+  }
   if (composerContinuation.some(line => line.trim())) return false;
   const promptLine = `${prompt.glyph} ${prompt.firstLine}`;
   return (
