@@ -444,24 +444,33 @@ function checkoutDirFromPlist(parsed: ParsedLaunchAgentPlist): string | undefine
 
 function discoverInstalledPlistsForStateDir(homeDir: string, stateDir: string): DiscoveredInstalledPlist[] {
   const launchAgentsDir = join(homeDir, 'Library', 'LaunchAgents');
-  if (!existsSync(launchAgentsDir)) {
-    return [];
-  }
-  const normalizedTarget = normalizePathForIdentity(stateDir);
   let entries: string[];
   try {
     entries = readdirSync(launchAgentsDir).filter(name => name.endsWith('.plist')).sort();
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return [];
+    }
+    throw new Error(
+      `Unable to inspect LaunchAgents directory ${launchAgentsDir}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
+  const normalizedTarget = normalizePathForIdentity(stateDir);
   const matches: DiscoveredInstalledPlist[] = [];
   for (const name of entries) {
     const plistPath = join(launchAgentsDir, name);
     let xml: string;
     try {
       xml = readFileSync(plistPath, 'utf8');
-    } catch {
-      continue;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        continue;
+      }
+      throw new Error(
+        `Unable to read LaunchAgent plist ${plistPath}: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
     }
     const parsed = parseLaunchAgentPlist(xml);
     if (!parsed) {
@@ -959,6 +968,40 @@ async function bootstrapWithRetry(
   throw new Error(formatCommandFailure(`launchctl bootstrap ${domainTarget} ${plistPath}`, lastResult!));
 }
 
+/**
+ * Drain the live daemon before unloading or mutating its LaunchAgent. If a supervisor
+ * replacement was already running (or immediately respawned with `running: true`), retry
+ * graceful drain on the replacement once; never fall through to an unfenced `bootout`
+ * SIGTERM while a live, un-drained replacement still owns `stateDir` without `--force`.
+ */
+async function drainDaemonBeforeSupervisorUnload(
+  stateDir: string,
+  hooks: Pick<DealerServiceLifecycleHooks, 'stopDaemon'>,
+): Promise<{ ok: true } | { ok: false; deferred: true }> {
+  const maxDrainAttempts = 2;
+  for (let attempt = 1; attempt <= maxDrainAttempts; attempt += 1) {
+    const stopped = await hooks.stopDaemon(stateDir, { force: false });
+    if (stopped.deferred) {
+      return { ok: false, deferred: true };
+    }
+    if (!stopped.running) {
+      return { ok: true };
+    }
+    if (stopped.respawned && attempt < maxDrainAttempts) {
+      // Custody changed to a replacement incarnation before or during drain; attempt to
+      // drain that replacement cleanly before deciding whether to defer.
+      continue;
+    }
+    if (stopped.respawned) {
+      // A live replacement still owns stateDir without having quiesced; refuse to
+      // terminate it with an unfenced SIGTERM unless --force is explicitly passed.
+      return { ok: false, deferred: true };
+    }
+    throw new Error(`Existing daemon in ${stateDir} did not stop; retry or pass --force`);
+  }
+  return { ok: false, deferred: true };
+}
+
 async function convergeManagedService(
   action: 'enable' | 'repair',
   options: DealerServiceOptions,
@@ -966,6 +1009,11 @@ async function convergeManagedService(
 ): Promise<DealerServiceMutationResult> {
   const target = resolveServiceTarget(options);
   assertSupportedTarget(target);
+  if (options.label !== undefined && target.duplicatePlists.length > 0) {
+    throw new Error(
+      `State directory ${target.stateDir} is already claimed by another LaunchAgent plist (${target.duplicatePlists.join(', ')}); disable it before configuring --label ${target.label}.`,
+    );
+  }
   if (!existsSync(target.nodePath)) {
     throw new Error(`Cannot configure keepalive service: node executable not found at ${target.nodePath}`);
   }
@@ -984,21 +1032,18 @@ async function convergeManagedService(
     return { action, changed: false, status: before };
   }
 
-  // Route every running daemon (supervised or detached) through incarnation-bound graceful
-  // drain BEFORE booting out or mutating the LaunchAgent, so busy dispatches/wakeups are
-  // never aborted unless --force is explicitly supplied.
+  // Route every running daemon (supervised or detached, including supervisor replacements)
+  // through incarnation-bound graceful drain BEFORE booting out or mutating the LaunchAgent,
+  // so busy dispatches/wakeups are never aborted unless --force is explicitly supplied.
   if (before.running && !options.force) {
-    const stopped = await hooks.stopDaemon(target.stateDir, { force: false });
-    if (stopped.deferred) {
+    const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks);
+    if (!drain.ok) {
       return {
         action,
         changed: false,
         deferred: true,
         status: await inspectDealerService(options),
       };
-    }
-    if (!stopped.stopped && stopped.running) {
-      throw new Error(`Existing daemon in ${target.stateDir} did not stop; retry or pass --force`);
     }
   }
 
@@ -1081,11 +1126,11 @@ export async function disableDealerService(
   const runner = options.commandRunner ?? runCommand;
   const before = await inspectDealerService(options);
 
-  // Drain any live daemon BEFORE disabling or booting out the LaunchAgent so active
-  // dispatches and wakeups finish cleanly or defer without interrupting external effects.
+  // Drain any live daemon (including supervisor replacements) BEFORE disabling or booting
+  // out the LaunchAgent so active dispatches/wakeups never suffer unfenced SIGTERM without --force.
   if (before.running && !options.force) {
-    const drained = await hooks.stopDaemon(target.stateDir, { force: false });
-    if (drained.deferred) {
+    const drain = await drainDaemonBeforeSupervisorUnload(target.stateDir, hooks);
+    if (!drain.ok) {
       return {
         action: 'disable',
         changed: false,
@@ -1094,9 +1139,6 @@ export async function disableDealerService(
         deferred: true,
         status: await inspectDealerService(options),
       };
-    }
-    if (!drained.stopped && drained.running) {
-      throw new Error(`Existing daemon in ${target.stateDir} did not stop; retry or pass --force`);
     }
   }
 
@@ -1151,32 +1193,56 @@ export async function findManagedServiceForStateDir(
   if (!target.supported || !target.plistPath || !target.serviceTarget) {
     return { managed: false };
   }
-  const installed = existsSync(target.plistPath);
+  const discovered = discoverInstalledPlistsForStateDir(target.homeDir, target.stateDir);
+  if (discovered.length > 1) {
+    throw new Error(
+      `Multiple LaunchAgent plists claim DEALER_STATE_DIR ${target.stateDir}: ${discovered.map(entry => `${entry.label} (${entry.plistPath})`).join(', ')}.`,
+    );
+  }
+  const existing = discovered[0];
+  if (options.label !== undefined && existing && existing.label !== target.label) {
+    throw new Error(
+      `State directory ${target.stateDir} is already managed by LaunchAgent ${existing.label} (${existing.plistPath}), which conflicts with --label ${target.label}.`,
+    );
+  }
   const runner = options.commandRunner ?? runCommand;
-  const printResult = await execLaunchctl(runner, ['print', target.serviceTarget], target.env);
+  const defaultLabel = resolveServiceLabel(target.stateDir, target.homeDir);
+  if (options.label !== undefined && !existing && target.label !== defaultLabel) {
+    const defaultTarget = `${target.domainTarget}/${defaultLabel}`;
+    const defaultPrint = await execLaunchctl(runner, ['print', defaultTarget], target.env);
+    if (defaultPrint.exitCode === 0) {
+      throw new Error(
+        `State directory ${target.stateDir} is already managed by loaded LaunchAgent ${defaultLabel}, which conflicts with --label ${target.label}.`,
+      );
+    }
+    if (!isNotLoadedLaunchctlError(defaultPrint)) {
+      throw new Error(formatCommandFailure(`launchctl print ${defaultTarget}`, defaultPrint));
+    }
+  }
+  const effectiveLabel = existing?.label ?? target.label;
+  const effectivePlistPath = existing?.plistPath ?? target.plistPath;
+  const effectiveServiceTarget = `${target.domainTarget}/${effectiveLabel}`;
+  const installed = existing !== undefined || existsSync(effectivePlistPath);
+  const printResult = await execLaunchctl(runner, ['print', effectiveServiceTarget], target.env);
   let loaded = false;
   if (printResult.exitCode === 0) {
     loaded = true;
   } else if (!isNotLoadedLaunchctlError(printResult)) {
-    throw new Error(formatCommandFailure(`launchctl print ${target.serviceTarget}`, printResult));
+    throw new Error(formatCommandFailure(`launchctl print ${effectiveServiceTarget}`, printResult));
   }
   if (!installed && !loaded) {
     return { managed: false };
   }
-  let checkoutDir: string | undefined;
-  if (installed) {
-    try {
-      const parsed = parseLaunchAgentPlist(readFileSync(target.plistPath, 'utf8'));
-      checkoutDir = parsed ? checkoutDirFromPlist(parsed) : undefined;
-    } catch {
-      checkoutDir = undefined;
-    }
+  let checkoutDir = existing?.checkoutDir;
+  if (checkoutDir === undefined && installed) {
+    const parsed = parseLaunchAgentPlist(readFileSync(effectivePlistPath, 'utf8'));
+    checkoutDir = parsed ? checkoutDirFromPlist(parsed) : undefined;
   }
   return {
     managed: true,
-    label: target.label,
-    plistPath: target.plistPath,
-    serviceTarget: target.serviceTarget,
+    label: effectiveLabel,
+    plistPath: effectivePlistPath,
+    serviceTarget: effectiveServiceTarget,
     checkoutDir,
     installed,
     loaded,
