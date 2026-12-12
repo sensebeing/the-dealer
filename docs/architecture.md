@@ -707,9 +707,12 @@ nonempty stream previews require the `> ` composer prompt. Antigravity's officia
 count as an empty composer even when truncated with an ellipsis in a narrow terminal. For Codex
 (`agentIdentity: 'codex'`), composer inspection prefers the bottom-most column-0 Unicode `› ` (U+203A) prompt
 over any preceding ASCII `>` quote lines (ignoring indented `›` continuation lines inside multiline drafts),
-recognizes Codex's closed official empty-composer placeholders (complete or ellipsis-truncated with at least
-8 characters of prefix), and strips only the validated trailing borderless footer block (at most one shortcut
-bar at the bottom and one model/context status bar immediately above it) before checking for multiline drafts.
+strips only the validated trailing borderless footer block (at most one shortcut bar at the bottom and one
+model/context status bar immediately above it) before checking for multiline drafts, and—symmetric with
+Antigravity's mode-placeholder contract because Orca's plain-text screen surface lacks ANSI dim/style
+metadata—exempts only the single non-task meta-placeholder `› Ask Codex to do anything` (complete or
+ellipsis-truncated past `› Ask Codex to `). Task-like text (such as `Summarize recent commits` or
+`Explain this codebase`) is intentionally never exempted and fails closed as an unsent draft.
 Preflight checks consult `orca terminal read --screen` when the stream preview would block delivery
 or shows a collapsed viewport for a recognized agent.
 The final check uses the rendered screen and Orca's UI-only `draft` field, falling back to the stream preview only when the rendered screen is unavailable or unsupported.

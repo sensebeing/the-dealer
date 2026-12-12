@@ -109,33 +109,35 @@ export function isAntigravityModePlaceholder(previewLine: string, agentIdentity?
 }
 
 /**
- * Codex CLI (codex-cli >= 0.177.3) renders these official empty-composer placeholders after
- * its Unicode `› ` (U+203A) prompt, optionally truncating them with an ellipsis on narrow tabs.
- * Only this closed vocabulary identifies placeholders; short user drafts stay protected.
+ * Codex CLI (codex-cli >= 0.177.3) renders this sole non-task UI meta-placeholder inside an empty
+ * `› ` (U+203A) composer, optionally truncating it with an ellipsis in narrow background tabs.
+ * Because Orca's plain-text screen surface strips ANSI dim styling, only this non-task
+ * meta-placeholder is exempted; task-like phrases (such as `Summarize recent commits` or
+ * `Explain this codebase`) are intentionally excluded and fail closed as unsent drafts.
  */
 const CODEX_COMPOSER_PLACEHOLDERS: ReadonlySet<string> = new Set([
-  'Ask Codex to do anything',
-  'Write tests for @filename',
-  'Explain this codebase',
-  'Find and fix a bug in @filename',
-  'Summarize recent commits',
-  'Improve documentation in @filename',
+  '› Ask Codex to do anything',
 ]);
 
-const MIN_CODEX_PLACEHOLDER_PREFIX_LENGTH = 8;
+const CODEX_PLACEHOLDER_PREFIX_ANCHOR = '› Ask Codex to ';
 
 /**
- * Recognize complete or ellipsis-truncated official placeholders on a Codex (`› `) composer.
- * Matches `isAntigravityModePlaceholder(previewLine, agentIdentity)`, stripping an optional
- * leading `› ` prompt while rejecting ASCII `>` lines and non-Codex agents.
+ * Recognize the complete or ellipsis-truncated Codex empty-composer meta-placeholder.
+ * Symmetric with `isAntigravityModePlaceholder(previewLine, agentIdentity)`: requires the
+ * leading `› ` prompt and `agentIdentity === 'codex'`, and accepts ellipsis truncation only
+ * when the prefix extends past `› Ask Codex to `.
  */
 export function isCodexComposerPlaceholder(previewLine: string, agentIdentity?: unknown): boolean {
   if (agentIdentity !== 'codex') return false;
-  const normalized = singleLine(previewLine).replace(/^›\s*/, '');
+  const normalized = singleLine(previewLine);
   if (CODEX_COMPOSER_PLACEHOLDERS.has(normalized)) return true;
 
   const prefix = normalized.replace(/(?:\.\.\.|…)$/, '');
-  if (prefix === normalized || prefix.trimEnd().length < MIN_CODEX_PLACEHOLDER_PREFIX_LENGTH) {
+  if (
+    prefix === normalized ||
+    !prefix.startsWith(CODEX_PLACEHOLDER_PREFIX_ANCHOR) ||
+    prefix.trimEnd().length <= CODEX_PLACEHOLDER_PREFIX_ANCHOR.length
+  ) {
     return false;
   }
 

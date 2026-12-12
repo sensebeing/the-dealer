@@ -3940,43 +3940,39 @@ test('only full or ellipsis-truncated official Antigravity mode placeholders rel
   }
 });
 
-test('only full or sufficiently long ellipsis-truncated official Codex placeholders relax the draft guard', () => {
-  const placeholders = [
-    'Ask Codex to do anything',
-    'Write tests for @filename',
-    'Explain this codebase',
-    'Find and fix a bug in @filename',
-    'Summarize recent commits',
-    'Improve documentation in @filename',
-  ];
-  for (const body of placeholders) {
-    const line = `› ${body}`;
-    assert.equal(isCodexComposerPlaceholder(line, 'codex'), true, line);
-    assert.equal(isCodexComposerPlaceholder(body, 'codex'), true, body);
-    assert.equal(isCodexComposerPlaceholder(`> ${body}`, 'codex'), false, `> ${body}`);
-    for (const ellipsis of ['...', '…']) {
-      const truncated = `› ${body.slice(0, 12)}${ellipsis}`;
-      assert.equal(isCodexComposerPlaceholder(truncated, 'codex'), true, truncated);
-      assert.equal(isCodexComposerPlaceholder(`${line}${ellipsis}`, 'codex'), false, `${line}${ellipsis}`);
-    }
+test('only the full or anchored ellipsis-truncated Codex meta-placeholder relaxes the draft guard', () => {
+  const placeholder = '› Ask Codex to do anything';
+  assert.equal(isCodexComposerPlaceholder(placeholder, 'codex'), true);
+  for (const ellipsis of ['...', '…']) {
+    assert.equal(isCodexComposerPlaceholder(`› Ask Codex to d${ellipsis}`, 'codex'), true);
+    assert.equal(isCodexComposerPlaceholder(`› Ask Codex to do${ellipsis}`, 'codex'), true);
+    assert.equal(isCodexComposerPlaceholder(`› Ask Codex to do any${ellipsis}`, 'codex'), true);
+    assert.equal(isCodexComposerPlaceholder(`${placeholder}${ellipsis}`, 'codex'), false);
   }
-  assert.equal(isCodexComposerPlaceholder('› Ask Codex to do…', 'codex'), true);
-  assert.equal(isCodexComposerPlaceholder('› Ask Code…', 'codex'), true);
   for (const draft of [
+    'Ask Codex to do anything',
+    '> Ask Codex to do anything',
     '› Ask...',
-    '› Write...',
-    '› Ask Cod...',
-    '› Ask Cod…',
-    '› Explain ...',
+    '› Ask Codex...',
+    '› Ask Codex…',
+    '› Ask Codex to ...',
+    '› Ask Codex to …',
     '› Ask Codex to do',
     '› Ask Codex to fix bug...',
+    '› Summarize recent commits',
+    '› Summarize recent…',
+    '› Summarize recent...',
+    '› Explain this codebase',
+    '› Explain this…',
+    '› Write tests for @filename',
+    '› Find and fix a bug in @filename',
+    '› Improve documentation in @filename',
     '› fix auth',
-    '> Ask Codex to do anything',
   ]) {
     assert.equal(isCodexComposerPlaceholder(draft, 'codex'), false, draft);
   }
   for (const otherAgent of ['antigravity', 'claude', undefined]) {
-    assert.equal(isCodexComposerPlaceholder('› Ask Codex to do anything', otherAgent), false, String(otherAgent));
+    assert.equal(isCodexComposerPlaceholder(placeholder, otherAgent), false, String(otherAgent));
     assert.equal(isCodexComposerPlaceholder('› Ask Codex to do…', otherAgent), false, String(otherAgent));
   }
 });
@@ -4031,7 +4027,11 @@ test('Codex TUI composer detection handles › prompt, borderless footer, Markdo
   for (const draftPreview of [
     `› fix auth\n${liveFooter}`,
     `› Ask...\n${liveFooter}`,
-    `› Write...\n${liveFooter}`,
+    `› Ask Codex...\n${liveFooter}`,
+    `› Summarize recent commits\n${liveFooter}`,
+    `› Summarize recent…\n${liveFooter}`,
+    `› Explain this codebase\n${liveFooter}`,
+    `› Write tests for @filename\n${liveFooter}`,
     `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
     `› first line\n  line 2\n${liveFooter}`,
     '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
@@ -4051,7 +4051,7 @@ test('Codex TUI composer detection handles › prompt, borderless footer, Markdo
   );
 });
 
-test('Codex live empty composer wakes while single-line, multiline, indented-›, and footer-like drafts block workspace and terminal-only wakes', async t => {
+test('Codex live empty composer wakes while single-line, task-like, multiline, indented-›, and footer-like drafts block workspace and terminal-only wakes', async t => {
   const liveFooter = [
     '  GPT-6.3-Astra high · ~/orca/workspaces/alter-service/queenfish · Context 87% used · weekly 94% left',
     '  ← for agents · ? for shortcuts                                                    ⚠ 1 warning · f2 to view',
@@ -4064,6 +4064,11 @@ test('Codex live empty composer wakes while single-line, multiline, indented-›
 
   for (const draftScreen of [
     `> Markdown quote above composer\n› fix auth\n${liveFooter}`,
+    `› Summarize recent commits\n${liveFooter}`,
+    `› Summarize recent…\n${liveFooter}`,
+    `› Explain this codebase\n${liveFooter}`,
+    `› Write tests for @filename\n${liveFooter}`,
+    `› Ask Codex...\n${liveFooter}`,
     `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
     '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
     '› \n  ctrl+c fails in this terminal\n  please fix it',
