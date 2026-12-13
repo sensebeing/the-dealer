@@ -1,13 +1,8 @@
----
-name: the-dealer-setup
-description: Set up Dealer for a project, connect local agents or remote teammates, and choose an Agent App with new or fixed conversations.
----
-
 # Dealer setup
 
 Use this five-step guide for first-time onboarding. For daily operations use
-[the-dealer](../the-dealer/SKILL.md); for custom automation use
-[the-dealer-extend](../the-dealer-extend/SKILL.md).
+[the-dealer](../SKILL.md); for custom automation use
+[extend.md](extend.md).
 
 ## 1. Probe before changing anything
 
@@ -37,13 +32,12 @@ Install the skills for all supported agents:
 npx skills add sensebeing/the-dealer --global --agent '*'
 ```
 
-Preserve existing installations and configuration. To install skills directly from
+Preserve existing installations and configuration. To install the skill directly from
 that checkout instead, create `~/.agents/skills/` and `~/.claude/skills/`; symlink
-each of `~/the-dealer/skills/the-dealer`, `~/the-dealer/skills/the-dealer-setup`,
-and `~/the-dealer/skills/the-dealer-extend` into both, and into
-`~/.gemini/config/skills/` if present. Preserve unrelated files and resolve link
-conflicts before changing them. Read the installed `the-dealer-setup/SKILL.md`
-and run `dealer setup probe --root <repository> --json` before configuration.
+`~/the-dealer/skills/the-dealer` into both, and into `~/.gemini/config/skills/` if
+present. Preserve unrelated files and resolve link conflicts before changing them.
+Read the installed `the-dealer/references/setup.md` and run
+`dealer setup probe --root <repository> --json` before configuration.
 Never replace an existing identity or copy another machine's private key.
 
 ## 2. Choose network topology
@@ -178,7 +172,7 @@ relay endpoint is enough for machines on unrelated networks. UDP multicast is
 not required between seed-connected peers.
 
 Give `crossMachinePrompt` to the other machine's Agent. See
-[onboarding-prompts](references/onboarding-prompts.md). Verify peer discovery
+[onboarding-prompts](onboarding-prompts.md). Verify peer discovery
 and a reply in both directions. A `dispatched` receipt proves executor handoff,
 not task completion. Offline generation can create an invite for an unmounted
 network; mount that same invite locally before expecting connectivity.
@@ -193,7 +187,7 @@ the Agent App (`orca`, `antigravity`, `antigravity-cli`, `antigravity-app`,
 **fixed** (recommended for ongoing collaboration), **wave** (per-wave session tab in a shared stream), **spawn** (independent tasks),
 or **inbox-only** (manual processing). Ask only for the selected host's required
 selectors: Orca inner agent/workspace; Codex profile/thread; Claude role/session;
-Dot agent; Grok targetBot. See [agent-app-matrix](references/agent-app-matrix.md).
+Dot agent; Grok targetBot. See [agent-app-matrix](agent-app-matrix.md).
 
 For teammates with Lark notifications, follow Step 3's installation,
 configuration and login checks by default before applying the preset. Pass
@@ -246,7 +240,7 @@ reports `antigravityApp` readiness (`appInstalled`, `sidecarInstalled`, `sidecar
 For compatibility, `apply-preset` applies the same bindings as `binding-preset`:
 `binding-preset` and `apply-preset` emit first-class executors (`orca`, `claude-app`, `chatgpt-app`, `antigravity-app`, `claude-code`, `codex-cli`, `antigravity-cli`, or `inbox` when `--mode inbox-only`) with second-level `mode` (`spawn`, `wave`, `fixed`, `inbox-only`), while preserving backward compatibility for legacy `orca-spawn`, `orca-wave`, `codex`, `antigravity`, and `agent-pty` bindings. `--set-default` selects the named host executor for unbound
 messages (or `inbox` for inbox-only). For direct named-executor topic bindings,
-use the ready-to-use [host patches](../../examples/user-patches/): `orca.patch.json`,
+use the ready-to-use [host patches](../../../examples/user-patches/): `orca.patch.json`,
 `codex.patch.json`, `claude-code.patch.json`, and `antigravity.patch.json`.
 Start a node with `dealer node up --patch examples/user-patches/codex.patch.json --json`,
 or link its topic bindings with `dealer project link <repo> --user-patch <file>`.

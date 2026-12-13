@@ -1,6 +1,6 @@
 ---
 name: the-dealer
-description: Operate a The Dealer collaboration node from Codex, Claude Code, or Antigravity: start with zero-config same-machine multi-agent dispatch, then join encrypted cross-machine and cross-team P2P networks to discover peers, send tasks and files, manage inbound approvals, and configure routes and sources.
+description: Set up, operate, and extend a The Dealer collaboration node across Codex, Claude Code, Antigravity, and Orca: first-time onboarding and host presets, zero-config same-machine dispatch, encrypted cross-machine P2P networking, inbox threads and approvals, and custom plugins or team routes.
 ---
 
 # The Dealer
@@ -18,9 +18,12 @@ when work must reach another machine or teammate.
 
 ## Setup and extension entry points
 
-For first-time onboarding use [the-dealer-setup](../the-dealer-setup/SKILL.md).
-For personal, project and team automation use
-[the-dealer-extend](../the-dealer-extend/SKILL.md). This skill owns daily operation.
+For first-time onboarding, network invites, and host presets read
+[setup.md](references/setup.md) (see also [agent-app-matrix.md](references/agent-app-matrix.md)
+and [onboarding-prompts.md](references/onboarding-prompts.md)).
+For personal overrides, project source plugins, and team automation read
+[extend.md](references/extend.md) (see also [alter-service-patterns.md](references/alter-service-patterns.md)).
+This skill owns daily operation alongside those references.
 
 ```sh
 dealer setup probe --root . --json

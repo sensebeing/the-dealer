@@ -35,8 +35,8 @@ existing clean checkout with `git -C ~/the-dealer pull --ff-only`) and symlink
 ~/the-dealer/bin/dealer.js and ~/the-dealer/bin/dealerd.js into ~/.local/bin/dealer
 and ~/.local/bin/dealerd (or run `cd ~/the-dealer && npm link`).
 Install the skills with `npx skills add sensebeing/the-dealer --global --agent '*'`,
-preserving existing configuration. Follow the installed the-dealer-setup skill
-to choose a host profile (orca-dev, codex-dev, claude-dev, or antigravity-dev)
+preserving existing configuration. Follow the installed the-dealer skill
+(references/setup.md) to choose a host profile (orca-dev, codex-dev, claude-dev, or antigravity-dev)
 and conversation mode (spawn, wave, fixed, or inbox-only), start dealerd,
 enable macOS launchd keepalive (`dealer service enable --json` and verify
 `supervised: true` / `healthy: true` via `dealer service status --json`), and
@@ -46,7 +46,7 @@ verify a local loopback message.
 ### Prompt 2: Invite a teammate or your second machine
 
 ```text
-Use skills/the-dealer-setup/SKILL.md to generate a Dealer network invitation
+Use skills/the-dealer/references/setup.md to generate a Dealer network invitation
 (`dealer setup invite-prompt`) for my second machine or a teammate, and give me
 a ready-to-forward onboarding message with the `dealer-net://v1/...` invite URI
 and verification steps.
@@ -152,7 +152,7 @@ The microkernel manages plugin lifecycle and typed events. Outbound routing sele
 | Unified session modes | Orca, Codex, Claude Code, and Antigravity (`agy`) all support `spawn`, `wave`, `fixed`, and `inbox-only` modes, backed by durable wakeup redrive. |
 | Human copilot mirrors | `lark-mirror` mirrors inbound approvals and mailbox events to Lark cards or threads, and the `notify` executor posts native OS notifications. |
 
-See [architecture](docs/architecture.md), [wire protocol](docs/wire-protocol.md), and the [agent app matrix](skills/the-dealer-setup/references/agent-app-matrix.md).
+See [architecture](docs/architecture.md), [wire protocol](docs/wire-protocol.md), and the [agent app matrix](skills/the-dealer/references/agent-app-matrix.md).
 
 ## Host profiles, agent apps, and presets
 
@@ -215,7 +215,7 @@ dealer setup apply-preset --host orca --mode spawn --project <project-id> --work
 | 2. Project patches | `~/.dealer/projects/<project>.patch.json` linked to `.dealer/project.json` | Shared topics and plugin references live in the repo; local paths and session IDs stay on the receiver. |
 | 3. Custom plugins | Source, Router, Executor, and Notifier plugins | Typed contracts in [packages/core-types/index.ts](packages/core-types/index.ts) loaded via `~/.dealer/plugins/` or `.dealer/plugins/`. |
 
-See [the-dealer-extend](skills/the-dealer-extend/SKILL.md) and the [plugin guide](docs/plugin-guide.md). Manage personal plugins with `dealer plugin add`, `dealer plugin list`, and `dealer plugin remove`.
+See [the-dealer extend guide](skills/the-dealer/references/extend.md) and the [plugin guide](docs/plugin-guide.md). Manage personal plugins with `dealer plugin add`, `dealer plugin list`, and `dealer plugin remove`.
 
 ## CLI reference and bundled skills
 
@@ -238,11 +238,11 @@ See [the-dealer-extend](skills/the-dealer-extend/SKILL.md) and the [plugin guide
 | `dealer thread show <message-id> --json` | Inspect thread history and reverse-routing state. |
 | `dealer ask` / `dealer reply` / `dealer settle` | Continue or settle a bi-directional agent thread. |
 
-| Bundled skill | Purpose |
+| Bundled skill & references | Purpose |
 | --- | --- |
-| [the-dealer-setup](skills/the-dealer-setup/SKILL.md) | Interactive onboarding, host selection, network mounting, and loopback verification. |
-| [the-dealer](skills/the-dealer/SKILL.md) | Daily task dispatch, inbox leases, thread replies, and approval management. |
-| [the-dealer-extend](skills/the-dealer-extend/SKILL.md) | Personal overrides, project source plugins, and custom executors. |
+| [the-dealer](skills/the-dealer/SKILL.md) | Unified skill for daily task dispatch, inbox leases, thread replies, approval management, onboarding, and extension routing. |
+| [references/setup.md](skills/the-dealer/references/setup.md) | Interactive onboarding, host selection, network mounting, and loopback verification. |
+| [references/extend.md](skills/the-dealer/references/extend.md) | Personal overrides, project source plugins, and custom executors. |
 
 ## Security and verification
 

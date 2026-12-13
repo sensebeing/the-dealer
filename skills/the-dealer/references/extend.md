@@ -1,12 +1,7 @@
----
-name: the-dealer-extend
-description: Extend Dealer with personal overrides, project source plugins, team topics and collaboration routes, or custom Agent and Bot executors.
----
-
 # Extend Dealer
 
-Use [the-dealer-setup](../the-dealer-setup/SKILL.md) for installation and host
-selection; use [the-dealer](../the-dealer/SKILL.md) for running existing workflows.
+Use [setup.md](setup.md) for installation and host
+selection; use [the-dealer](../SKILL.md) for running existing workflows.
 Read the project's AGENTS.md, `docs/plugin-guide.md`, and the current owner
 interfaces before modifying automation. Establish the business owner and the
 observable receipt first; choose the smallest applicable extension level.
@@ -28,7 +23,7 @@ and zero external npm runtime dependencies. Do not inline dynamic imports.
 Sources translate owner events into envelopes; the dispatcher owns gates,
 execution and receipts. Store CAS/revision state only at its designated owner.
 
-Start with the [alter-service patterns](references/alter-service-patterns.md):
+Start with the [alter-service patterns](alter-service-patterns.md):
 feedback claims, quality waves, alert waves or collaboration requests. These are
 reusable architecture recipes, not claims that local example files were copied
 or deployed. Validate current owner APIs before creating a concrete adapter.
