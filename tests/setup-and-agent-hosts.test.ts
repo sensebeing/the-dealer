@@ -536,7 +536,9 @@ test('setup invite prompts reuse configured network, encode seeds, and do not mu
       assert.ok(prompt.includes("npx skills add sensebeing/the-dealer --global --agent '*'"));
       assert.match(prompt, /~\/\.agents\/skills\//);
       assert.match(prompt, /~\/\.claude\/skills\//);
-      assert.match(prompt, /the-dealer-setup\/SKILL.md/);
+      assert.match(prompt, /the-dealer\/references\/setup\.md/);
+      assert.ok(!prompt.includes('the-dealer-setup'));
+      assert.ok(!prompt.includes('the-dealer-extend'));
       assert.match(prompt, /dealer setup probe --json/);
       assert.match(prompt, /Never overwrite ~\/\.dealer\/identity.json/);
     }
@@ -1937,7 +1939,7 @@ test('plugin and agent manifests match package metadata', () => {
       assert.deepEqual(manifest[key], metadata[key], key);
     }
   }
-  const skills = ['the-dealer', 'the-dealer-setup', 'the-dealer-extend'];
+  const skills = ['the-dealer'];
   for (const manifest of [claude, cursor]) {
     assert.deepEqual(manifest.skills, skills.map(skill => './skills/' + skill));
   }
@@ -1948,6 +1950,20 @@ test('plugin and agent manifests match package metadata', () => {
       assert.match(agent, new RegExp('^  ' + field + ': \\S.+$', 'm'));
     }
     assert.ok(agent.includes('$' + skill));
+  }
+  for (const retired of ['the-dealer-setup', 'the-dealer-extend']) {
+    assert.equal(existsSync(new URL('../skills/' + retired, import.meta.url)), false);
+  }
+  for (const ref of [
+    'setup.md',
+    'extend.md',
+    'agent-app-matrix.md',
+    'onboarding-prompts.md',
+    'alter-service-patterns.md',
+    'profile-and-patch-spec.md',
+    'writing-custom-plugins.md',
+  ]) {
+    assert.ok(read('skills/the-dealer/references/' + ref).trim(), ref);
   }
 });
 

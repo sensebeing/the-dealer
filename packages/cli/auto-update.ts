@@ -2,7 +2,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalJson } from '../core-types/index.ts';
 import { appendFileDurably, tryAcquireOwnedLock, withOwnedLock, writeFileAtomically } from '../fs-atomic/index.ts';
@@ -331,6 +331,38 @@ function syncLink(target: string, link: string, type: 'file' | 'dir'): boolean {
   return true;
 }
 
+const ACTIVE_SKILLS = ['the-dealer'] as const;
+const RETIRED_SKILLS = ['the-dealer-setup', 'the-dealer-extend'] as const;
+
+function isPathWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function removeRetiredSkillLink(root: string, link: string): void {
+  const existing = lstatSync(link, { throwIfNoEntry: false });
+  if (!existing || !existing.isSymbolicLink()) {
+    return;
+  }
+  const resolvedTarget = resolve(dirname(link), readlinkSync(link));
+  const skillsRoot = resolve(root, 'skills');
+  const realSkillsRoot = existsSync(skillsRoot)
+    ? realpathSync(skillsRoot)
+    : (existsSync(root) ? join(realpathSync(root), 'skills') : skillsRoot);
+  const targetParent = dirname(resolvedTarget);
+  const realTarget = existsSync(targetParent)
+    ? join(realpathSync(targetParent), basename(resolvedTarget))
+    : resolvedTarget;
+  if (!isPathWithin(skillsRoot, resolvedTarget) && !isPathWithin(realSkillsRoot, realTarget)) {
+    return;
+  }
+  try {
+    unlinkSync(link);
+  } catch (error) {
+    throw new Error(`Unable to remove retired skill link ${link}: ${String(error)}`);
+  }
+}
+
 function syncSkills(root: string, options: SelfUpdateOptions): string[] {
   const home = options.homeDir ?? process.env.HOME ?? '';
   const locations = [
@@ -344,7 +376,7 @@ function syncSkills(root: string, options: SelfUpdateOptions): string[] {
       continue;
     }
     mkdirSync(destination, { recursive: true, mode: 0o700 });
-    for (const skill of ['the-dealer', 'the-dealer-setup', 'the-dealer-extend']) {
+    for (const skill of ACTIVE_SKILLS) {
       const target = join(root, 'skills', skill);
       const link = join(destination, skill);
       if (!existsSync(target)) {
@@ -357,6 +389,9 @@ function syncSkills(root: string, options: SelfUpdateOptions): string[] {
       } catch (error) {
         throw new Error(`Unable to sync skill link ${link}: ${String(error)}`);
       }
+    }
+    for (const retiredSkill of RETIRED_SKILLS) {
+      removeRetiredSkillLink(root, join(destination, retiredSkill));
     }
   }
   return synced;

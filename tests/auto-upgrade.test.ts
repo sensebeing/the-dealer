@@ -4,7 +4,7 @@ import childProcess, { execFileSync, spawn } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { once } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -404,10 +404,8 @@ test('dealer self-update fast-forwards clean main, syncs skill symlinks, skips d
   execFileSync('git', ['init', '--bare', '--initial-branch=main', origin], { stdio: ['ignore', 'pipe', 'pipe'] });
   const checkout = join(root, 'checkout');
   copyDealerCode(checkout);
-  for (const skill of ['the-dealer', 'the-dealer-setup', 'the-dealer-extend']) {
-    mkdirSync(join(checkout, 'skills', skill), { recursive: true });
-    writeFileSync(join(checkout, 'skills', skill, 'SKILL.md'), `# ${skill}\n`);
-  }
+  mkdirSync(join(checkout, 'skills', 'the-dealer'), { recursive: true });
+  writeFileSync(join(checkout, 'skills', 'the-dealer', 'SKILL.md'), '# the-dealer\n');
   writeFileSync(join(checkout, 'package.json'), `${JSON.stringify({ name: 'the-dealer', type: 'module', version: '1.0.0-test' }, null, 2)}\n`);
   git(checkout, ['init', '--initial-branch=main']);
   git(checkout, ['config', 'user.email', 'dealer-test@example.com']);
@@ -492,6 +490,75 @@ test('dealer self-update fast-forwards clean main, syncs skill symlinks, skips d
   git(checkout, ['checkout', '-b', 'feat']);
   const offMain = selfUpdate(updateOptions);
   assert.equal(offMain.sourceStatus, 'skipped_non_main_branch');
+});
+
+test('selfUpdate syncs only the-dealer skill and safely cleans up retired symlinks owned by checkout', t => {
+  const { root, stateDir, checkout } = updateCheckoutFixture(t);
+  mkdirSync(join(checkout, 'skills', 'the-dealer'), { recursive: true });
+  writeFileSync(join(checkout, 'skills', 'the-dealer', 'SKILL.md'), '# the-dealer\n');
+  git(checkout, ['add', 'skills/the-dealer/SKILL.md']);
+  git(checkout, ['commit', '-m', 'add unified skill']);
+  git(checkout, ['push', 'origin', 'main']);
+
+  const home = join(root, 'home');
+  const agentsSkills = join(home, '.agents', 'skills');
+  const claudeSkills = join(home, '.claude', 'skills');
+  const gemini = join(root, 'gemini');
+  const geminiSkills = join(gemini, 'config', 'skills');
+  for (const dir of [agentsSkills, claudeSkills, geminiSkills]) {
+    mkdirSync(dir, { recursive: true });
+  }
+
+  const externalExtend = join(root, 'external-skills', 'the-dealer-extend');
+  mkdirSync(externalExtend, { recursive: true });
+  writeFileSync(join(externalExtend, 'SKILL.md'), '# custom extend\n');
+  const prefixSibling = join(root, 'skills-other', 'the-dealer-extend');
+  mkdirSync(prefixSibling, { recursive: true });
+
+  // Checkout-owned retired symlinks (absolute, relative, and realpath-canonical) must be unlinked.
+  const agentsRetiredSetup = join(agentsSkills, 'the-dealer-setup');
+  const agentsRetiredExtend = join(agentsSkills, 'the-dealer-extend');
+  symlinkSync(join(checkout, 'skills', 'the-dealer-setup'), agentsRetiredSetup, 'dir');
+  symlinkSync(relative(agentsSkills, join(checkout, 'skills', 'the-dealer-extend')), agentsRetiredExtend, 'dir');
+
+  const geminiRetiredSetup = join(geminiSkills, 'the-dealer-setup');
+  symlinkSync(join(realpathSync(checkout), 'skills', 'the-dealer-setup'), geminiRetiredSetup, 'dir');
+
+  // Regular directories and symlinks pointing outside <checkout>/skills/ must never be removed.
+  const claudeUserDir = join(claudeSkills, 'the-dealer-setup');
+  mkdirSync(claudeUserDir, { recursive: true });
+  writeFileSync(join(claudeUserDir, 'SKILL.md'), '# user directory\n');
+
+  const claudeExternalLink = join(claudeSkills, 'the-dealer-extend');
+  symlinkSync(externalExtend, claudeExternalLink, 'dir');
+
+  const geminiPrefixLink = join(geminiSkills, 'the-dealer-extend');
+  symlinkSync(prefixSibling, geminiPrefixLink, 'dir');
+
+  const report = selfUpdate({ stateDir, checkoutDir: checkout, homeDir: home, geminiDir: gemini });
+  assert.equal(report.sourceStatus, 'up_to_date');
+
+  const expectedLinks = [
+    join(agentsSkills, 'the-dealer'),
+    join(claudeSkills, 'the-dealer'),
+    join(geminiSkills, 'the-dealer'),
+  ];
+  assert.deepEqual(report.syncedSkills, expectedLinks);
+  for (const link of expectedLinks) {
+    assert.equal(lstatSync(link).isSymbolicLink(), true, link);
+    assert.equal(realpathSync(link), realpathSync(join(checkout, 'skills', 'the-dealer')));
+  }
+
+  assert.equal(lstatSync(agentsRetiredSetup, { throwIfNoEntry: false }), undefined);
+  assert.equal(lstatSync(agentsRetiredExtend, { throwIfNoEntry: false }), undefined);
+  assert.equal(lstatSync(geminiRetiredSetup, { throwIfNoEntry: false }), undefined);
+
+  assert.equal(lstatSync(claudeUserDir).isDirectory(), true);
+  assert.equal(readFileSync(join(claudeUserDir, 'SKILL.md'), 'utf8'), '# user directory\n');
+  assert.equal(lstatSync(claudeExternalLink).isSymbolicLink(), true);
+  assert.equal(readlinkSync(claudeExternalLink), externalExtend);
+  assert.equal(lstatSync(geminiPrefixLink).isSymbolicLink(), true);
+  assert.equal(readlinkSync(geminiPrefixLink), prefixSibling);
 });
 
 function copyDealerCode(checkout: string): void {
@@ -1831,7 +1898,7 @@ function startUpdateWorker(
   const child = spawn(process.execPath, ['--no-warnings', '--experimental-strip-types', '--input-type=module', '--eval', `
     import fs from 'node:fs';
     import cp from 'node:child_process';
-    import { join } from 'node:path';
+    import { join, relative } from 'node:path';
     import { syncBuiltinESMExports } from 'node:module';
     import { selfUpdate } from ${JSON.stringify(moduleUrl)};
     const options = JSON.parse(process.argv[1]);

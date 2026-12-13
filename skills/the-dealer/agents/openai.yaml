@@ -1,4 +1,4 @@
 interface:
   display_name: "The Dealer"
-  short_description: "Dispatch agent tasks and manage durable mailbox threads"
-  default_prompt: "Use $the-dealer to dispatch a task and verify its mailbox receipt."
+  short_description: "Set up, operate, and extend The Dealer agent collaboration mesh"
+  default_prompt: "Use $the-dealer to set up, dispatch tasks, or extend agent collaboration."

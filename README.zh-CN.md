@@ -34,7 +34,7 @@ self-update/autoUpdate）时，将 https://github.com/sensebeing/the-dealer.git 
 ~/the-dealer/bin/dealer.js 与 ~/the-dealer/bin/dealerd.js 软链到 ~/.local/bin/dealer
 与 ~/.local/bin/dealerd（或运行 `cd ~/the-dealer && npm link`）。
 运行 `npx skills add sensebeing/the-dealer --global --agent '*'` 安装技能，
-保留已有配置。随后按已安装的 the-dealer-setup 技能引导我选择宿主预设
+保留已有配置。随后按已安装的 the-dealer 技能（references/setup.md）引导我选择宿主预设
 （orca-dev、codex-dev、claude-dev 或 antigravity-dev）与会话模式（spawn、wave、fixed
 或 inbox-only），启动 dealerd，在 macOS 上启用原生 launchd 自动保活
 （`dealer service enable --json` 并用 `dealer service status --json` 核验
@@ -44,7 +44,7 @@ self-update/autoUpdate）时，将 https://github.com/sensebeing/the-dealer.git 
 ### 提示词 2：邀请队友或你的第二台机器
 
 ```text
-请按 skills/the-dealer-setup/SKILL.md 为我的第二台机器或队友生成 Dealer 网络邀请
+请按 skills/the-dealer/references/setup.md 为我的第二台机器或队友生成 Dealer 网络邀请
 （`dealer setup invite-prompt`），并输出一份包含 `dealer-net://v1/...` 邀请链接与
 验收步骤、可直接转发给对方的完整接入消息。
 ```
@@ -130,7 +130,7 @@ flowchart LR
 | 统一会话模式 | Orca、Codex、Claude Code 与 Antigravity（`agy`）统一支持 `spawn`、`wave`、`fixed` 与 `inbox-only` 四种会话模式，并由持久化唤醒重驱驱动。 |
 | 人类协作镜像 | `lark-mirror` 将入站审批与信箱事件同步到飞书卡片或话题，`notify` 执行器发送系统原生通知。 |
 
-详见[架构设计](docs/architecture.md)、[线协议](docs/wire-protocol.md)与[宿主应用矩阵](skills/the-dealer-setup/references/agent-app-matrix.md)。
+详见[架构设计](docs/architecture.md)、[线协议](docs/wire-protocol.md)与[宿主应用矩阵](skills/the-dealer/references/agent-app-matrix.md)。
 
 ## 宿主预设、Agent 应用与一键配置
 
@@ -192,7 +192,7 @@ dealer setup apply-preset --host orca --mode spawn --project <project-id> --work
 | 2. 项目补丁 | `~/.dealer/projects/<project>.patch.json` 关联 `.dealer/project.json` | 仓库保存共享 topic 与插件声明，本地目录与会话 ID 保留在接收端机器。 |
 | 3. 自定义插件 | Source、Router、Executor 与 Notifier 插件 | 实现 [packages/core-types/index.ts](packages/core-types/index.ts) 中的类型契约，从 `~/.dealer/plugins/` 或 `.dealer/plugins/` 加载。 |
 
-详见 [the-dealer-extend](skills/the-dealer-extend/SKILL.md) 与[插件开发指南](docs/plugin-guide.md)。个人插件可通过 `dealer plugin add`、`dealer plugin list` 与 `dealer plugin remove` 管理。
+详见[扩展指南](skills/the-dealer/references/extend.md)与[插件开发指南](docs/plugin-guide.md)。个人插件可通过 `dealer plugin add`、`dealer plugin list` 与 `dealer plugin remove` 管理。
 
 ## 常用命令速查与内置技能
 
@@ -213,11 +213,11 @@ dealer setup apply-preset --host orca --mode spawn --project <project-id> --work
 | `dealer thread show <message-id> --json` | 查看会话历史与反向路由状态。 |
 | `dealer ask` / `dealer reply` / `dealer settle` | 在双向协作线程中追问、回复或结案。 |
 
-| 内置技能 | 用途 |
+| 内置技能与参考指引 | 用途 |
 | --- | --- |
-| [the-dealer-setup](skills/the-dealer-setup/SKILL.md) | 交互式安装、宿主选择、网络挂载与自回环验收。 |
-| [the-dealer](skills/the-dealer/SKILL.md) | 日常任务派发、信箱租约消费、线程回复与入站审批。 |
-| [the-dealer-extend](skills/the-dealer-extend/SKILL.md) | 个人配置覆盖、项目来源插件与自定义执行器扩展。 |
+| [the-dealer](skills/the-dealer/SKILL.md) | 统一技能入口：日常任务派发、信箱租约消费、线程回复、入站审批，并路由至接入与扩展参考。 |
+| [references/setup.md](skills/the-dealer/references/setup.md) | 交互式安装、宿主选择、网络挂载与自回环验收。 |
+| [references/extend.md](skills/the-dealer/references/extend.md) | 个人配置覆盖、项目来源插件与自定义执行器扩展。 |
 
 ## 安全边界与开发验证
 

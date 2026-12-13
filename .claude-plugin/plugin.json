@@ -22,8 +22,6 @@
     "developer-tools"
   ],
   "skills": [
-    "./skills/the-dealer",
-    "./skills/the-dealer-setup",
-    "./skills/the-dealer-extend"
+    "./skills/the-dealer"
   ]
 }
