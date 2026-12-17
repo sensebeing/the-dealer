@@ -1440,11 +1440,11 @@ export class DealerNodeRuntime {
     payload?: Record<string, any>;
     semantic?: { type?: string; threadId?: string; targetMailbox?: string };
   }): string {
-    const threadLocalMailbox = this.mailbox?.resolveThreadLocalMailbox(
+    const localThread = this.mailbox?.resolveLocalThread(
       envelope.semantic?.threadId, envelope.networkId, { excludeInboundMessageId: envelope.id },
     );
     // Session control must land in the target mailbox, never in a new worktree.
-    if (isSessionControlEnvelope(envelope, threadLocalMailbox !== undefined)) {
+    if (isSessionControlEnvelope(envelope, localThread?.hasLocalThread === true)) {
       return 'inbox';
     }
     const explicit = envelope.payload?.executor;
@@ -1455,7 +1455,7 @@ export class DealerNodeRuntime {
     const targetMailbox = envelope.semantic?.targetMailbox;
     // The signed-header boundary rejects invalid targets. Keep direct selection side-effect-free too.
     if (targetMailbox !== undefined && !isValidMailboxId(targetMailbox)) return 'inbox';
-    const sessionMailbox = resolveSessionOrThreadMailbox(envelope, threadLocalMailbox);
+    const sessionMailbox = resolveSessionOrThreadMailbox(envelope, localThread?.localMailbox);
     if (sessionMailbox !== undefined) {
       const resolved = this.resolveTopicBinding(envelope.kind, streamKey);
       const mailboxBinding = this.resolveTopicMailboxBinding(envelope.kind, streamKey, envelope.payload);
@@ -1499,14 +1499,16 @@ export class DealerNodeRuntime {
   private describeInboundMailbox(envelope: MessageEnvelope): string {
     const streamKey = typeof envelope.payload?.streamKey === 'string' ? envelope.payload.streamKey : undefined;
     const binding = this.resolveTopicMailboxBinding(envelope.kind, streamKey, envelope.payload);
+    const localThread = this.mailbox.resolveLocalThread(envelope.semantic?.threadId, envelope.networkId, {
+      excludeInboundMessageId: envelope.id,
+    });
     // The registry handles queued mode hints without validating execution prematurely.
     return resolveMailboxId(
       { ...envelope, payload: { ...envelope.payload, mode: undefined, conversationMode: undefined } },
       binding,
-      this.mailbox.resolveThreadLocalMailbox(envelope.semantic?.threadId, envelope.networkId, {
-        excludeInboundMessageId: envelope.id,
-      }),
+      localThread.localMailbox,
       this.registry.toMailboxBinding({ executor: this.resolveExecutorName(envelope) }, this.config.executorConfig, envelope.payload).mode,
+      localThread.hasLocalThread,
     );
   }
 

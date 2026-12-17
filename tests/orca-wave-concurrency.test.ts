@@ -628,6 +628,28 @@ test('4. thread affinity, control frames, and explicit target/payload mailboxes 
     {},
   );
   assert.equal(explicitPayload.mailboxId, 'stream:inbox');
+
+  // Question anchored solely by an existing default-only thread under a wildcard '*' pooled binding
+  // must be classified as control (default mailbox, never spilled into concurrency slots)
+  store.recordOutboundEnvelope(
+    makeEnvelope('default-only-seed', { semantic: { type: 'message', threadId: 'thread-default-only' } }),
+    [`ed25519:${'b'.repeat(64)}`],
+    'default',
+  );
+  const wildcardExecutor = createOrcaExecutorPlugin({
+    store,
+    resolveTopicBinding: () => ({ ...binding, fallback: true }),
+  });
+  const defaultAnchored = await wildcardExecutor.execute(
+    [makeEnvelope('default-only-q', {
+      kind: 'collab.question.v1',
+      semantic: { type: 'question', threadId: 'thread-default-only' },
+    })],
+    makeContext(),
+    {},
+  );
+  assert.equal(defaultAnchored.mailboxId, 'default');
+  assert.equal(store.list({ mailboxId: 'stream:inbox:3' }).totalCount, 0);
 });
 
 test('5. bounded overflow backpressure skips fenced slots, chooses least-loaded non-fenced slot, and falls back to base when all fenced', async t => {

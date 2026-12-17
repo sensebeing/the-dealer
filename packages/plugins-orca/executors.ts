@@ -475,14 +475,16 @@ async function prepareOrcaSpawnBatch(
     const existing = new Map<string, MessageEnvelope[]>();
     for (const route of routes) {
       const { envelope, envelopes, binding, bindingKind, mode } = route;
-      const threadLocal = resolveOrcaThreadMailbox(store, envelope);
+      const localThread = resolveOrcaLocalThread(store, envelope);
+      const threadLocal = localThread.localMailbox;
       const sessionMailbox = hasExplicitExecutor(envelope)
         ? undefined : resolveSessionOrThreadMailbox(envelope, threadLocal);
       const boundMailboxId = resolveBoundMailboxId(bindingKind, { ...binding, mode, conversationMode: undefined }, mode);
       const destination = sessionMailbox ?? boundMailboxId;
       const boundMailbox = destination === boundMailboxId && boundMailboxId !== 'default';
       if ((sessionMailbox !== undefined && !boundMailbox) ||
-          (boundMailbox && shouldPreserveWakeTarget(store.getWakeTarget(destination)))) {
+          (boundMailbox && shouldPreserveWakeTarget(store.getWakeTarget(destination))) ||
+          (isSessionControlEnvelope(envelope, localThread.hasLocalThread) && !boundMailbox)) {
         const group = existing.get(destination) ?? [];
         group.push(...envelopes);
         existing.set(destination, group);
@@ -571,8 +573,8 @@ function resolveOrcaSessionWakeTarget(
   });
 }
 
-function resolveOrcaThreadMailbox(store: MailboxStore, envelope: MessageEnvelope): string | undefined {
-  return store.resolveThreadLocalMailbox(envelope.semantic?.threadId, envelope.networkId, {
+function resolveOrcaLocalThread(store: MailboxStore, envelope: MessageEnvelope) {
+  return store.resolveLocalThread(envelope.semantic?.threadId, envelope.networkId, {
     excludeInboundMessageId: envelope.id,
   });
 }
@@ -790,8 +792,9 @@ async function prepareOrcaWaveBatch(
     }[] = [];
     for (const route of routes) {
       const { envelope, binding, bindingKind, mode } = route;
-      const threadLocal = resolveOrcaThreadMailbox(store, envelope);
-      const mailboxId = resolveMailboxId(envelope, binding, threadLocal, 'wave');
+      const localThread = resolveOrcaLocalThread(store, envelope);
+      const threadLocal = localThread.localMailbox;
+      const mailboxId = resolveMailboxId(envelope, binding, threadLocal, 'wave', localThread.hasLocalThread);
       const boundMailboxId = binding ? resolveBoundMailboxId(bindingKind, binding, 'wave') : undefined;
       // A session or thread retains its wake target instead of inheriting topic configuration.
       const isSession = mailboxId.startsWith('worktree:') || mailboxId.startsWith('terminal:') || mailboxId.startsWith('task:');
@@ -800,7 +803,7 @@ async function prepareOrcaWaveBatch(
       const preparedConfig = topic ? prepareTopicWakeConfig(route.envelopes, topic) : undefined;
       const sessionMailbox = resolveSessionOrThreadMailbox(envelope, threadLocal);
       const explicitPayloadMailbox = typeof envelope.payload?.mailbox === 'string' && envelope.payload.mailbox.trim().length > 0;
-      const control = isSessionControlEnvelope(envelope, threadLocal !== undefined);
+      const control = isSessionControlEnvelope(envelope, localThread.hasLocalThread);
       const incomingPreSlotted =
         route.incomingStreamKey !== undefined && baseStreamKeyOf(route.incomingStreamKey) !== undefined;
       const maxConcurrency = binding?.maxConcurrency ?? 1;
@@ -912,7 +915,14 @@ export function createOrcaExecutorPlugin(options: OrcaExecutorOptions = {}): Exe
           const groups = prepareExternalEffect(() => {
             const byMailbox = new Map<string, MessageEnvelope[]>();
             for (const { envelope, envelopes, binding } of inboxRoutes) {
-              const mailboxId = resolveMailboxId(envelope, binding, resolveOrcaThreadMailbox(store, envelope), 'inbox-only');
+              const localThread = resolveOrcaLocalThread(store, envelope);
+              const mailboxId = resolveMailboxId(
+                envelope,
+                binding,
+                localThread.localMailbox,
+                'inbox-only',
+                localThread.hasLocalThread,
+              );
               const group = byMailbox.get(mailboxId) ?? [];
               group.push(...envelopes);
               byMailbox.set(mailboxId, group);

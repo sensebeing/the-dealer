@@ -376,6 +376,217 @@ test('topicBindings["*"] catches unbound collab.request.v4, never hijacks contro
   assert.equal(runtime.mailbox.list({ mailboxId: 'stream:inbox' }).totalCount, 5);
 });
 
+test('question anchored solely by an existing default-only thread stays in inbox/default under "*" wave and spawn bindings while preserving uncommitted/self exclusions', async t => {
+  const root = directory(t);
+  const workspacePath = join(root, 'inbox-ws');
+  mkdirSync(workspacePath, { recursive: true });
+
+  // Case A: active '*' wave binding with maxConcurrency > 1
+  const waveOrcaCalls: string[][] = [];
+  const waveRuntime = new DealerNodeRuntime({
+    stateDir: join(root, 'wave-state'),
+    member: 'ben',
+    name: 'mini',
+    transport: { discoveryDir: join(root, 'wave-disc') },
+    commandRunner: async request => {
+      waveOrcaCalls.push([request.command, ...request.args]);
+      return { stdout: JSON.stringify({ ok: true, result: {} }) };
+    },
+    patch: {
+      topicBindings: {
+        [DEFAULT_TOPIC_BINDING_KEY]: {
+          executor: 'orca',
+          mode: 'wave',
+          mailboxId: 'stream:inbox',
+          workspacePath,
+          maxConcurrency: 3,
+        },
+      },
+    },
+  });
+  await waveRuntime.start();
+  t.after(() => waveRuntime.stop());
+
+  // Seed committed default-only inbound and outbound threads
+  const defaultInboundSeed = await waveRuntime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Seed default inbound thread',
+    body: 'explicit default target',
+    payload: {},
+    semantic: { type: 'question', threadId: 'default-only-inbound', targetMailbox: 'default' },
+  });
+  assert.equal(defaultInboundSeed.receipts[0].executionReceipt?.executor, 'inbox');
+  assert.equal(defaultInboundSeed.receipts[0].executionReceipt?.mailboxId, 'default');
+  assert.deepEqual(waveRuntime.mailbox.resolveLocalThread('default-only-inbound', 'local'), {
+    hasLocalThread: true,
+  });
+  assert.deepEqual(
+    waveRuntime.mailbox.resolveLocalThread('default-only-inbound', 'local', {
+      excludeInboundMessageId: defaultInboundSeed.messageId,
+    }),
+    // Outbound leg from local self-emit is also in default; verify pure inbound self-exclusion via synthetic record below
+    { hasLocalThread: true },
+  );
+
+  // Record a pure committed inbound leg in default (no outbound leg) to verify self-exclusion and anchoring
+  const pureInboundEnv: MessageEnvelope = {
+    id: 'pure-default-in-1',
+    networkId: 'local',
+    traceId: 'trace-pure-1',
+    from: { nodeId: 'ed25519:remote-peer', member: 'alice', nodeName: 'laptop' },
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    kind: 'task',
+    priority: 'normal',
+    subject: 'pure inbound default thread',
+    body: 'hello',
+    payload: {},
+    semantic: { type: 'message', threadId: 'pure-default-thread' },
+    attachments: [],
+    createdAt: new Date().toISOString(),
+    signature: 'sig',
+  };
+  waveRuntime.mailbox.recordInboundEnvelope(pureInboundEnv, 'default', { committed: true });
+  assert.deepEqual(waveRuntime.mailbox.resolveLocalThread('pure-default-thread', 'local'), {
+    hasLocalThread: true,
+  });
+  assert.deepEqual(
+    waveRuntime.mailbox.resolveLocalThread('pure-default-thread', 'local', {
+      excludeInboundMessageId: pureInboundEnv.id,
+    }),
+    { hasLocalThread: false },
+    'excluding the sole inbound leg must report no existing local thread',
+  );
+
+  // Record a pure outbound leg in default (no inbound leg)
+  const pureOutboundEnv: MessageEnvelope = {
+    ...pureInboundEnv,
+    id: 'pure-default-out-1',
+    from: { nodeId: waveRuntime.transport.localNodeId, member: 'ben', nodeName: 'mini' },
+    semantic: { type: 'message', threadId: 'pure-default-outbound-thread', replyMailbox: 'default' },
+  };
+  waveRuntime.mailbox.recordOutboundEnvelope(pureOutboundEnv, ['ed25519:remote-peer'], 'default');
+  assert.deepEqual(waveRuntime.mailbox.resolveLocalThread('pure-default-outbound-thread', 'local'), {
+    hasLocalThread: true,
+  });
+
+  // Questions anchored solely by threadId on default-only threads (no replyToId, no targetMailbox)
+  // MUST select inbox, land in default, never spill into stream:inbox, and launch zero Orca commands
+  waveOrcaCalls.length = 0;
+  for (const threadId of ['pure-default-thread', 'pure-default-outbound-thread']) {
+    assert.equal(
+      waveRuntime.resolveExecutorName({
+        networkId: 'local',
+        kind: 'collab.question.v1',
+        payload: { executor: 'orca' },
+        semantic: { type: 'question', threadId },
+      }),
+      'inbox',
+      threadId,
+    );
+    const res = await waveRuntime.emitter.emit({
+      networkId: 'local',
+      kind: 'collab.question.v1',
+      routing: { mode: 'unicast', targets: ['member:ben'] },
+      subject: `Follow-up on ${threadId}`,
+      body: 'Anchored solely by default-only threadId',
+      payload: { executor: 'orca' },
+      semantic: { type: 'question', threadId },
+    });
+    assert.equal(res.receipts[0].executionReceipt?.executor, 'inbox', threadId);
+    assert.equal(res.receipts[0].executionReceipt?.mailboxId, 'default', threadId);
+  }
+  assert.equal(waveRuntime.mailbox.list({ mailboxId: 'stream:inbox' }).totalCount, 0);
+  assert.equal(waveOrcaCalls.length, 0, 'default-only thread question must never invoke Orca');
+
+  // Uncommitted inbound record (mailboxCommitted: false) must NOT anchor a fresh question
+  const uncommittedEnv: MessageEnvelope = {
+    ...pureInboundEnv,
+    id: 'uncommitted-in-1',
+    semantic: { type: 'message', threadId: 'uncommitted-default-thread' },
+  };
+  waveRuntime.mailbox.recordInboundEnvelope(uncommittedEnv, 'default', { committed: false });
+  assert.deepEqual(waveRuntime.mailbox.resolveLocalThread('uncommitted-default-thread', 'local'), {
+    hasLocalThread: false,
+  });
+  assert.equal(
+    waveRuntime.resolveExecutorName({
+      networkId: 'local',
+      kind: 'collab.question.v1',
+      semantic: { type: 'question', threadId: 'uncommitted-default-thread' },
+    }),
+    'orca',
+  );
+  const uncommittedQuestion = await waveRuntime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Fresh question on uncommitted threadId',
+    body: 'Must route through * to stream:inbox',
+    payload: {},
+    semantic: { type: 'question', threadId: 'uncommitted-default-thread' },
+  });
+  assert.equal(uncommittedQuestion.receipts[0].executionReceipt?.executor, 'orca');
+  assert.equal(uncommittedQuestion.receipts[0].executionReceipt?.mailboxId, 'stream:inbox');
+
+  // Case B: active '*' spawn binding -> default-only thread question must stay in inbox/default and never spawn
+  const spawnOrcaCalls: string[][] = [];
+  const spawnRuntime = new DealerNodeRuntime({
+    stateDir: join(root, 'spawn-state'),
+    member: 'ben',
+    name: 'mini-spawn',
+    transport: { discoveryDir: join(root, 'spawn-disc') },
+    commandRunner: async request => {
+      spawnOrcaCalls.push([request.command, ...request.args]);
+      return { stdout: JSON.stringify({ ok: true, result: {} }) };
+    },
+    patch: {
+      topicBindings: {
+        [DEFAULT_TOPIC_BINDING_KEY]: {
+          executor: 'orca',
+          mode: 'spawn',
+          noParent: true,
+          workspacePath,
+        },
+      },
+    },
+  });
+  await spawnRuntime.start();
+  t.after(() => spawnRuntime.stop());
+
+  spawnRuntime.mailbox.recordOutboundEnvelope(
+    {
+      ...pureOutboundEnv,
+      id: 'spawn-default-out-1',
+      from: { nodeId: spawnRuntime.transport.localNodeId, member: 'ben', nodeName: 'mini-spawn' },
+      semantic: { type: 'message', threadId: 'spawn-default-thread', replyMailbox: 'default' },
+    },
+    ['ed25519:remote-peer'],
+    'default',
+  );
+  assert.equal(
+    spawnRuntime.resolveExecutorName({
+      networkId: 'local',
+      kind: 'collab.question.v1',
+      semantic: { type: 'question', threadId: 'spawn-default-thread' },
+    }),
+    'inbox',
+  );
+  const spawnAnchored = await spawnRuntime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Anchored question under * spawn',
+    body: 'Must stay in inbox/default without spawning',
+    payload: {},
+    semantic: { type: 'question', threadId: 'spawn-default-thread' },
+  });
+  assert.equal(spawnAnchored.receipts[0].executionReceipt?.executor, 'inbox');
+  assert.equal(spawnAnchored.receipts[0].executionReceipt?.mailboxId, 'default');
+  assert.equal(spawnOrcaCalls.length, 0, 'default-only thread question must never spawn a worktree or terminal');
+});
+
 test('validateTopicBindings enforces wildcard key syntax and explicit mailbox/streamKey for non-spawn "*"', () => {
   // Reject partial wildcards
   for (const badKey of ['foo:*', '*:bar', '*:*', 'foo*', '*bar', 'a.*.b']) {
