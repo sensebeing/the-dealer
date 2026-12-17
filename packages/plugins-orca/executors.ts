@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { ExecutionContext, ExecutionReceipt, ExecutorPlugin, MessageEnvelope, AgentConversationMode } from '../core-types/index.ts';
-import { normalizeConversationModeInput } from '../core-types/index.ts';
+import { isSessionControlEnvelope, normalizeConversationModeInput } from '../core-types/index.ts';
 import {
   baseStreamKeyOf,
   canInheritThreadMailbox,
@@ -800,7 +800,7 @@ async function prepareOrcaWaveBatch(
       const preparedConfig = topic ? prepareTopicWakeConfig(route.envelopes, topic) : undefined;
       const sessionMailbox = resolveSessionOrThreadMailbox(envelope, threadLocal);
       const explicitPayloadMailbox = typeof envelope.payload?.mailbox === 'string' && envelope.payload.mailbox.trim().length > 0;
-      const control = ['question', 'reply', 'settle'].includes(envelope.semantic?.type ?? '');
+      const control = isSessionControlEnvelope(envelope, threadLocal !== undefined);
       const incomingPreSlotted =
         route.incomingStreamKey !== undefined && baseStreamKeyOf(route.incomingStreamKey) !== undefined;
       const maxConcurrency = binding?.maxConcurrency ?? 1;

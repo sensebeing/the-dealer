@@ -1331,7 +1331,7 @@ test('Phase 4: explicit approval cancellation relinquishes intervening durable D
   const root = directory(t);
   const alice = await node(t, root, 'alice');
   const bob = await node(t, root, 'bob', { patch: { gateMode: 'approval_required' } });
-  const carol = await node(t, root, 'carol');
+  const carol = await node(t, root, 'carol', { patch: { defaultExecutor: 'inbox' } });
   await connect(alice, bob, carol);
   const target = bob.node.getSelfCard('sensebeing').nodeId;
   await until(() => alice.transport.isPeerReachable('sensebeing', target), 'sender can reach the approval receiver');

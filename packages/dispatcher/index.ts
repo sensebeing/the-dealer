@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import {
   APPROVAL_CANCELLED, APPROVAL_CUSTODY_RETAINED, DND_CUSTODY_RETAINED, DND_HANDOFF_PARKED, isRetryablePreEffectReceipt,
-  PartialBatchExecutionError, signReceipt, verifyEnvelope, verifyReceipt,
+  isSessionControlEnvelope, PartialBatchExecutionError, signReceipt, verifyEnvelope, verifyReceipt,
 } from '../core-types/index.ts';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
 import type {
@@ -122,12 +122,7 @@ export function createDispatcherPlugin(config: DispatcherConfig = {}): Plugin {
         const resolved = config.resolveExecutor?.(e);
         if (resolved !== undefined) return resolved;
         // Session control always lands in a mailbox; it must never spawn new worktrees.
-        const semanticType = e.semantic?.type;
-        if (
-          semanticType === 'question' ||
-          semanticType === 'reply' ||
-          semanticType === 'settle'
-        ) {
+        if (isSessionControlEnvelope(e)) {
           return 'inbox';
         }
         const explicit = e.payload?.executor;

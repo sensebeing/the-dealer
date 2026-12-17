@@ -5,6 +5,7 @@ import { extname, resolve } from 'node:path';
 import {
   canonicalJson,
   committedOutboxTargets,
+  isSessionControlEnvelope,
   isValidMailboxId,
   validateSemanticHeader,
   verifyEnvelope,
@@ -495,9 +496,9 @@ export function resolveMailboxId(
     envelope.kind,
     typeof payload?.streamKey === 'string' ? payload.streamKey : undefined,
   );
-  const control = ['question', 'reply', 'settle'].includes(semantic?.type ?? '');
-  // Control frames follow a topic-specific binding only when the sender named no destination;
-  // a catch-all fallback (`*`) never hijacks untargeted replies, questions, or settlements.
+  const control = isSessionControlEnvelope(envelope, threadLocalMailbox !== undefined);
+  // Session control frames follow a topic-specific binding only when the sender named no destination;
+  // a catch-all fallback (`*`) never hijacks replies, settlements, or anchored questions.
   const effectiveBinding = control && binding?.fallback === true ? undefined : binding;
   if (effectiveBinding && control && (semantic?.targetMailbox === undefined || semantic.targetMailbox === 'default')) {
     const bound = resolveBoundMailboxId(bindingKind, effectiveBinding, fallbackMode);

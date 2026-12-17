@@ -228,24 +228,27 @@ test('topicBindings["*"] catches unbound collab.request.v4, never hijacks contro
   // refreshTopicBindings synced wake target for stream:inbox from '*'
   assert.equal(runtime.mailbox.getWakeTarget('stream:inbox')?.driverConfig?.workspacePath, workspacePath);
 
-  // Control frames (reply, question, settle) on an unbound topic go straight to inbox -> default, never stream:inbox
-  for (const [kind, semantic] of [
-    ['claim.feedback.v1', { type: 'settle' as const, threadId: 'fb-thread-1', outcome: 'succeeded' as const }],
-    ['claim.feedback.v1', { type: 'reply' as const, threadId: 'fb-thread-2', targetMailbox: 'default' }],
-    ['collab.question.v1', { type: 'question' as const, threadId: 'q-thread-1' }],
+  // Session control frames (settle, reply, and anchored question with targetMailbox or replyToId)
+  // on an unbound topic go straight to inbox -> default, never stream:inbox
+  for (const [label, kind, semantic, replyToId] of [
+    ['settle', 'claim.feedback.v1', { type: 'settle' as const, threadId: 'fb-thread-1', outcome: 'succeeded' as const }, undefined],
+    ['reply', 'claim.feedback.v1', { type: 'reply' as const, threadId: 'fb-thread-2', targetMailbox: 'default' }, undefined],
+    ['question with explicit default targetMailbox', 'collab.question.v1', { type: 'question' as const, threadId: 'q-default-target', targetMailbox: 'default' }, undefined],
+    ['question with replyToId', 'collab.question.v1', { type: 'question' as const, threadId: 'q-reply-to-1' }, 'msg-prev-1'],
   ] as const) {
-    assert.equal(runtime.resolveExecutorName({ kind, semantic }), 'inbox');
+    assert.equal(runtime.resolveExecutorName({ kind, semantic, replyToId }), 'inbox', label);
     const emitted = await runtime.emitter.emit({
       networkId: 'local',
       kind,
+      replyToId,
       routing: { mode: 'unicast', targets: ['member:ben'] },
       subject: kind,
       body: 'control frame',
       payload: {},
       semantic,
     });
-    assert.equal(emitted.receipts[0].executionReceipt?.executor, 'inbox');
-    assert.equal(emitted.receipts[0].executionReceipt?.mailboxId, 'default');
+    assert.equal(emitted.receipts[0].executionReceipt?.executor, 'inbox', label);
+    assert.equal(emitted.receipts[0].executionReceipt?.mailboxId, 'default', label);
   }
   assert.equal(runtime.mailbox.list({ mailboxId: 'stream:inbox' }).totalCount, 0);
 
@@ -273,6 +276,28 @@ test('topicBindings["*"] catches unbound collab.request.v4, never hijacks contro
   });
   assert.equal(followUp.receipts[0].executionReceipt?.mailboxId, 'worktree:sailfish-2');
 
+  // Question anchored to an existing local thread stays a session control frame (forces inbox, never hijacked by '*')
+  assert.equal(
+    runtime.resolveExecutorName({
+      networkId: 'local',
+      kind: 'collab.question.v1',
+      payload: { executor: 'orca' },
+      semantic: { type: 'question', threadId: explicit.messageId },
+    }),
+    'inbox',
+  );
+  const threadQuestion = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'thread question',
+    body: 'question on existing sailfish-2 thread',
+    payload: { executor: 'orca' },
+    semantic: { type: 'question', threadId: explicit.messageId },
+  });
+  assert.equal(threadQuestion.receipts[0].executionReceipt?.executor, 'inbox');
+  assert.equal(threadQuestion.receipts[0].executionReceipt?.mailboxId, 'worktree:sailfish-2');
+
   // Outbound emitter/prepare does NOT stamp replyMailbox='stream:inbox' from '*'
   const prepared = await runtime.kernel.ctx.waterfall('emitter/prepare', {
     id: 'out-1',
@@ -291,6 +316,51 @@ test('topicBindings["*"] catches unbound collab.request.v4, never hijacks contro
   });
   assert.equal(prepared.semantic?.replyMailbox, undefined);
 
+  // Fresh untargeted collab.question.v1 routes via '*' (orca -> stream:inbox),
+  // while subsequent follow-up questions on that thread stay pinned via inbox without re-routing
+  assert.equal(
+    runtime.resolveExecutorName({
+      networkId: 'local',
+      kind: 'collab.question.v1',
+      semantic: { type: 'question', threadId: 'brand-new-question-thread' },
+    }),
+    'orca',
+  );
+  const freshQuestion = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Fresh untargeted ask',
+    body: 'Should route via * to stream:inbox',
+    payload: {},
+    semantic: { type: 'question' },
+  });
+  assert.equal(freshQuestion.receipts[0].executionReceipt?.executor, 'orca');
+  assert.equal(freshQuestion.receipts[0].executionReceipt?.mailboxId, 'stream:inbox');
+
+  assert.equal(
+    runtime.resolveExecutorName({
+      networkId: 'local',
+      kind: 'collab.question.v1',
+      replyToId: freshQuestion.messageId,
+      payload: { executor: 'orca' },
+      semantic: { type: 'question', threadId: freshQuestion.messageId },
+    }),
+    'inbox',
+  );
+  const followUpQuestion = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    replyToId: freshQuestion.messageId,
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Follow-up ask',
+    body: 'Pinned to existing stream:inbox thread',
+    payload: { executor: 'orca' },
+    semantic: { type: 'question', threadId: freshQuestion.messageId },
+  });
+  assert.equal(followUpQuestion.receipts[0].executionReceipt?.executor, 'inbox');
+  assert.equal(followUpQuestion.receipts[0].executionReceipt?.mailboxId, 'stream:inbox');
+
   // Unbound collab.request.v4 and task DO land in stream:inbox via '*'
   for (const kind of ['collab.request.v4', 'task', 'setup.ping']) {
     const res = await runtime.emitter.emit({
@@ -303,7 +373,7 @@ test('topicBindings["*"] catches unbound collab.request.v4, never hijacks contro
     });
     assert.equal(res.receipts[0].executionReceipt?.mailboxId, 'stream:inbox', kind);
   }
-  assert.equal(runtime.mailbox.list({ mailboxId: 'stream:inbox' }).totalCount, 3);
+  assert.equal(runtime.mailbox.list({ mailboxId: 'stream:inbox' }).totalCount, 5);
 });
 
 test('validateTopicBindings enforces wildcard key syntax and explicit mailbox/streamKey for non-spawn "*"', () => {
@@ -1383,13 +1453,28 @@ test('receiver-side default-member guard honors closed mode, conflict/no-default
     ['mixed member + owned skill', makeInbound({ routing: { mode: 'multicast', targets: ['member:ben', 'skill:ios-triage'] } })],
     ['broadcast mode', makeInbound({ routing: { mode: 'broadcast', targets: ['member:ben'], topic: 'team.all' } })],
     ['semantic reply', makeInbound({ semantic: { type: 'reply', threadId: 't-reply' } })],
-    ['semantic question', makeInbound({ semantic: { type: 'question', threadId: 't-question' } })],
+    ['anchored question via replyToId', makeInbound({ replyToId: 'msg-q-prev', semantic: { type: 'question', threadId: 't-question-reply' } })],
+    ['anchored question via targetMailbox', makeInbound({ semantic: { type: 'question', threadId: 't-question-mbox', targetMailbox: 'worktree:air-1' } })],
+    ['anchored question via default targetMailbox', makeInbound({ semantic: { type: 'question', threadId: 't-question-default', targetMailbox: 'default' } })],
     ['semantic settle', makeInbound({ semantic: { type: 'settle', threadId: 't-settle', outcome: 'succeeded' } })],
     ['explicit targetMailbox', makeInbound({ semantic: { type: 'message', threadId: 't-mbox', targetMailbox: 'worktree:air-1' } })],
     ['explicit replyToId', makeInbound({ replyToId: 'msg-prev-1' })],
   ];
   for (const [label, envelope] of allowedCases) {
     assert.deepEqual(await air.gate.evaluate(envelope), { status: 'allow' }, `${label} must be allowed`);
+  }
+
+  // Fresh untargeted question targeting member:ben (no replyToId, no targetMailbox, no local thread)
+  // MUST be rejected with MEMBER_DEFAULT_NODE_ELSEWHERE symmetrically with fresh messages
+  const freshQuestionVerdict = await air.gate.evaluate(
+    makeInbound({
+      kind: 'collab.question.v1',
+      semantic: { type: 'question', threadId: 't-fresh-question' },
+    }),
+  );
+  assert.equal(freshQuestionVerdict.status, 'reject', 'fresh untargeted question must be rejected');
+  if (freshQuestionVerdict.status === 'reject') {
+    assert.equal(freshQuestionVerdict.code, MEMBER_DEFAULT_NODE_ELSEWHERE);
   }
 
   // Mixed ['member:ben', 'skill:unowned'] and scoped ['net-a/member:ben'] MUST still be rejected
@@ -1498,6 +1583,20 @@ test('receiver-side default-member guard honors closed mode, conflict/no-default
   assert.equal(followNamed.receipts[0].stage, 'dispatched');
   assert.equal(followNamed.receipts[0].fromNodeId, airNodeId);
   assert.equal(followNamed.receipts[0].executionReceipt?.mailboxId, 'worktree:air-wt');
+
+  // Question anchored solely by hasLocalThread (no replyToId, no targetMailbox) also passes guard and stays in worktree:air-wt
+  const followQuestionLocalThread = await colleague.emitter.emit({
+    networkId: 'net-a',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'question on existing named thread',
+    body: 'follow-up question anchored by hasLocalThread',
+    payload: {},
+    semantic: { type: 'question', threadId: airNamedThread.messageId },
+  });
+  assert.equal(followQuestionLocalThread.receipts[0].stage, 'dispatched');
+  assert.equal(followQuestionLocalThread.receipts[0].fromNodeId, airNodeId);
+  assert.equal(followQuestionLocalThread.receipts[0].executionReceipt?.mailboxId, 'worktree:air-wt');
 
   // 6. Conflict state (both Mini and a second remote default, or Air + Mini both default) disables guard
   const extraKeys = generateNodeKeyPair();

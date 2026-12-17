@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { writeFileAtomically } from '../fs-atomic/index.ts';
 import {
   APPROVAL_CANCELLED, APPROVAL_CUSTODY_RETAINED, DND_CUSTODY_RETAINED, DND_HANDOFF_PARKED,
-  MEMBER_DEFAULT_NODE_ELSEWHERE, isConfirmedHandoffReceipt, verifyEnvelope,
+  MEMBER_DEFAULT_NODE_ELSEWHERE, isConfirmedHandoffReceipt, isSessionControlEnvelope, verifyEnvelope,
 } from '../core-types/index.ts';
 import type {
   AdmissionMode,
@@ -300,15 +300,14 @@ export function createGatePlugin(config: GateConfig = {}): Plugin {
       let draining: Promise<void> = Promise.resolve();
       const evaluate = async (envelope: MessageEnvelope, drainEntry?: DndEntry): Promise<GateVerdict> => {
         let verdict: GateVerdict | undefined;
+        const hasLocalThread = config.hasLocalThread?.(envelope) === true;
         const skipDefaultMemberGuard =
           drainEntry !== undefined ||
           service.getNetworkMode(envelope.networkId) === 'closed' ||
-          envelope.semantic?.type === 'reply' ||
-          envelope.semantic?.type === 'question' ||
-          envelope.semantic?.type === 'settle' ||
+          isSessionControlEnvelope(envelope, hasLocalThread) ||
           envelope.semantic?.targetMailbox !== undefined ||
           envelope.replyToId !== undefined ||
-          config.hasLocalThread?.(envelope) === true;
+          hasLocalThread;
         if (!skipDefaultMemberGuard) {
           const remoteDefault = optionalNodeService(ctx)?.resolveRemoteDefaultMemberForInbound?.(envelope);
           if (remoteDefault) {
