@@ -146,6 +146,28 @@ export function sameEnvelopeIntent(left: MessageEnvelope, right: MessageEnvelope
   return canonicalJson(intent(left)) === canonicalJson(intent(right));
 }
 
+/**
+ * True when an inbound envelope is an in-thread session control frame (`reply`, `settle`,
+ * or a `question` anchored by an existing local thread, `replyToId`, or explicit `targetMailbox`).
+ * A fresh untargeted `question` without those anchors routes like a new inbound request.
+ */
+export function isSessionControlEnvelope(
+  envelope: {
+    replyToId?: string;
+    semantic?: { type?: string; targetMailbox?: string };
+  },
+  hasLocalThread = false,
+): boolean {
+  const type = envelope.semantic?.type;
+  if (type === 'reply' || type === 'settle') return true;
+  if (type !== 'question') return false;
+  return (
+    hasLocalThread ||
+    envelope.replyToId !== undefined ||
+    envelope.semantic?.targetMailbox !== undefined
+  );
+}
+
 export interface DeliveryReceipt {
   messageId: string;
   networkId: string;

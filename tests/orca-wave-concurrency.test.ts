@@ -628,6 +628,28 @@ test('4. thread affinity, control frames, and explicit target/payload mailboxes 
     {},
   );
   assert.equal(explicitPayload.mailboxId, 'stream:inbox');
+
+  // Question anchored solely by an existing default-only thread under a wildcard '*' pooled binding
+  // must be classified as control (default mailbox, never spilled into concurrency slots)
+  store.recordOutboundEnvelope(
+    makeEnvelope('default-only-seed', { semantic: { type: 'message', threadId: 'thread-default-only' } }),
+    [`ed25519:${'b'.repeat(64)}`],
+    'default',
+  );
+  const wildcardExecutor = createOrcaExecutorPlugin({
+    store,
+    resolveTopicBinding: () => ({ ...binding, fallback: true }),
+  });
+  const defaultAnchored = await wildcardExecutor.execute(
+    [makeEnvelope('default-only-q', {
+      kind: 'collab.question.v1',
+      semantic: { type: 'question', threadId: 'thread-default-only' },
+    })],
+    makeContext(),
+    {},
+  );
+  assert.equal(defaultAnchored.mailboxId, 'default');
+  assert.equal(store.list({ mailboxId: 'stream:inbox:3' }).totalCount, 0);
 });
 
 test('5. bounded overflow backpressure skips fenced slots, chooses least-loaded non-fenced slot, and falls back to base when all fenced', async t => {
@@ -1173,4 +1195,132 @@ test('9. pooled route preparation failure rejects before any earlier group in th
   assert.equal(reboundTarget?.driverConfig?.terminalHandle, undefined, 'workspace rebind must clear obsolete terminalHandle');
   assert.equal(reboundTarget?.driverConfig?.paneKey, undefined, 'workspace rebind must clear obsolete paneKey');
   assert.equal(reboundTarget?.driverConfig?.sessionId, undefined, 'workspace rebind must clear obsolete sessionId');
+});
+
+test('10. concurrent fresh untargeted collab.question.v1 threads spill across "*" maxConcurrency wave slots while anchored follow-up questions stay pinned', async t => {
+  const root = directory(t);
+  const workspacePath = join(root, 'inbox-ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const orcaState: FakeOrcaState = {
+    workspacePath,
+    worktreeId: 'wt-inbox',
+    terminals: new Map(),
+    nextTermIndex: 1,
+    calls: [],
+    launchedHandles: [],
+    sentPointers: [],
+    worktreeCreateCount: 0,
+  };
+  const runner = createFakeOrcaRunner(orcaState);
+
+  const runtime = new DealerNodeRuntime({
+    stateDir: join(root, 'state'),
+    member: 'ben',
+    name: 'mini',
+    commandRunner: runner,
+    transport: { discoveryDir: join(root, 'discovery') },
+    patch: {
+      topicBindings: {
+        [DEFAULT_TOPIC_BINDING_KEY]: {
+          executor: 'orca',
+          mode: 'wave',
+          mailboxId: 'stream:inbox',
+          workspacePath,
+          worktreeId: 'wt-inbox',
+          agent: 'codex',
+          rotateAfterWaves: 1,
+          coalesceMs: 60_000,
+          maxConcurrency: 3,
+        },
+      },
+    },
+  });
+  await runtime.start();
+  t.after(() => runtime.stop());
+
+  // 10a. First fresh untargeted collab.question.v1 routes via '*' to stream:inbox and wakes immediately (bypassing 60s coalesceMs)
+  const q1 = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Fresh question 1',
+    body: 'First brand-new untargeted dealer ask',
+    payload: {},
+    semantic: { type: 'question' },
+  });
+  assert.equal(q1.receipts[0].executionReceipt?.executor, 'orca');
+  assert.equal(q1.receipts[0].executionReceipt?.mailboxId, 'stream:inbox');
+  assert.equal(q1.receipts[0].executionReceipt?.woke, true, 'fresh question must wake immediately despite coalesceMs');
+  assert.equal(orcaState.worktreeCreateCount, 0);
+  assert.deepEqual(orcaState.launchedHandles, ['term-1']);
+
+  // Hold active lease on stream:inbox so slot 1 is busy
+  const lease1 = runtime.mailbox.check({ mailboxId: 'stream:inbox' });
+  assert.ok(lease1.deliveryId);
+
+  // 10b. Second fresh untargeted collab.question.v1 spills over to stream:inbox:2 in a parallel fresh tab
+  const q2 = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Fresh question 2',
+    body: 'Second brand-new untargeted dealer ask',
+    payload: {},
+    semantic: { type: 'question' },
+  });
+  assert.equal(q2.receipts[0].executionReceipt?.executor, 'orca');
+  assert.equal(q2.receipts[0].executionReceipt?.mailboxId, 'stream:inbox:2');
+  assert.equal(q2.receipts[0].executionReceipt?.woke, true);
+  assert.equal(orcaState.worktreeCreateCount, 0);
+  assert.deepEqual(orcaState.launchedHandles, ['term-1', 'term-2']);
+
+  // Hold active lease on stream:inbox:2 so slots 1 and 2 are busy while slot 3 is idle
+  const lease2 = runtime.mailbox.check({ mailboxId: 'stream:inbox:2' });
+  assert.ok(lease2.deliveryId);
+  // With rotateAfterWaves: 1, delivering q2 into term-2 pins its thread to terminal:term-2
+  assert.equal(runtime.mailbox.resolveThreadLocalMailbox(q2.messageId, 'local'), 'terminal:term-2');
+
+  // 10c. Anchored follow-up questions on thread 2 (with replyToId, or via existing local thread alone)
+  // stay pinned to q2's owning tab (terminal:term-2) via inbox executor and never spill to idle stream:inbox:3
+  const q2FollowReplyTo = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    replyToId: q2.messageId,
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Follow-up question with replyToId',
+    body: 'Must stay pinned to owning slot tab',
+    payload: {},
+    semantic: { type: 'question', threadId: q2.messageId },
+  });
+  assert.equal(q2FollowReplyTo.receipts[0].executionReceipt?.executor, 'inbox');
+  assert.equal(q2FollowReplyTo.receipts[0].executionReceipt?.mailboxId, 'terminal:term-2');
+
+  const q2FollowThread = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Follow-up question via existing thread',
+    body: 'Must stay pinned to owning slot tab without replyToId',
+    payload: {},
+    semantic: { type: 'question', threadId: q2.messageId },
+  });
+  assert.equal(q2FollowThread.receipts[0].executionReceipt?.executor, 'inbox');
+  assert.equal(q2FollowThread.receipts[0].executionReceipt?.mailboxId, 'terminal:term-2');
+  assert.equal(runtime.mailbox.list({ mailboxId: 'stream:inbox:3' }).totalCount, 0);
+  assert.deepEqual(orcaState.launchedHandles, ['term-1', 'term-2']);
+
+  // 10d. Third fresh untargeted collab.question.v1 spills to idle stream:inbox:3
+  const q3 = await runtime.emitter.emit({
+    networkId: 'local',
+    kind: 'collab.question.v1',
+    routing: { mode: 'unicast', targets: ['member:ben'] },
+    subject: 'Fresh question 3',
+    body: 'Third brand-new untargeted dealer ask',
+    payload: {},
+    semantic: { type: 'question' },
+  });
+  assert.equal(q3.receipts[0].executionReceipt?.executor, 'orca');
+  assert.equal(q3.receipts[0].executionReceipt?.mailboxId, 'stream:inbox:3');
+  assert.equal(orcaState.worktreeCreateCount, 0);
+  assert.deepEqual(orcaState.launchedHandles, ['term-1', 'term-2', 'term-3']);
 });

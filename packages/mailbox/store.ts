@@ -5,6 +5,7 @@ import { extname, resolve } from 'node:path';
 import {
   canonicalJson,
   committedOutboxTargets,
+  isSessionControlEnvelope,
   isValidMailboxId,
   validateSemanticHeader,
   verifyEnvelope,
@@ -479,11 +480,17 @@ export function groupThreadBatch(batch: readonly MessageEnvelope[], store?: Mail
   return [...groups.values()];
 }
 
+export interface LocalThreadResolution {
+  readonly hasLocalThread: boolean;
+  readonly localMailbox?: string;
+}
+
 export function resolveMailboxId(
   envelope: MessageEnvelope,
   binding?: MailboxTopicBinding,
   threadLocalMailbox?: string,
   fallbackMode?: AgentConversationMode,
+  hasLocalThread = threadLocalMailbox !== undefined,
 ): string {
   const sessionMailbox = resolveSessionOrThreadMailbox(envelope, threadLocalMailbox);
   if (sessionMailbox !== undefined) return sessionMailbox;
@@ -495,9 +502,9 @@ export function resolveMailboxId(
     envelope.kind,
     typeof payload?.streamKey === 'string' ? payload.streamKey : undefined,
   );
-  const control = ['question', 'reply', 'settle'].includes(semantic?.type ?? '');
-  // Control frames follow a topic-specific binding only when the sender named no destination;
-  // a catch-all fallback (`*`) never hijacks untargeted replies, questions, or settlements.
+  const control = isSessionControlEnvelope(envelope, hasLocalThread || threadLocalMailbox !== undefined);
+  // Session control frames follow a topic-specific binding only when the sender named no destination;
+  // a catch-all fallback (`*`) never hijacks replies, settlements, or anchored questions.
   const effectiveBinding = control && binding?.fallback === true ? undefined : binding;
   if (effectiveBinding && control && (semantic?.targetMailbox === undefined || semantic.targetMailbox === 'default')) {
     const bound = resolveBoundMailboxId(bindingKind, effectiveBinding, fallbackMode);
@@ -513,6 +520,9 @@ export function resolveMailboxId(
   const explicit = payload?.mailbox;
   if (isNonEmptyString(explicit)) {
     return normalizeMailboxId(explicit, 'payload mailbox');
+  }
+  if (control) {
+    return 'default';
   }
   const mode = resolveEffectiveConversationMode({ binding: effectiveBinding, payload, fallbackMode });
   if (effectiveBinding && !control && !isNonEmptyString(payload?.executor)) {
@@ -1409,10 +1419,15 @@ export class MailboxStore {
         if (!isRecord(envelope) || !isNonEmptyString(envelope.id)) {
           throw new Error('Invalid envelope: missing id');
         }
-        const owner = canInheritThreadMailbox(envelope)
-          ? this.threadLocalMailbox(envelopeThreadId(envelope), envelope.networkId, envelope.id)
-          : undefined;
-        const mailboxId = owner ?? explicitMailbox ?? resolveMailboxId(envelope);
+        const threadState = this.readLocalThreadState(envelopeThreadId(envelope), envelope.networkId, envelope.id);
+        const owner = canInheritThreadMailbox(envelope) ? threadState.localMailbox : undefined;
+        const mailboxId = owner ?? explicitMailbox ?? resolveMailboxId(
+          envelope,
+          undefined,
+          owner,
+          undefined,
+          threadState.hasLocalThread,
+        );
         mailboxIds.add(mailboxId);
         envelopeMailboxes.set(envelope.id, mailboxId);
         const duplicate = this.db.item(mailboxId, envelope.id);
@@ -2552,6 +2567,25 @@ export class MailboxStore {
   }
 
   /**
+   * Authoritative single-read local-thread lookup: reports whether this node already holds an
+   * outbound or committed inbound leg for `threadId` on `networkId` (covering both `default` and
+   * named session mailboxes), along with the newest non-`default` session affinity mailbox when
+   * present. Uncommitted or self-excluded inbound legs are ignored.
+   */
+  resolveLocalThread(
+    threadId?: string,
+    networkId?: string,
+    options?: { excludeInboundMessageId?: string },
+  ): LocalThreadResolution {
+    if (typeof threadId !== 'string' || threadId.length === 0) {
+      return { hasLocalThread: false };
+    }
+    return this.db.read(() =>
+      this.readLocalThreadState(threadId, networkId, options?.excludeInboundMessageId),
+    );
+  }
+
+  /**
    * The session mailbox an existing thread is already handled in: the newest non-default local
    * leg. This is the durable thread-affinity record that keeps replies with the worktree/terminal
    * session that owns the thread instead of the topic's generic binding. Records are scoped to the
@@ -2563,8 +2597,7 @@ export class MailboxStore {
     networkId?: string,
     options?: { excludeInboundMessageId?: string },
   ): string | undefined {
-    if (!threadId) return undefined;
-    return this.threadLocalMailbox(threadId, networkId, options?.excludeInboundMessageId);
+    return this.resolveLocalThread(threadId, networkId, options).localMailbox;
   }
 
   /**
@@ -2576,19 +2609,36 @@ export class MailboxStore {
     networkId?: string,
     options?: { excludeInboundMessageId?: string },
   ): boolean {
+    return this.resolveLocalThread(threadId, networkId, options).hasLocalThread;
+  }
+
+  private readLocalThreadState(
+    threadId?: string,
+    networkId?: string,
+    excludeInboundMessageId?: string,
+  ): LocalThreadResolution {
     if (typeof threadId !== 'string' || threadId.length === 0) {
-      return false;
+      return { hasLocalThread: false };
     }
-    const excludeInboundMessageId = options?.excludeInboundMessageId;
-    return this.db.read(() =>
-      threadRecordsFor(this.db, threadId).some(record =>
-        (networkId === undefined || record.networkId === networkId) &&
-        !(
-          record.direction === 'inbound' &&
-          (record.messageId === excludeInboundMessageId || record.mailboxCommitted === false)
-        ),
-      ),
-    );
+    let hasLocalThread = false;
+    let localMailbox: string | undefined;
+    const records = threadRecordsFor(this.db, threadId);
+    for (let index = records.length - 1; index >= 0; index -= 1) {
+      const record = records[index];
+      if (networkId !== undefined && record.networkId !== networkId) continue;
+      if (
+        record.direction === 'inbound' &&
+        (record.messageId === excludeInboundMessageId || record.mailboxCommitted === false)
+      ) {
+        continue;
+      }
+      hasLocalThread = true;
+      if (localMailbox === undefined && record.localMailbox !== 'default') {
+        localMailbox = normalizeMailboxId(record.localMailbox, 'thread local mailbox');
+        break;
+      }
+    }
+    return localMailbox !== undefined ? { hasLocalThread, localMailbox } : { hasLocalThread };
   }
 
   private threadLocalMailbox(
@@ -2596,19 +2646,7 @@ export class MailboxStore {
     networkId?: string,
     excludeInboundMessageId?: string,
   ): string | undefined {
-    if (typeof threadId !== 'string' || threadId.length === 0) {
-      return undefined;
-    }
-    const records = threadRecordsFor(this.db, threadId)
-      .filter(record => networkId === undefined || record.networkId === networkId);
-    for (let index = records.length - 1; index >= 0; index -= 1) {
-      const { direction, messageId, localMailbox, mailboxCommitted } = records[index];
-      if (direction === 'inbound' && (messageId === excludeInboundMessageId || mailboxCommitted === false)) continue;
-      if (localMailbox !== 'default') {
-        return normalizeMailboxId(localMailbox, 'thread local mailbox');
-      }
-    }
-    return undefined;
+    return this.readLocalThreadState(threadId, networkId, excludeInboundMessageId).localMailbox;
   }
 
   /**

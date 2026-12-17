@@ -4083,8 +4083,11 @@ test('codex app-server survives exit-before-stdout-drain, ignores stray handshak
     // Redirected spawn (claimedSpawn === false inside host deliver()): must not touch settings.
     const racedStore = Object.create(store) as MailboxStore;
     const origResolve = store.resolveThreadLocalMailbox.bind(store);
+    const origResolveLocalThread = store.resolveLocalThread.bind(store);
     racedStore.resolveThreadLocalMailbox = ((threadId, networkId, opts) =>
       threadId === 'shared-thread' ? undefined : origResolve(threadId, networkId, opts)) as typeof store.resolveThreadLocalMailbox;
+    racedStore.resolveLocalThread = ((threadId, networkId, opts) =>
+      threadId === 'shared-thread' ? { hasLocalThread: false } : origResolveLocalThread(threadId, networkId, opts)) as typeof store.resolveLocalThread;
     const racedPlugin = createAntigravityExecutorPlugin({
       store: racedStore,
       wakeup,

@@ -345,10 +345,13 @@ Orca workspaces default to `rotateAfterWaves: 1`, so each wave gets its own tab
 and the first wakeup never takes over a conversation tab you already have open.
 Fixed Orca `wave` bindings (`orca` in `wave` mode or `orca-wave`, without
 `runId`/`terminalHandle`/`sessionId` or pre-slotted streams) may also set
-`maxConcurrency` (`1..16`, default `1` = serial) so brand-new threads spill over
-into numbered slots (`stream:<base>:2..N`) and open parallel fresh session tabs
-in the same standing Orca workspace when slot 1 is busy, while existing threads,
-control frames, and explicit mailboxes always stay in their owning slot.
+`maxConcurrency` (`1..16`, default `1` = serial) so brand-new threads (including
+fresh untargeted `dealer ask` questions) spill over into numbered slots
+(`stream:<base>:2..N`) and open parallel fresh session tabs in the same standing
+Orca workspace when slot 1 is busy, while existing threads, session control frames
+(`reply`, `settle`, and anchored `question` with `replyToId`, explicit
+`targetMailbox`, or an existing local thread), and explicit mailboxes always stay
+in their owning slot.
 Pending leases, wake targets, and thread routes are not lost on restart.
 
 ## Ask, reply, settle, and inspect a thread
@@ -399,7 +402,12 @@ settings are cleared when the caller host changes. `inbox list` and `inbox check
 --peek` do not change these bindings. Omit `--mailbox` for two-way ask/reply/
 settle conversations; each side wakes the other's Orca terminal. `dealer ask`
 defaults to `collab.question.v1` when `--topic` is omitted, and
-`--target-mailbox worktree:<name>` addresses a named Orca worktree.
+`--target-mailbox worktree:<name>` addresses a named Orca worktree. A fresh
+untargeted `dealer ask` (no `--reply-to`, no `--target-mailbox`, and no existing
+local thread) routes through the receiver's `topicBindings` (including `'*'`
+catch-all and `maxConcurrency` wave slots) while keeping immediate wakeup; once
+anchored by a local thread, `--reply-to`, or `--target-mailbox`, follow-up
+questions stay pinned as session control frames.
 For plain messages, address a logical mailbox with
 `dealer send --mailbox <id> --reply-mailbox <id> --subject '...'`. When
 `dealer send` runs inside Orca without an explicit `--reply-mailbox`, it binds

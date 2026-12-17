@@ -305,12 +305,15 @@ export function prepareInboxBatch(
     const byMailbox = new Map<string, MessageEnvelope[]>();
     for (const envelope of batch) {
       const streamKey = typeof envelope.payload?.streamKey === 'string' ? envelope.payload.streamKey : undefined;
+      const localThread = store.resolveLocalThread(envelope.semantic?.threadId, envelope.networkId, {
+        excludeInboundMessageId: envelope.id,
+      });
       const mailboxId = resolveMailboxId(
         envelope,
         options.resolveTopicBinding?.(envelope.kind, streamKey),
-        store.resolveThreadLocalMailbox(envelope.semantic?.threadId, envelope.networkId, {
-          excludeInboundMessageId: envelope.id,
-        }),
+        localThread.localMailbox,
+        undefined,
+        localThread.hasLocalThread,
       );
       const group = byMailbox.get(mailboxId) ?? [];
       group.push(envelope);

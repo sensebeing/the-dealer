@@ -135,8 +135,11 @@ Generate a preset with `dealer setup binding-preset --host orca --mode fixed
 `spawn` mode requires no `mailboxId`/`streamKey`).
 This prints a proposal. Apply it with `dealer setup apply-preset` and the same
 options. Dedicated `topicBindings` entries always take precedence over `'*'`, and
-`'*'` never hijacks `reply`/`question`/`settle` control frames or explicit/thread
-mailboxes. Include `--notify-lark` when the project requests notifications; this
+`'*'` never hijacks session control frames (`reply`, `settle`, or anchored
+`question` carrying `replyToId`, explicit `targetMailbox`, or an existing local
+thread) or explicit/thread mailboxes; a fresh untargeted `dealer ask` routes
+through `topicBindings` (including `'*'` and `maxConcurrency` slots) like any
+new inbound thread. Include `--notify-lark` when the project requests notifications; this
 enables both `binding.notifyLark` and node-level `larkNotify.enabled`.
 For Orca, spawn creates a child worktree; fixed uses an idle-gated workspace.
 Managed fixed presets default to `rotateAfterWaves: 1`, so each wave opens a new

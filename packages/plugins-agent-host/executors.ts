@@ -344,9 +344,10 @@ function prepareAgentDelivery(
     throw new Error('Invalid agent conversationMode');
   }
   const usesHost = usesAgentHostInvocation(agent, rawMode, Boolean(host));
-  const threadLocalMailbox = store?.resolveThreadLocalMailbox(envelope.semantic?.threadId, envelope.networkId, {
+  const localThread = store?.resolveLocalThread(envelope.semantic?.threadId, envelope.networkId, {
     excludeInboundMessageId: envelope.id,
   });
+  const threadLocalMailbox = localThread?.localMailbox;
   const addressing: MailboxTopicBinding = {
     mailboxId: binding?.mailboxId,
     streamKey: binding?.streamKey,
@@ -364,14 +365,17 @@ function prepareAgentDelivery(
   if (!usesHost) return { type: 'raw' };
   if (rawMode === 'inbox-only') {
     if (store && binding?.mode === 'inbox-only') {
-      return { type: 'inbox', mailboxId: resolveMailboxId(envelope, binding, threadLocalMailbox) };
+      return {
+        type: 'inbox',
+        mailboxId: resolveMailboxId(envelope, binding, threadLocalMailbox, undefined, localThread?.hasLocalThread),
+      };
     }
     throw new Error('Invalid agent conversationMode');
   }
   const conversationMode: ActiveConversationMode = rawMode ?? 'spawn';
   const mailboxId = conversationMode === 'spawn'
     ? addressing.mailboxId !== undefined ? boundMailboxId : resolveSpawnMailboxId(envelope.id)
-    : resolveMailboxId(envelope, addressing, threadLocalMailbox, 'inbox-only');
+    : resolveMailboxId(envelope, addressing, threadLocalMailbox, 'inbox-only', localThread?.hasLocalThread);
   const effective = resolveEffectiveAgentHostConfig({
     payload,
     binding,
