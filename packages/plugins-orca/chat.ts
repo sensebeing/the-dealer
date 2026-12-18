@@ -98,6 +98,7 @@ export interface OrcaAgentShowResult {
 }
 
 export interface OrcaChatIdleResult extends OrcaIdleResult {
+  orcaSessionId?: string;
   paneKey?: string;
   worktreeId?: string;
 }
@@ -158,7 +159,9 @@ export async function readOrcaAgentShow(
   cwd?: string,
   signal?: AbortSignal,
 ): Promise<OrcaAgentShowResult | undefined> {
-  const address = formatOrcaSessionAddress(orcaSessionId);
+  const requestedId = normalizeOrcaSessionId(orcaSessionId);
+  if (!requestedId) throw new Error(`Invalid Orca session ID: ${orcaSessionId}`);
+  const address = formatOrcaSessionAddress(requestedId);
   let output: { stdout: string; stderr?: string; exitCode?: number };
   try {
     output = await runner({
@@ -186,23 +189,30 @@ export async function readOrcaAgentShow(
   if (!result || !Array.isArray(result.places)) {
     throw new Error(`Invalid Orca agent show response for ${address}`);
   }
-  const canonicalId = normalizeOrcaSessionId(
-    typeof result.orcaSessionId === 'string' ? result.orcaSessionId : orcaSessionId,
-  );
-  if (!canonicalId) throw new Error(`Invalid Orca agent show session ID for ${address}`);
+  if (result.orcaSessionId !== undefined) {
+    const reportedId = typeof result.orcaSessionId === 'string'
+      ? normalizeOrcaSessionId(result.orcaSessionId)
+      : undefined;
+    if (!reportedId || reportedId !== requestedId) {
+      throw new Error(`Orca agent show returned mismatched session ID for ${address}`);
+    }
+  }
   const places: OrcaChatAgentRow[] = [];
   for (const entry of result.places) {
     const parsedRow = parseOrcaChatRow(entry);
-    if (parsedRow) places.push(parsedRow);
+    if (!parsedRow || parsedRow.orcaSessionId !== requestedId) {
+      throw new Error(`Invalid Orca agent show place entry for ${address}`);
+    }
+    places.push(parsedRow);
   }
   return {
-    orcaSessionId: canonicalId,
+    orcaSessionId: requestedId,
     ...(typeof result.kind === 'string' ? { kind: result.kind } : {}),
     places,
   };
 }
 
-/** List structured chat sessions in a workspace; fails closed on error or truncated inventory. */
+/** List structured chat sessions in a workspace; fails closed on error, truncation, or malformed entries. */
 export async function listOrcaWorkspaceChats(
   runner: CommandRunner,
   command: string,
@@ -225,8 +235,14 @@ export async function listOrcaWorkspaceChats(
   const expectedWorktreeId = normalizeOrcaWorktreeId(worktreeId);
   const chats: OrcaChatAgentRow[] = [];
   for (const entry of raw.result.agents) {
+    if (!isRecord(entry) || typeof entry.kind !== 'string' || !entry.kind.trim()) {
+      throw new Error('Incomplete Orca agent inventory: malformed agent entry');
+    }
+    if (entry.kind !== 'chat') continue;
     const row = parseOrcaChatRow(entry);
-    if (!row || row.kind !== 'chat') continue;
+    if (!row) {
+      throw new Error('Incomplete Orca agent inventory: malformed chat entry');
+    }
     if (expectedWorktreeId && row.worktreeId && !sameOrcaWorktreeId(row.worktreeId, expectedWorktreeId)) {
       continue;
     }
@@ -451,6 +467,63 @@ function matchesChatActivityRow(
   return false;
 }
 
+/** Single authoritative quiescence predicate combining structured chat state and worktree activity. */
+function classifyWorkspaceChatQuiescence(
+  chat: OrcaChatAgentRow,
+  agents: readonly OrcaAgentActivityRow[],
+  fallbackPaneKey?: string,
+): OrcaIdleResult {
+  const stateVerdict = classifyOrcaChatState(chat.orcaSessionId, chat.state);
+  if (!stateVerdict.idle) return stateVerdict;
+  const busyMatching = agents
+    .filter(row => matchesChatActivityRow(row, chat.orcaSessionId, fallbackPaneKey ?? chat.paneKey))
+    .map(row => classifyOrcaAgentActivity(row))
+    .find(activity => activity.busy);
+  if (busyMatching && busyMatching.busy) {
+    return { idle: false, reason: busyMatching.reason };
+  }
+  return { idle: true };
+}
+
+type ReusableWorkspaceChatSelection =
+  | { kind: 'none' }
+  | { kind: 'selected'; chat: OrcaChatAgentRow }
+  | { kind: 'busy'; chat: OrcaChatAgentRow; reason: string };
+
+/**
+ * Single executable owner for selecting an unclaimed reusable chat session in a workspace.
+ * Both readiness (`checkOrcaChatWorkspaceIdle`) and delivery (`planOrcaWorkspaceChat`) consume
+ * this exact predicate so they can never diverge on `programStatus` or candidate ordering.
+ */
+function selectReusableWorkspaceChat(
+  chats: readonly OrcaChatAgentRow[],
+  agents: readonly OrcaAgentActivityRow[],
+  options?: { agent?: SupportedOrcaAgent; excludedSessionIds?: ReadonlySet<string> },
+): ReusableWorkspaceChatSelection {
+  const eligible = chats.filter(
+    chat =>
+      !options?.excludedSessionIds?.has(chat.orcaSessionId) &&
+      (!options?.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, options.agent)),
+  );
+  if (eligible.length === 0) return { kind: 'none' };
+  const evaluated = eligible.map(chat => ({
+    chat,
+    verdict: classifyWorkspaceChatQuiescence(chat, agents),
+  }));
+  const quiescent = evaluated
+    .filter(entry => entry.verdict.idle)
+    .sort((a, b) => (b.chat.updatedAt ?? 0) - (a.chat.updatedAt ?? 0));
+  if (quiescent.length > 0) {
+    return { kind: 'selected', chat: quiescent[0].chat };
+  }
+  const first = evaluated[0];
+  return {
+    kind: 'busy',
+    chat: first.chat,
+    reason: first.verdict.reason ?? `Chat session ${first.chat.orcaSessionId} is busy`,
+  };
+}
+
 /**
  * Authoritative workspace-level idle probe for Orca native chat bindings.
  * Reuses `workspace.ts` worktree snapshot, same-path sibling, and descendant quiescence helpers.
@@ -631,15 +704,8 @@ export async function checkOrcaChatWorkspaceIdle(
       });
       if (!closedChildrenIdle.idle) return closedChildrenIdle;
     } else {
-      const stateVerdict = classifyOrcaChatState(focusedChat.orcaSessionId, focusedChat.state);
-      if (!stateVerdict.idle) return stateVerdict;
-      const busyMatching = agents
-        .filter(row => matchesChatActivityRow(row, targetSessionId, targetPaneKey ?? focusedChat.paneKey))
-        .map(row => classifyOrcaAgentActivity(row))
-        .find(activity => activity.busy);
-      if (busyMatching && busyMatching.busy) {
-        return notIdle(busyMatching.reason);
-      }
+      const chatVerdict = classifyWorkspaceChatQuiescence(focusedChat, agents, targetPaneKey);
+      if (!chatVerdict.idle) return chatVerdict;
       const childrenIdle = await quiescence.checkRootChildrenQuiescent({
         slotScoped: true,
         targetPaneKeys,
@@ -648,39 +714,26 @@ export async function checkOrcaChatWorkspaceIdle(
         rootTerminalCount: root.liveTerminalCount ?? 0,
       });
       if (!childrenIdle.idle) return childrenIdle;
-      return { idle: true, ...(focusedChat.paneKey ? { paneKey: focusedChat.paneKey } : {}) };
+      return {
+        idle: true,
+        orcaSessionId: focusedChat.orcaSessionId,
+        ...(focusedChat.paneKey ? { paneKey: focusedChat.paneKey } : {}),
+      };
     }
   }
 
-  // Unbound `fixed` mode: reuse an unclaimed `done` chat for the configured agent, or spawn if none exists.
-  const eligibleChats = chats.filter(
-    chat =>
-      !options?.excludedSessionIds?.has(chat.orcaSessionId) &&
-      (!options?.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, options.agent)),
-  );
-  if (eligibleChats.length === 0) {
+  // Unbound `fixed` mode: reuse an unclaimed quiescent chat for the configured agent, or spawn if none exists.
+  const selection = selectReusableWorkspaceChat(chats, agents, {
+    agent: options?.agent,
+    excludedSessionIds: options?.excludedSessionIds,
+  });
+  if (selection.kind === 'none') {
     return { idle: true };
   }
-  const doneChats = eligibleChats
-    .filter(chat => {
-      if (!classifyOrcaChatState(chat.orcaSessionId, chat.state).idle) return false;
-      const busyMatching = agents
-        .filter(row => matchesChatActivityRow(row, chat.orcaSessionId, chat.paneKey))
-        .some(row => classifyOrcaAgentActivity(row).busy);
-      return !busyMatching;
-    })
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-  if (doneChats.length === 0) {
-    const first = eligibleChats[0];
-    const verdict = classifyOrcaChatState(first.orcaSessionId, first.state);
-    if (!verdict.idle) return verdict;
-    const busyRow = agents
-      .filter(row => matchesChatActivityRow(row, first.orcaSessionId, first.paneKey))
-      .map(row => classifyOrcaAgentActivity(row))
-      .find(activity => activity.busy);
-    return notIdle(busyRow && busyRow.busy ? busyRow.reason : `Chat session ${first.orcaSessionId} is busy`);
+  if (selection.kind === 'busy') {
+    return notIdle(selection.reason);
   }
-  const chosen = doneChats[0];
+  const chosen = selection.chat;
   const chosenPaneKeys = new Set<string>(chosen.paneKey ? [chosen.paneKey] : []);
   const childrenIdle = await quiescence.checkRootChildrenQuiescent({
     slotScoped: chosenPaneKeys.size > 0,
@@ -690,7 +743,11 @@ export async function checkOrcaChatWorkspaceIdle(
     rootTerminalCount: root.liveTerminalCount ?? 0,
   });
   if (!childrenIdle.idle) return childrenIdle;
-  return { idle: true, ...(chosen.paneKey ? { paneKey: chosen.paneKey } : {}) };
+  return {
+    idle: true,
+    orcaSessionId: chosen.orcaSessionId,
+    ...(chosen.paneKey ? { paneKey: chosen.paneKey } : {}),
+  };
 }
 
 export type OrcaWorkspaceChatPlan =
@@ -714,7 +771,26 @@ export async function planOrcaWorkspaceChat(
     excludedSessionIds?: ReadonlySet<string>;
   },
 ): Promise<OrcaWorkspaceChatPlan> {
-  const chats = await listOrcaWorkspaceChats(runner, command, cwd, cwd, signal, false, options?.worktreeId);
+  const snapshot = await readOrcaWorkspaceSnapshot(runner, command, cwd, signal, {
+    worktreeId: options?.worktreeId,
+    throwOnProbeError: true,
+  });
+  if (!snapshot.ok) {
+    throw new Error(snapshot.idle.reason ?? 'Workspace not found');
+  }
+  const agents = snapshot.root.agents;
+  if (!Array.isArray(agents)) {
+    throw new Error('Incomplete Orca agent inventory');
+  }
+  const chats = await listOrcaWorkspaceChats(
+    runner,
+    command,
+    snapshot.root.path,
+    cwd,
+    signal,
+    false,
+    snapshot.root.worktreeId,
+  );
   const eligible = chats.filter(chat => !options?.excludedSessionIds?.has(chat.orcaSessionId));
   const configuredSessionId = normalizeOrcaSessionId(options?.configuredSessionId);
   if (configuredSessionId) {
@@ -726,7 +802,7 @@ export async function planOrcaWorkspaceChat(
         reason: `Pinned Orca chat session ${configuredSessionId} is not open`,
       };
     }
-    const verdict = classifyOrcaChatState(pinned.orcaSessionId, pinned.state);
+    const verdict = classifyWorkspaceChatQuiescence(pinned, agents);
     if (!verdict.idle) {
       return {
         kind: 'busy',
@@ -745,7 +821,7 @@ export async function planOrcaWorkspaceChat(
   if (preferredSessionId) {
     const bound = eligible.find(chat => chat.orcaSessionId === preferredSessionId);
     if (bound) {
-      const verdict = classifyOrcaChatState(bound.orcaSessionId, bound.state);
+      const verdict = classifyWorkspaceChatQuiescence(bound, agents);
       if (!verdict.idle) {
         return {
           kind: 'busy',
@@ -768,25 +844,22 @@ export async function planOrcaWorkspaceChat(
     return { kind: 'create' };
   }
 
-  const matching = eligible.filter(
-    chat => !options?.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, options.agent),
-  );
-  const done = matching
-    .filter(chat => classifyOrcaChatState(chat.orcaSessionId, chat.state).idle)
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-  if (done.length > 0) {
+  const selection = selectReusableWorkspaceChat(chats, agents, {
+    agent: options?.agent,
+    excludedSessionIds: options?.excludedSessionIds,
+  });
+  if (selection.kind === 'selected') {
     return {
       kind: 'existing',
-      orcaSessionId: done[0].orcaSessionId,
-      ...(done[0].paneKey ? { paneKey: done[0].paneKey } : {}),
+      orcaSessionId: selection.chat.orcaSessionId,
+      ...(selection.chat.paneKey ? { paneKey: selection.chat.paneKey } : {}),
     };
   }
-  if (matching.length > 0) {
-    const verdict = classifyOrcaChatState(matching[0].orcaSessionId, matching[0].state);
+  if (selection.kind === 'busy') {
     return {
       kind: 'busy',
-      orcaSessionId: matching[0].orcaSessionId,
-      reason: verdict.reason ?? `Chat session ${matching[0].orcaSessionId} is busy`,
+      orcaSessionId: selection.chat.orcaSessionId,
+      reason: selection.reason,
     };
   }
   return { kind: 'create' };
@@ -972,16 +1045,14 @@ export async function sendOrcaChatMessage(
   }
 
   const parsed = attempt.parsed;
-  if (Object.hasOwn(parsed, 'result')) {
-    const result = isRecord(parsed.result) ? parsed.result : undefined;
-    const send = isRecord(result?.send) ? result.send : undefined;
-    const accepted =
-      result?.status === 'accepted' ||
-      result?.accepted === true ||
-      send?.accepted === true;
-    if (!accepted) {
-      throw new Error('Orca agent send receipt did not verify message acceptance');
-    }
+  const result = isRecord(parsed.result) ? parsed.result : undefined;
+  const send = isRecord(result?.send) ? result.send : undefined;
+  const accepted =
+    result?.status === 'accepted' ||
+    result?.accepted === true ||
+    send?.accepted === true;
+  if (!accepted) {
+    throw new Error('Orca agent send receipt did not verify message acceptance');
   }
   const requestId = extractChatSendRequestId(parsed);
   return { ...(requestId ? { requestId } : {}), raw: parsed };

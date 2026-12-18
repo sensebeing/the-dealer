@@ -21,6 +21,7 @@ import {
   orcaChatMailboxId,
   pinDeliveredOrcaMailbox,
   pinOrcaTerminalSessionMailbox,
+  probeOrcaChatIdle,
   resolveConfiguredOrcaWakeTargetPatch,
   runDealerCli,
   sendOrcaChatMessage,
@@ -1407,4 +1408,256 @@ test('pinned chat:<id> session mailbox with workspacePath fails closed when clos
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0);
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 0);
   assert.equal(store.getWakeTarget('chat:pinned-session-77')?.driverConfig?.orcaSessionId, 'pinned-session-77');
+});
+
+test('sendOrcaChatMessage without structured acceptance evidence keeps deliveryInDoubt fenced on initial and retry responses', async t => {
+  const root = makeDir(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const wtId = `repo-1::${workspacePath}`;
+
+  // 1. Bare {"ok":true} without result on initial send parks deliveryInDoubt.
+  {
+    const store = new MailboxStore(join(root, 'st-bare-ok', 'mailbox.json'));
+    t.after(() => store.close());
+    const harness = createFakeOrcaHarness({
+      worktrees: [{ worktreeId: wtId, path: workspacePath }],
+      chats: [{ orcaSessionId: 'sess-1', agent: 'antigravity', state: 'done', worktreeId: wtId, updatedAt: 100 }],
+      onCommand: req => {
+        if (req.args[0] === 'agent' && req.args[1] === 'send') {
+          return { stdout: JSON.stringify({ ok: true }), exitCode: 0 };
+        }
+        return undefined;
+      },
+    });
+    store.enqueue([makeMessage('bare-ok-1')], {
+      mailboxId: 'stream:inbox',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        driverConfig: { surface: 'chat', orcaSessionId: 'sess-1', workspacePath, worktreeId: wtId, agent: 'antigravity' },
+      },
+    });
+    const wakeup = new WakeupRedriveService({
+      store,
+      drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+    });
+    const outcome = await wakeup.flushMailbox('stream:inbox');
+    assert.equal(outcome.woke, false);
+    const target = store.getWakeTarget('stream:inbox');
+    assert.equal(target?.deliveryInDoubt, true);
+    assert.equal(target?.pendingWake, false);
+    assert.match(String(target?.lastWakeError), /did not verify message acceptance/);
+  }
+
+  // 2. Bare {"ok":true} on --retry-request response also parks deliveryInDoubt.
+  {
+    const store = new MailboxStore(join(root, 'st-bare-retry', 'mailbox.json'));
+    t.after(() => store.close());
+    let sendCalls = 0;
+    const harness = createFakeOrcaHarness({
+      worktrees: [{ worktreeId: wtId, path: workspacePath }],
+      chats: [{ orcaSessionId: 'sess-1', agent: 'antigravity', state: 'done', worktreeId: wtId, updatedAt: 100 }],
+      onCommand: req => {
+        if (req.args[0] === 'agent' && req.args[1] === 'send') {
+          sendCalls += 1;
+          if (sendCalls === 1) {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { requestId: 'req-bare-retry' } } }),
+              exitCode: 1,
+            };
+          }
+          return { stdout: JSON.stringify({ ok: true }), exitCode: 0 };
+        }
+        return undefined;
+      },
+    });
+    store.enqueue([makeMessage('bare-ok-2')], {
+      mailboxId: 'stream:inbox',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        driverConfig: { surface: 'chat', orcaSessionId: 'sess-1', workspacePath, worktreeId: wtId, agent: 'antigravity' },
+      },
+    });
+    const wakeup = new WakeupRedriveService({
+      store,
+      drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+    });
+    const outcome = await wakeup.flushMailbox('stream:inbox');
+    assert.equal(outcome.woke, false);
+    assert.equal(sendCalls, 2);
+    const target = store.getWakeTarget('stream:inbox');
+    assert.equal(target?.deliveryInDoubt, true);
+    assert.match(String(target?.lastWakeError), /did not verify message acceptance/);
+  }
+});
+
+test('unbound fixed chat selection shares single quiescence predicate and picks older quiescent chat when newer done chat has busy programStatus', async t => {
+  const root = makeDir(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const wtId = `repo-1::${workspacePath}`;
+  const now = Date.now();
+  const harness = createFakeOrcaHarness({
+    worktrees: [{
+      worktreeId: wtId,
+      path: workspacePath,
+      agents: [
+        {
+          paneKey: 'structured-agent-session-chat-newer:leaf',
+          address: 'orca_session_id:chat-newer',
+          state: 'done',
+          stateStartedAt: now - 10_000,
+          updatedAt: now - 10_000,
+          programStatus: { state: 'working', observedAt: now - 1_000 },
+        },
+        {
+          paneKey: 'structured-agent-session-chat-older:leaf',
+          address: 'orca_session_id:chat-older',
+          state: 'done',
+          stateStartedAt: now - 20_000,
+          updatedAt: now - 20_000,
+        },
+      ],
+    }],
+    chats: [
+      { orcaSessionId: 'chat-newer', agent: 'antigravity', state: 'done', worktreeId: wtId, paneKey: 'structured-agent-session-chat-newer:leaf', updatedAt: now },
+      { orcaSessionId: 'chat-older', agent: 'antigravity', state: 'done', worktreeId: wtId, paneKey: 'structured-agent-session-chat-older:leaf', updatedAt: now - 5_000 },
+    ],
+  });
+  const store = new MailboxStore(join(root, 'state', 'mailbox.json'));
+  t.after(() => store.close());
+  const wakeup = new WakeupRedriveService({
+    store,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+  });
+  const executor = createOrcaExecutorPlugin({
+    store,
+    wakeup,
+    commandRunner: harness.runner,
+    resolveTopicBinding: () => ({
+      executor: 'orca',
+      mode: 'fixed',
+      agent: 'antigravity',
+      surface: 'chat',
+      mailboxId: 'stream:inbox',
+      workspacePath,
+      worktreeId: wtId,
+    }),
+  });
+  const receipt = await executor.execute([makeMessage('two-chat-1')], context);
+  assert.equal(receipt.woke, true, `Expected delivery to older quiescent chat, got: ${JSON.stringify(receipt)}`);
+  assert.equal(store.getWakeTarget('stream:inbox')?.driverConfig?.orcaSessionId, 'chat-older');
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0);
+});
+
+test('malformed agent show places, mismatched session IDs, and malformed agent list entries fail closed', async t => {
+  // 1. Mixed valid done place + malformed place fails closed (never treated as idle).
+  const mixedShow = await probeOrcaChatIdle(
+    async () => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          orcaSessionId: 'sess-1',
+          kind: 'chat',
+          places: [
+            { orcaSessionId: 'sess-1', kind: 'chat', state: 'done' },
+            { kind: 'chat', state: 'working' }, // malformed: missing orcaSessionId
+          ],
+        },
+      }),
+      exitCode: 0,
+    }),
+    'orca',
+    'sess-1',
+  );
+  assert.equal(mixedShow.idle, false);
+  assert.match(String(mixedShow.reason), /Invalid Orca agent show place entry/);
+
+  // 2. All-malformed places must NOT fall into allowEmptyFreshLaunch.
+  const allMalformedShow = await probeOrcaChatIdle(
+    async () => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          orcaSessionId: 'sess-1',
+          kind: 'chat',
+          places: [{ kind: 'chat', state: 'working' }],
+        },
+      }),
+      exitCode: 0,
+    }),
+    'orca',
+    'sess-1',
+    undefined,
+    undefined,
+    { allowEmptyFreshLaunch: true },
+  );
+  assert.equal(allMalformedShow.idle, false);
+  assert.match(String(allMalformedShow.reason), /Invalid Orca agent show place entry/);
+
+  // 3. Mismatched session ID in agent show response fails closed.
+  const mismatchedShow = await probeOrcaChatIdle(
+    async () => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          orcaSessionId: 'other-sess',
+          kind: 'chat',
+          places: [{ orcaSessionId: 'other-sess', kind: 'chat', state: 'done' }],
+        },
+      }),
+      exitCode: 0,
+    }),
+    'orca',
+    'sess-1',
+  );
+  assert.equal(mismatchedShow.idle, false);
+  assert.match(String(mismatchedShow.reason), /mismatched session ID/);
+
+  // 4. Malformed chat entry in agent list fails closed and never triggers recover-absent launch.
+  const root = makeDir(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const wtId = `repo-1::${workspacePath}`;
+  const store = new MailboxStore(join(root, 'state', 'mailbox.json'));
+  t.after(() => store.close());
+  const harness = createFakeOrcaHarness({
+    worktrees: [{ worktreeId: wtId, path: workspacePath }],
+    onCommand: req => {
+      if (req.args[0] === 'agent' && req.args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              truncated: false,
+              agents: [
+                { orcaSessionId: 'other-term', kind: 'terminal', state: 'done' },
+                { kind: 'chat', state: 'working', worktreeId: wtId }, // malformed: missing orcaSessionId
+              ],
+            },
+          }),
+          exitCode: 0,
+        };
+      }
+      return undefined;
+    },
+  });
+  store.enqueue([makeMessage('malformed-list-1')], {
+    mailboxId: 'stream:inbox',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      driverConfig: { surface: 'chat', orcaSessionId: 'sess-1', workspacePath, worktreeId: wtId, agent: 'antigravity' },
+    },
+  });
+  const wakeup = new WakeupRedriveService({
+    store,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+  });
+  const outcome = await wakeup.flushMailbox('stream:inbox');
+  assert.equal(outcome.woke, false);
+  assert.match(String(outcome.reason), /Incomplete Orca agent inventory/);
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0);
 });
