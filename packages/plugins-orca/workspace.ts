@@ -310,7 +310,6 @@ export function createOrcaWorktreeQuiescenceHelper(context: {
 }) {
   const { runner, command, cwd, signal, advisory, throwOnProbeError, rows, rowsById, root } = context;
   const notIdle = (reason: string): OrcaIdleResult => ({ idle: false, reason });
-  const visited = new Set<string>([root.worktreeId]);
   const terminalInventories = new Map<string, Promise<OrcaTerminalRow[] | undefined>>();
   const terminalHandlesByWorktreeId = new Map<string, ReadonlySet<string>>();
 
@@ -352,7 +351,10 @@ export function createOrcaWorktreeQuiescenceHelper(context: {
     visit(root);
     return descendants;
   };
-  const checkDescendantQuiescent = async (row: OrcaWorktreePsRow): Promise<OrcaIdleResult> => {
+  const checkDescendantQuiescent = async (
+    row: OrcaWorktreePsRow,
+    visited: Set<string> = new Set([root.worktreeId]),
+  ): Promise<OrcaIdleResult> => {
     const label = orcaWorktreeLabel(row);
     if (visited.has(row.worktreeId)) {
       return notIdle(`Child worktree ${label} lineage cycle detected`);
@@ -387,7 +389,7 @@ export function createOrcaWorktreeQuiescenceHelper(context: {
       if (!child) {
         return notIdle(`Child worktree ${id} missing from workspace inventory`);
       }
-      const sub = await checkDescendantQuiescent(child);
+      const sub = await checkDescendantQuiescent(child, visited);
       if (!sub.idle) return sub;
     }
     return { idle: true };

@@ -10,6 +10,7 @@ import {
   buildOrcaWorktreeSelector,
   canUseNativeOrcaAgentLaunch,
   launchNativeOrcaAgentTerminal,
+  matchesOrcaAgentIdentity,
   normalizeOrcaWorktreeId,
   readOrcaTerminal,
   sameCanonicalOrcaWorkspacePath,
@@ -95,6 +96,19 @@ type OrcaWakeTarget = WakeTargetState & OrcaRunDriverConfig;
 
 export function effectiveOrcaSurface(config?: Pick<OrcaTerminalDriverConfig, 'surface'>): OrcaSurface {
   return config?.surface === 'chat' ? 'chat' : 'terminal';
+}
+
+function isPinnedOrcaChat(target: OrcaWakeTarget): boolean {
+  return Boolean(normalizeOrcaSessionId(target.configuredSessionId)) || target.mailboxId.startsWith('chat:');
+}
+
+function pinnedOrcaChatSessionId(target: OrcaWakeTarget): string | undefined {
+  const configured = normalizeOrcaSessionId(target.configuredSessionId);
+  if (configured) return configured;
+  if (target.mailboxId.startsWith('chat:')) {
+    return normalizeOrcaSessionId(target.orcaSessionId) ?? normalizeOrcaSessionId(target.mailboxId.slice(5));
+  }
+  return undefined;
 }
 
 export function readOrcaDriverConfig(target: Pick<WakeTargetState, 'driverConfig'>): OrcaRunDriverConfig {
@@ -1156,7 +1170,7 @@ class OrcaWakeDelivery {
           worktreeId,
           targetSessionId: chatSessionId,
           targetPaneKey: paneKey ?? liveChat.paneKey,
-          pinnedConfiguredSession: Boolean(normalizeOrcaSessionId(target.configuredSessionId)),
+          pinnedConfiguredSession: isPinnedOrcaChat(target),
           agent,
           excludedSessionIds: excludedChatSessionIds,
           excludedHandles,
@@ -1298,9 +1312,9 @@ class OrcaWakeDelivery {
       claimedOrcaTerminals(this.store, mailboxId, target);
     if (effectiveOrcaSurface(target) === 'chat') {
       const boundChatId = normalizeOrcaSessionId(target.orcaSessionId);
-      const hasConfiguredSession = Boolean(normalizeOrcaSessionId(target.configuredSessionId));
+      const pinnedChat = isPinnedOrcaChat(target);
       const claimedChat = Boolean(boundChatId && excludedChatSessionIds.has(boundChatId));
-      if (claimedChat && (!hasConfiguredSession || (preview && needsSessionRotation(target, preview)))) {
+      if (claimedChat && (!pinnedChat || (preview && needsSessionRotation(target, preview)))) {
         return {
           target: { ...target, orcaSessionId: undefined, paneKey: undefined },
           excludedHandles,
@@ -1408,7 +1422,8 @@ class OrcaWakeDelivery {
   }
 
   private needsDedicatedTab(mailboxId: string, target: OrcaWakeTarget): boolean {
-    if (target.paneKey?.trim() || isDedicatedSpawn(target) || target.rotateAfterWaves !== undefined) return true;
+    const explicitPane = effectiveOrcaSurface(target) === 'chat' ? false : Boolean(target.paneKey?.trim());
+    if (explicitPane || isDedicatedSpawn(target) || target.rotateAfterWaves !== undefined) return true;
     if (!mailboxId.startsWith('stream:')) return false;
     return baseStreamKeyOf(mailboxId.slice('stream:'.length)) !== undefined ||
       this.store.listWakeTargets().some(item => baseStreamKeyOf(item.mailboxId) === mailboxId);
@@ -1434,9 +1449,8 @@ class OrcaWakeDelivery {
     if (needsSessionRotation(target, preview)) return { kind: 'rotate' };
     if (!workspacePath) return { kind: 'reuse' };
     if (effectiveOrcaSurface(target) === 'chat') {
-      const configuredChatId = normalizeOrcaSessionId(target.configuredSessionId);
-      if (configuredChatId) {
-        // An explicitly pinned chat session never silently opens an unrelated replacement.
+      if (isPinnedOrcaChat(target)) {
+        // An explicitly pinned chat session or `chat:<id>` mailbox never opens an unrelated replacement.
         return { kind: 'reuse' };
       }
       const boundChatId = normalizeOrcaSessionId(target.orcaSessionId);
@@ -1449,7 +1463,15 @@ class OrcaWakeDelivery {
       if (this.idleCheck) return { kind: 'reuse' };
       const chats = await listOrcaWorkspaceChats(this.runner, command, workspacePath, workspacePath, undefined, advisory, target.worktreeId);
       const present = chats.some(chat => chat.orcaSessionId === boundChatId);
-      return !present && dedicatedTab ? { kind: 'recover-absent' } : { kind: 'reuse' };
+      if (present) return { kind: 'reuse' };
+      const hasEligibleReplacement =
+        !dedicatedTab &&
+        chats.some(
+          chat =>
+            !excludedChatSessionIds.has(chat.orcaSessionId) &&
+            (!target.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, target.agent)),
+        );
+      return dedicatedTab || !hasEligibleReplacement ? { kind: 'recover-absent' } : { kind: 'reuse' };
     }
     const { terminalHandle, paneKey } = target;
     const exclusive = dedicatedTab || Boolean(target.sessionId?.trim());
@@ -1520,8 +1542,8 @@ class OrcaWakeDelivery {
       return withPlan({ idle: true });
     }
     if (isChat) {
-      const configuredChatId = normalizeOrcaSessionId(target.configuredSessionId);
-      const activeChatId = normalizeOrcaSessionId(target.orcaSessionId ?? configuredChatId);
+      const pinnedChat = isPinnedOrcaChat(target);
+      const activeChatId = pinnedOrcaChatSessionId(target) ?? normalizeOrcaSessionId(target.orcaSessionId);
       if (target.workspacePath) {
         const opensTab = plan.kind !== 'reuse';
         return withPlan(
@@ -1529,7 +1551,7 @@ class OrcaWakeDelivery {
             worktreeId: target.worktreeId,
             targetSessionId: opensTab ? null : activeChatId,
             targetPaneKey: opensTab ? undefined : target.paneKey,
-            pinnedConfiguredSession: Boolean(configuredChatId),
+            pinnedConfiguredSession: pinnedChat,
             retiringSessionId: opensTab ? activeChatId : undefined,
             retiringPaneKey: opensTab ? target.paneKey : undefined,
             verifyAbsentForRecovery: plan.kind === 'recover-absent',
@@ -1778,11 +1800,13 @@ class OrcaWakeDelivery {
   ): Promise<WakeupDriverOutcome> {
     const command = target.orcaCommand ?? this.command;
     const isChat = target.driver === 'orca-terminal' && effectiveOrcaSurface(target) === 'chat';
+    const pinnedChat = isChat && isPinnedOrcaChat(target);
+    const pinnedChatId = isChat ? pinnedOrcaChatSessionId(target) : undefined;
     let activeRevision = target.bindingRevision ?? 0;
     let rebound = false;
     let checkedTerminal = false;
     let terminalHandle = target.terminalHandle;
-    let orcaSessionId = isChat ? normalizeOrcaSessionId(target.orcaSessionId ?? target.configuredSessionId) : undefined;
+    let orcaSessionId = isChat ? (pinnedChatId ?? normalizeOrcaSessionId(target.orcaSessionId)) : undefined;
     let observedPaneKey = target.paneKey;
     let warning: string | undefined;
     const appendWarning = (message: string): void => {
@@ -1936,7 +1960,7 @@ class OrcaWakeDelivery {
         worktreeId: target.worktreeId,
         agent: target.agent,
         preferredSessionId: normalizeOrcaSessionId(target.orcaSessionId),
-        configuredSessionId: normalizeOrcaSessionId(target.configuredSessionId),
+        configuredSessionId: pinnedChatId,
         dedicatedTab: options.dedicatedTab,
         excludedSessionIds: options.excludedChatSessionIds,
       });
@@ -1951,10 +1975,10 @@ class OrcaWakeDelivery {
         ) {
           return this.defer(mailboxId, target, 'Orca chat session ownership changed during selection');
         }
+        const sameSession = chatPlan.orcaSessionId === normalizeOrcaSessionId(target.orcaSessionId);
         orcaSessionId = chatPlan.orcaSessionId;
-        observedPaneKey = chatPlan.paneKey ?? target.paneKey;
-        rebound = orcaSessionId !== normalizeOrcaSessionId(target.orcaSessionId) ||
-          (observedPaneKey !== undefined && observedPaneKey !== target.paneKey);
+        observedPaneKey = sameSession ? (chatPlan.paneKey ?? target.paneKey) : chatPlan.paneKey;
+        rebound = !sameSession || (observedPaneKey !== undefined && observedPaneKey !== target.paneKey);
       } else {
         if (target.orcaSessionId) {
           const idle = await checkOrcaChatWorkspaceIdle(this.runner, command, target.workspacePath, options.signal, {
@@ -2113,7 +2137,8 @@ class OrcaWakeDelivery {
             worktreeId: target.worktreeId,
             targetSessionId: orcaSessionId,
             targetPaneKey: observedPaneKey,
-            pinnedConfiguredSession: Boolean(normalizeOrcaSessionId(target.configuredSessionId)),
+            pinnedConfiguredSession: pinnedChat,
+            requireTarget: true,
             agent: target.agent,
             excludedSessionIds: liveClaims.chatSessionIds,
             excludedHandles: liveClaims.handles,
@@ -2144,7 +2169,7 @@ class OrcaWakeDelivery {
         mailboxId,
         activeRevision,
         isChat
-          ? { surface: 'chat', orcaSessionId, ...(observedPaneKey ? { paneKey: observedPaneKey } : {}) }
+          ? { surface: 'chat', orcaSessionId, paneKey: observedPaneKey }
           : { terminalHandle, paneKey: target.paneKey },
       );
       if (updated.superseded) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };

@@ -1239,3 +1239,172 @@ test('surface config validation and preset guards reject invalid combinations ea
     /Invalid topic binding/,
   );
 });
+
+test('fixed mode recovers closed bound chat by launching replacement when workspace has no eligible chats', async t => {
+  const root = makeDir(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const wtId = `repo-1::${workspacePath}`;
+  const harness = createFakeOrcaHarness({
+    worktrees: [{ worktreeId: wtId, path: workspacePath }],
+  });
+  const store = new MailboxStore(join(root, 'state', 'mailbox.json'));
+  t.after(() => store.close());
+  const wakeup = new WakeupRedriveService({
+    store,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+  });
+  const executor = createOrcaExecutorPlugin({
+    store,
+    wakeup,
+    commandRunner: harness.runner,
+    resolveTopicBinding: () => ({
+      executor: 'orca',
+      mode: 'fixed',
+      agent: 'antigravity',
+      surface: 'chat',
+      mailboxId: 'stream:inbox',
+      workspacePath,
+      worktreeId: wtId,
+    }),
+  });
+
+  // Wave 1 launches and binds chat-sess-1.
+  const r1 = await executor.execute([makeMessage('fix-rec-1')], context);
+  assert.equal(r1.woke, true);
+  assert.equal(store.getWakeTarget('stream:inbox')?.driverConfig?.orcaSessionId, 'chat-sess-1');
+  const lease1 = store.check({ mailboxId: 'stream:inbox' });
+  store.ack(lease1.deliveryId!, 'stream:inbox');
+
+  // User closes chat-sess-1 (0 chats remain in workspace).
+  harness.state.chats.length = 0;
+
+  // Wave 2 recovers via recover-absent, launches chat-sess-2, commits it, and sends pointer.
+  const r2 = await executor.execute([makeMessage('fix-rec-2')], context);
+  assert.equal(r2.woke, true, `Expected fixed recovery to wake, got: ${JSON.stringify(r2)}`);
+  const target2 = store.getWakeTarget('stream:inbox');
+  assert.equal(target2?.driverConfig?.orcaSessionId, 'chat-sess-2');
+  assert.equal(target2?.driverConfig?.lastSendRequestId, 'req-2');
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 2);
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 2);
+});
+
+test('fixed mode rebinds closed bound chat to an open done chat of same agent without launching a 3rd chat', async t => {
+  const root = makeDir(t);
+  const workspacePath = join(root, 'ws');
+  const childPath = join(root, 'child-done');
+  mkdirSync(workspacePath, { recursive: true });
+  mkdirSync(childPath, { recursive: true });
+  const wtId = `repo-1::${workspacePath}`;
+  const childWtId = `repo-1::${childPath}`;
+  const harness = createFakeOrcaHarness({
+    worktrees: [
+      { worktreeId: wtId, path: workspacePath, childWorktreeIds: [childWtId] },
+      {
+        worktreeId: childWtId,
+        path: childPath,
+        childWorktreeIds: [],
+        liveTerminalCount: 0,
+        unverifiableTerminalCount: 0,
+        terminals: [],
+        agents: [{ paneKey: 'structured-agent-session-child-1:leaf', address: 'orca_session_id:child-1', state: 'done' }],
+      },
+    ],
+  });
+  const store = new MailboxStore(join(root, 'state', 'mailbox.json'));
+  t.after(() => store.close());
+  const wakeup = new WakeupRedriveService({
+    store,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+  });
+  const executor = createOrcaExecutorPlugin({
+    store,
+    wakeup,
+    commandRunner: harness.runner,
+    resolveTopicBinding: () => ({
+      executor: 'orca',
+      mode: 'fixed',
+      agent: 'antigravity',
+      surface: 'chat',
+      mailboxId: 'stream:inbox',
+      workspacePath,
+      worktreeId: wtId,
+    }),
+  });
+
+  // Wave 1 launches chat-sess-1; wave 2 reuses chat-sess-1 and syncs paneKey.
+  assert.equal((await executor.execute([makeMessage('rb-1')], context)).woke, true);
+  store.ack(store.check({ mailboxId: 'stream:inbox' }).deliveryId!, 'stream:inbox');
+  harness.state.chats[0].state = 'done';
+  assert.equal((await executor.execute([makeMessage('rb-2')], context)).woke, true);
+  store.ack(store.check({ mailboxId: 'stream:inbox' }).deliveryId!, 'stream:inbox');
+  assert.ok(store.getWakeTarget('stream:inbox')?.driverConfig?.paneKey);
+
+  // Close chat-sess-1 and open a user-created done chat-2 for the same agent.
+  harness.state.chats.length = 0;
+  harness.state.chats.push({
+    orcaSessionId: 'user-open-chat-2',
+    agent: 'antigravity',
+    state: 'done',
+    worktreeId: wtId,
+    paneKey: 'structured-agent-session-user-open-chat-2:leaf-2',
+    updatedAt: Date.now(),
+  });
+
+  // Wave 3 rebinds to user-open-chat-2 without launching a 3rd chat (and without false cycle error on child-done).
+  const r3 = await executor.execute([makeMessage('rb-3')], context);
+  assert.equal(r3.woke, true, `Expected fixed rebind to wake, got: ${JSON.stringify(r3)}`);
+  const target3 = store.getWakeTarget('stream:inbox');
+  assert.equal(target3?.driverConfig?.orcaSessionId, 'user-open-chat-2');
+  assert.equal(target3?.driverConfig?.paneKey, 'structured-agent-session-user-open-chat-2:leaf-2');
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 1);
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 3);
+});
+
+test('pinned chat:<id> session mailbox with workspacePath fails closed when closed and never launches or hijacks another chat', async t => {
+  const root = makeDir(t);
+  const workspacePath = join(root, 'ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const wtId = `repo-1::${workspacePath}`;
+  const harness = createFakeOrcaHarness({
+    worktrees: [{ worktreeId: wtId, path: workspacePath }],
+    chats: [
+      // Another open done chat of the same agent exists in the same workspace.
+      {
+        orcaSessionId: 'other-done-chat',
+        agent: 'antigravity',
+        state: 'done',
+        worktreeId: wtId,
+        paneKey: 'structured-agent-session-other-done-chat:leaf',
+        updatedAt: Date.now(),
+      },
+    ],
+  });
+  const store = new MailboxStore(join(root, 'state', 'mailbox.json'));
+  t.after(() => store.close());
+  // Enqueue onto a pinned chat:<id> session mailbox (no configuredSessionId, workspacePath set).
+  store.enqueue([makeMessage('sess-closed-1')], {
+    mailboxId: 'chat:pinned-session-77',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      driverConfig: {
+        surface: 'chat',
+        orcaSessionId: 'pinned-session-77',
+        workspacePath,
+        worktreeId: wtId,
+        agent: 'antigravity',
+      },
+    },
+  });
+  const wakeup = new WakeupRedriveService({
+    store,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+  });
+  const outcome = await wakeup.flushMailbox('chat:pinned-session-77');
+  assert.equal(outcome.woke, false);
+  assert.match(String(outcome.reason), /Pinned Orca chat session pinned-session-77 is not open/);
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0);
+  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 0);
+  assert.equal(store.getWakeTarget('chat:pinned-session-77')?.driverConfig?.orcaSessionId, 'pinned-session-77');
+});

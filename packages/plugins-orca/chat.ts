@@ -424,8 +424,10 @@ export interface OrcaChatWorkspaceIdleOptions {
   /** `null` opens a fresh chat tab; string targets a specific chat; `undefined` permits fixed reuse. */
   targetSessionId?: string | null;
   targetPaneKey?: string;
-  /** True when the user explicitly pinned `sessionId`; absence fails closed instead of recreating. */
+  /** True when the user explicitly pinned `sessionId` or mailbox is `chat:<id>`; absence fails closed. */
   pinnedConfiguredSession?: boolean;
+  /** Delivery must still be addressing the exact, live target chat session it selected. */
+  requireTarget?: boolean;
   /** With `targetSessionId === null`: the chat session being rotated or recovered. */
   retiringSessionId?: string;
   retiringPaneKey?: string;
@@ -604,30 +606,50 @@ export async function checkOrcaChatWorkspaceIdle(
       return notIdle(`Chat session ${targetSessionId} is claimed by another mailbox`);
     }
     if (!focusedChat) {
-      return notIdle(
-        options?.pinnedConfiguredSession
-          ? `Pinned Orca chat session ${targetSessionId} is not open`
-          : `Orca chat session ${targetSessionId} is not open`,
-      );
+      if (options?.pinnedConfiguredSession || options?.requireTarget) {
+        return notIdle(
+          options?.pinnedConfiguredSession
+            ? `Pinned Orca chat session ${targetSessionId} is not open`
+            : `Orca chat session ${targetSessionId} is not open`,
+        );
+      }
+      // Unpinned `fixed` binding whose prior chat closed: confirm the closed chat has no busy
+      // activity or active child worktrees, then fall through to the unbound reuse check.
+      const busyClosed = agents
+        .filter(row => matchesChatActivityRow(row, targetSessionId, targetPaneKey))
+        .map(row => classifyOrcaAgentActivity(row))
+        .find(activity => activity.busy);
+      if (busyClosed && busyClosed.busy) {
+        return notIdle(busyClosed.reason);
+      }
+      const closedChildrenIdle = await quiescence.checkRootChildrenQuiescent({
+        slotScoped: true,
+        targetPaneKeys,
+        knownSiblingPaneKeys: collectSiblingPaneKeys(targetPaneKeys, targetSessionId),
+        excludedHandles: options?.excludedHandles,
+        rootTerminalCount: root.liveTerminalCount ?? 0,
+      });
+      if (!closedChildrenIdle.idle) return closedChildrenIdle;
+    } else {
+      const stateVerdict = classifyOrcaChatState(focusedChat.orcaSessionId, focusedChat.state);
+      if (!stateVerdict.idle) return stateVerdict;
+      const busyMatching = agents
+        .filter(row => matchesChatActivityRow(row, targetSessionId, targetPaneKey ?? focusedChat.paneKey))
+        .map(row => classifyOrcaAgentActivity(row))
+        .find(activity => activity.busy);
+      if (busyMatching && busyMatching.busy) {
+        return notIdle(busyMatching.reason);
+      }
+      const childrenIdle = await quiescence.checkRootChildrenQuiescent({
+        slotScoped: true,
+        targetPaneKeys,
+        knownSiblingPaneKeys: collectSiblingPaneKeys(targetPaneKeys, targetSessionId),
+        excludedHandles: options?.excludedHandles,
+        rootTerminalCount: root.liveTerminalCount ?? 0,
+      });
+      if (!childrenIdle.idle) return childrenIdle;
+      return { idle: true, ...(focusedChat.paneKey ? { paneKey: focusedChat.paneKey } : {}) };
     }
-    const stateVerdict = classifyOrcaChatState(focusedChat.orcaSessionId, focusedChat.state);
-    if (!stateVerdict.idle) return stateVerdict;
-    const busyMatching = agents
-      .filter(row => matchesChatActivityRow(row, targetSessionId, targetPaneKey ?? focusedChat.paneKey))
-      .map(row => classifyOrcaAgentActivity(row))
-      .find(activity => activity.busy);
-    if (busyMatching && busyMatching.busy) {
-      return notIdle(busyMatching.reason);
-    }
-    const childrenIdle = await quiescence.checkRootChildrenQuiescent({
-      slotScoped: true,
-      targetPaneKeys,
-      knownSiblingPaneKeys: collectSiblingPaneKeys(targetPaneKeys, targetSessionId),
-      excludedHandles: options?.excludedHandles,
-      rootTerminalCount: root.liveTerminalCount ?? 0,
-    });
-    if (!childrenIdle.idle) return childrenIdle;
-    return { idle: true, ...(focusedChat.paneKey ? { paneKey: focusedChat.paneKey } : {}) };
   }
 
   // Unbound `fixed` mode: reuse an unclaimed `done` chat for the configured agent, or spawn if none exists.
