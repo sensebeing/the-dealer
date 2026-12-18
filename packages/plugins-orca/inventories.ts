@@ -147,7 +147,7 @@ function readInventory(
   const { command, signal } = request;
   if (signal?.aborted) return Promise.reject(new CommandNotStartedError(signal.reason));
   const now = Date.now();
-  const key = JSON.stringify([command, workspacePath, selector]);
+  const key = JSON.stringify([command, request.args[0], workspacePath, selector]);
   for (const [key, entry] of probes) {
     if (entry.expiresAt !== undefined && entry.expiresAt <= now) probes.delete(key);
   }
@@ -194,6 +194,42 @@ export function readOrcaTerminalList(
     {
       command,
       args: ['terminal', 'list', '--worktree', selector, '--json'],
+      cwd,
+      signal,
+    },
+    1_000,
+    cacheWorkspace,
+    advisory,
+    cacheSelector,
+  ).then(
+    stdout => {
+      const ambiguous = parseOrcaSelectorAmbiguousError(stdout, selector);
+      if (ambiguous) throw ambiguous;
+      return stdout;
+    },
+    error => {
+      throw parseOrcaSelectorAmbiguousError(error, selector) ?? error;
+    },
+  );
+}
+
+export function readOrcaAgentList(
+  runner: CommandRunner,
+  command: string,
+  workspacePath: string,
+  cwd: string,
+  signal?: AbortSignal,
+  advisory = false,
+  worktreeId?: string,
+): Promise<string> {
+  const selector = buildOrcaWorktreeSelector(workspacePath, worktreeId);
+  const cacheWorkspace = advisory ? workspaceKey(workspacePath) : undefined;
+  const cacheSelector = advisory ? (normalizeOrcaWorktreeId(worktreeId) ? selector : `path:${cacheWorkspace}`) : undefined;
+  return readInventory(
+    runner,
+    {
+      command,
+      args: ['agent', 'list', '--worktree', selector, '--json'],
       cwd,
       signal,
     },

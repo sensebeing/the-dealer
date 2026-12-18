@@ -351,7 +351,11 @@ fresh untargeted `dealer ask` questions) spill over into numbered slots
 Orca workspace when slot 1 is busy, while existing threads, session control frames
 (`reply`, `settle`, and anchored `question` with `replyToId`, explicit
 `targetMailbox`, or an existing local thread), and explicit mailboxes always stay
-in their owning slot.
+in their owning slot. Orca bindings (`fixed`, `wave`, or interactive `spawn`)
+also accept optional `surface: "chat"` (or `--surface chat` on
+`binding-preset` / `apply-preset`; default `"terminal"`) to launch, reuse, and
+wake Orca's native Structured Chat UI via `orca agent launch --surface chat`,
+`orca agent send`, and `chat:<orcaSessionId>` reverse thread pinning.
 Pending leases, wake targets, and thread routes are not lost on restart.
 
 ## Ask, reply, settle, and inspect a thread

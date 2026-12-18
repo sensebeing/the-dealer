@@ -150,7 +150,12 @@ binding to reuse one tab for several waves. For fixed Orca `wave` bindings
 (`--host orca --mode wave`), you can pass `--max-concurrency <1..16>` (default
 `1` = serial) on `binding-preset` / `apply-preset` to allow bounded parallel
 session tabs (`stream:<base>`, `stream:<base>:2..N`) in the same standing Orca
-workspace when new threads arrive while earlier slots are busy. Non-Orca `agent-host` streams (for
+workspace when new threads arrive while earlier slots are busy. For Orca
+bindings in `fixed`, `wave`, or `spawn` mode, you can also pass
+`--surface chat` (default `terminal`) to open and wake sessions directly in
+Orca's native Structured Chat UI (`chat:<orcaSessionId>` reverse routing,
+preserving `autoCreateWorkspace`, `workspaceComment`, `notifyLark`, and
+`maxConcurrency`). Non-Orca `agent-host` streams (for
 example `codex` in `wave` mode, which runs `codex exec` directly in
 `workspacePath` without `--worktree` and resumes via `codex exec resume`) also
 support `rotateAfterWaves` and `rotateAfterMs` on topic bindings for automatic
@@ -221,6 +226,7 @@ or `dealer gate mode approval_required` when approval is required. `orca`, `clau
 
 ```sh
 dealer node up --profile codex-dev --json
+dealer setup apply-preset --host orca --mode fixed --surface chat --agent antigravity --workspace-path <repo> --json
 dealer setup apply-preset --host codex --mode fixed --session-id <thread> --set-default --json
 dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <repo> --rotate-after-waves 10 --rotate-after-ms 86400000 --json
 ```
@@ -230,8 +236,8 @@ dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <
 executor settings. It works offline or through the running daemon, taking effect
 without a restart. Omit `--set-default` to preserve the node's current default.
 `--mode inbox-only` selects durable manual intake. Supported selectors include
-`--project`, `--workspace-path`, `--agent`, `--agent-profile`, `--target-bot`,
-`--session-id`, `--rotate-after-waves`, and `--rotate-after-ms`; `--notify-lark` enables
+`--project`, `--workspace-path`, `--agent`, `--surface` (Orca `fixed`/`wave`/`spawn` only: `terminal` | `chat`), `--agent-profile`, `--target-bot`,
+`--session-id`, `--rotate-after-waves`, `--rotate-after-ms`, and `--max-concurrency`; `--notify-lark` enables
 mailbox eligibility and node notifications, but does not configure Lark credentials.
 For `--host antigravity-app` (any mode other than `inbox-only`), no external `antigravity-app`
 CLI is required: `apply-preset` atomically installs and enables the built-in Antigravity App

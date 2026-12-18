@@ -66,6 +66,11 @@ resets an existing TUI. A managed fixed workspace defaults to
 `rotateAfterWaves: 1`, so every wave owns an independent tab and the first
 wakeup never hijacks a conversation tab a human already opened; a terminal
 handle bound without `rotateAfterWaves` keeps delivering to that same terminal.
+Orca topic bindings (`orca`, `orca-wave`, and interactive `orca-spawn`) also
+accept optional `surface: "chat"` (default `"terminal"`) to run in Orca's
+native Structured Chat UI; `surface: "chat"` cannot be combined with
+`terminalHandle`, `runId`, `interactiveCommand`, `resumeCommand`, or
+non-interactive `orca-spawn`.
 `payload.executor` can select any enabled executor, so
 expose only executors permitted for admitted peers.
 

@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path';
 import { redactProjectManifest, readProjectManifest, validateTopicBindings } from './config.ts';
 import type { DealerProjectManifest, LarkNotifyConfig, LinkedProjectConfig, TopicBindingConfig } from './config.ts';
 import { CONVERSATION_MODES } from '../mailbox/index.ts';
-import { resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from '../plugins-orca/index.ts';
+import { parseOrcaSurface, resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from '../plugins-orca/index.ts';
+import type { OrcaSurface } from '../plugins-orca/index.ts';
 import { findExecutable } from '../subprocess/index.ts';
 import type { AgentConversationMode } from '../core-types/index.ts';
 import type { SupportedAgentHost } from '../plugins-agent-host/index.ts';
@@ -151,6 +152,8 @@ export function buildAgentBindingPreset(options: {
   projectId?: string;
   workspacePath?: string;
   agent?: 'antigravity' | 'antigravity-cli' | 'claude' | 'claude-code' | 'codex' | 'codex-cli';
+  /** Orca UI surface (`terminal` default or native structured `chat`). */
+  surface?: OrcaSurface;
   agentProfile?: string;
   targetBot?: string;
   sessionId?: string;
@@ -173,6 +176,10 @@ export function buildAgentBindingPreset(options: {
     assertValidCodexOptions({ agentProfile: options.agentProfile });
   }
   const managed = entry.managedWorkspace;
+  const surface = parseOrcaSurface(options.surface);
+  if (surface !== undefined && (!managed || mode === 'inbox-only')) {
+    throw new Error('Orca --surface is only supported for --host orca in fixed, wave, or spawn mode');
+  }
   const topic = options.topic ?? DEFAULT_TOPIC_BINDING_KEY;
   const defaultStreamName = topic === DEFAULT_TOPIC_BINDING_KEY ? 'inbox' : topic;
   const executor = mode === 'inbox-only' ? 'inbox' : resolveHostExecutor(host);
@@ -184,6 +191,7 @@ export function buildAgentBindingPreset(options: {
   const binding: TopicBindingConfig = {
     executor, mode,
     agent: entry.acceptsBindingAgent ? options.agent ?? entry.defaultBindingAgent : entry.defaultBindingAgent,
+    ...(surface !== undefined ? { surface } : {}),
     ...(mode !== 'spawn' ? { mailboxId: `stream:${defaultStreamName}` } : {}),
     ...(options.projectId ? { projectId: options.projectId } : {}),
     ...(options.workspacePath ? { workspacePath: resolve(options.workspacePath) } : {}),
@@ -214,7 +222,7 @@ export function buildAgentBindingPreset(options: {
   };
   validateTopicBindings({ [topic]: binding }, [executor]);
   const executorConfig = managed && mode === 'spawn'
-    ? { [executor]: { agent: binding.agent, interactive: true, ...(binding.workspacePath ? { cwd: binding.workspacePath } : {}) } }
+    ? { [executor]: { agent: binding.agent, interactive: true, ...(binding.surface ? { surface: binding.surface } : {}), ...(binding.workspacePath ? { cwd: binding.workspacePath } : {}) } }
     : {};
   const summary = host === 'antigravity-app' && mode !== 'inbox-only'
     ? `${host}: ${mode} via ${executor}; apply-preset installs and enables the built-in Antigravity App Sidecar bridge.`
