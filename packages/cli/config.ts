@@ -236,6 +236,7 @@ export interface TopicBindingConfig {
   metadata?: Record<string, string>;
   assignee?: string;
   agent?: 'orca' | 'antigravity' | 'antigravity-cli' | 'antigravity-app' | 'claude' | 'claude-code' | 'claude-app' | 'codex' | 'codex-cli' | 'chatgpt-app' | 'chatgpt-dot' | 'grok-bot';
+  surface?: 'terminal' | 'chat';
   interactiveCommand?: string;
   resumeCommand?: string;
   mode?: AgentConversationMode;
@@ -268,7 +269,7 @@ export function validateTopicBindings(
   executorConfig?: Record<string, Record<string, any>>,
 ): asserts bindings is Record<string, TopicBindingConfig> {
   if (!isRecord(bindings)) throw new Error('Invalid topicBindings');
-  const strings = ['assignee', 'agent', 'interactiveCommand', 'resumeCommand', 'mode', 'conversationMode', 'targetBot', 'agentProfile', 'sessionId', 'streamKey', 'mailboxId', 'projectId', 'workspacePath', 'worktreeId', 'runId', 'terminalHandle', 'workspaceComment', 'wakeupPrefix'];
+  const strings = ['assignee', 'agent', 'surface', 'interactiveCommand', 'resumeCommand', 'mode', 'conversationMode', 'targetBot', 'agentProfile', 'sessionId', 'streamKey', 'mailboxId', 'projectId', 'workspacePath', 'worktreeId', 'runId', 'terminalHandle', 'workspaceComment', 'wakeupPrefix'];
   const booleans = ['noParent', 'autoCreateWorkspace', 'notifyLark'];
   const allowed = new Set(['executor', ...strings, ...booleans, 'coalesceMs', 'rotateAfterWaves', 'rotateAfterMs', 'maxConcurrency', 'metadata']);
   const validExecutorConfig = isRecord(executorConfig) ? executorConfig : undefined;
@@ -290,6 +291,9 @@ export function validateTopicBindings(
           throw new Error(`Invalid topic binding: ${kind}`);
         }
         if (binding.maxConcurrency !== undefined && descriptor?.acceptsMaxConcurrency !== true) {
+          throw new Error(`Invalid topic binding: ${kind}`);
+        }
+        if (binding.surface !== undefined && descriptor?.acceptsSurface !== true) {
           throw new Error(`Invalid topic binding: ${kind}`);
         }
         descriptor?.validateBinding?.(binding as TopicBindingConfig, kind, bindingExecutorConfig);

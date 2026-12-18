@@ -28,6 +28,20 @@ import {
   findOrcaWorktreeByName,
   tryFastForwardCleanWorktree,
 } from './workspace.ts';
+import {
+  checkOrcaChatWorkspaceIdle,
+  launchNativeOrcaAgentChat,
+  listOrcaWorkspaceChats,
+  normalizeOrcaSessionId,
+  orcaChatMailboxId,
+  planOrcaWorkspaceChat,
+  probeOrcaChatIdle,
+  readOrcaAgentShow,
+  sendOrcaChatMessage,
+  waitOrcaChatTurn,
+  workspacePathFromOrcaWorktreeId,
+} from './chat.ts';
+import type { OrcaSurface } from './chat.ts';
 import { orcaMutationRunner } from './inventories.ts';
 import type { OrcaIdleResult, SupportedOrcaAgent } from './workspace.ts';
 import { buildOrcaAgentLaunchCommand, isOrcaLaunchConfigCompatible } from './workspace.ts';
@@ -50,15 +64,21 @@ export const DEFAULT_ORCA_WAIT_SUBMIT_SECONDS = 15;
 export interface OrcaTerminalDriverConfig {
   orcaCommand?: string;
   agent?: SupportedOrcaAgent;
+  surface?: OrcaSurface;
   interactiveCommand?: string;
   sessionId?: string;
+  orcaSessionId?: string;
   paneKey?: string;
   resumeCommand?: string;
   configuredSessionId?: string;
   configuredTerminalHandle?: string;
   retiredSessionId?: string;
+  /** Chat session replaced by the current binding; provenance only (Orca has no chat close CLI). */
+  retiredOrcaSessionId?: string;
   /** Terminal replaced by the current binding; persisted until its close is confirmed. */
   retiredTerminalHandle?: string;
+  /** Most recent accepted `orca agent send` request ID for event-driven chat turn readiness. */
+  lastSendRequestId?: string;
   worktreeId?: string;
   workspacePath?: string;
   terminalHandle?: string;
@@ -73,12 +93,18 @@ export interface OrcaRunDriverConfig extends OrcaTerminalDriverConfig {
 
 type OrcaWakeTarget = WakeTargetState & OrcaRunDriverConfig;
 
+export function effectiveOrcaSurface(config?: Pick<OrcaTerminalDriverConfig, 'surface'>): OrcaSurface {
+  return config?.surface === 'chat' ? 'chat' : 'terminal';
+}
+
 export function readOrcaDriverConfig(target: Pick<WakeTargetState, 'driverConfig'>): OrcaRunDriverConfig {
   const config = target.driverConfig ?? {};
   for (const field of [
     'orcaCommand',
-    'interactiveCommand', 'sessionId', 'paneKey', 'resumeCommand', 'configuredSessionId', 'configuredTerminalHandle', 'retiredSessionId',
+    'interactiveCommand', 'sessionId', 'orcaSessionId', 'paneKey', 'resumeCommand', 'configuredSessionId', 'configuredTerminalHandle', 'retiredSessionId',
+    'retiredOrcaSessionId',
     'retiredTerminalHandle',
+    'lastSendRequestId',
     'worktreeId',
     'workspacePath',
     'terminalHandle',
@@ -91,6 +117,8 @@ export function readOrcaDriverConfig(target: Pick<WakeTargetState, 'driverConfig
   }
   if (config.agent !== undefined && !['antigravity', 'claude', 'codex'].includes(config.agent as string))
     throw new Error('Invalid Orca driver agent');
+  if (config.surface !== undefined && config.surface !== 'terminal' && config.surface !== 'chat')
+    throw new Error('Invalid Orca driver surface');
   if (config.autoCreateWorkspace !== undefined && typeof config.autoCreateWorkspace !== 'boolean')
     throw new Error('Invalid Orca workspace creation policy');
   if (config.dedicatedSpawn !== undefined && typeof config.dedicatedSpawn !== 'boolean')
@@ -128,10 +156,25 @@ function orcaReadinessSubscription(options: OrcaWakeupDriverOptions): WakeupDriv
   if (options.idleCheck || !enabled) return undefined;
 
   return ({ target, onSettled }, onReady) => {
-    const { terminalHandle, workspacePath, orcaCommand } = readOrcaDriverConfig(target);
+    const config = readOrcaDriverConfig(target);
+    const command = config.orcaCommand ?? options.orcaCommand ?? 'orca';
+    if (effectiveOrcaSurface(config) === 'chat') {
+      const requestId = config.lastSendRequestId?.trim();
+      if (!requestId) return undefined;
+      const controller = new AbortController();
+      void waitOrcaChatTurn(runner, command, requestId, config.workspacePath, 60, controller.signal).then(result => {
+        if (controller.signal.aborted) return;
+        if (result.status === 'done') onReady();
+        else onSettled?.();
+      }, () => {
+        if (!controller.signal.aborted) onSettled?.();
+      });
+      return { dispose: () => controller.abort() };
+    }
+    const { terminalHandle, workspacePath } = config;
     if (!terminalHandle) return undefined;
     const controller = new AbortController();
-    void waitOrcaTerminalIdle(runner, orcaCommand ?? options.orcaCommand ?? 'orca', terminalHandle,
+    void waitOrcaTerminalIdle(runner, command, terminalHandle,
       workspacePath, 60_000, controller.signal).then(result => {
       if (controller.signal.aborted) return;
       if (result.timedOut) onSettled?.();
@@ -251,12 +294,37 @@ function orcaWakeTargetPatch(patch: Partial<OrcaWakeTarget>): Partial<WakeTarget
 export function buildLaunchedOrcaWakeTargetPatch(
   _mailboxId: string,
   current: WakeTargetState,
-  options: { handle: string; resetCompletedWaves?: boolean; retiredCompletedWaves?: number },
+  options: {
+    handle?: string;
+    orcaSessionId?: string;
+    paneKey?: string;
+    resetCompletedWaves?: boolean;
+    retiredCompletedWaves?: number;
+  },
 ): Partial<WakeTargetState> {
   const binding = readOrcaDriverConfig(current);
   const completedWaves = options.resetCompletedWaves
     ? Math.max(0, current.completedWaves - (options.retiredCompletedWaves ?? current.completedWaves))
     : undefined;
+  const chatSessionId = normalizeOrcaSessionId(options.orcaSessionId);
+  if (chatSessionId) {
+    return orcaWakeTargetPatch({
+      surface: 'chat',
+      orcaSessionId: chatSessionId,
+      terminalHandle: undefined,
+      paneKey: options.paneKey,
+      lastSendRequestId: undefined,
+      retiredTerminalHandle: undefined,
+      ...(options.resetCompletedWaves ? {
+        completedWaves,
+        sessionId: undefined,
+        retiredSessionId: binding.sessionId ?? binding.configuredSessionId ?? binding.retiredSessionId,
+        retiredOrcaSessionId: binding.orcaSessionId && binding.orcaSessionId !== chatSessionId
+          ? binding.orcaSessionId
+          : binding.retiredOrcaSessionId,
+      } : {}),
+    });
+  }
   return orcaWakeTargetPatch({
     terminalHandle: options.handle, paneKey: undefined,
     ...(options.resetCompletedWaves ? {
@@ -276,6 +344,7 @@ export interface CallerOrcaIdentity {
   workspacePath?: string;
   worktreeId?: string;
   terminalHandle?: string;
+  orcaSessionId?: string;
   paneKey?: string;
   agent?: SupportedOrcaAgent;
   sessionId?: string;
@@ -287,33 +356,53 @@ function sameCallerWorkspace(a?: string, b?: string): boolean {
 }
 
 /**
- * Handles no other mailbox may select. A retired terminal stays reserved until its owner confirms
- * the close, so a sibling flush cannot bind a tab that is about to disappear; the close boundary
- * re-reads the same ledger without retirements to decide whether the tab is still ours to close.
+ * Handles and chat session IDs no other mailbox may select. A retired terminal stays reserved until
+ * its owner confirms the close, so a sibling flush cannot bind a tab that is about to disappear; the
+ * close boundary re-reads the same ledger without retirements to decide whether the tab is still ours.
  */
 function claimedOrcaTerminals(
   store: MailboxStore,
   mailboxId: string,
   bound: OrcaTerminalDriverConfig,
   options: { includeRetired?: boolean } = {},
-): { handles: Set<string>; paneClaimed: boolean } {
+): { handles: Set<string>; chatSessionIds: Set<string>; paneClaimed: boolean } {
   const includeRetired = options.includeRetired !== false;
   const handles = new Set<string>();
+  const chatSessionIds = new Set<string>();
   let paneClaimed = false;
+  const boundChatSessionId = normalizeOrcaSessionId(bound.orcaSessionId);
   for (const item of store.listWakeTargets()) {
-    if (item.mailboxId === mailboxId || item.mailboxId.startsWith('terminal:') || item.driver !== 'orca-terminal') continue;
-    const { terminalHandle, retiredTerminalHandle, workspacePath, paneKey } = readOrcaDriverConfig(item);
+    if (
+      item.mailboxId === mailboxId ||
+      item.mailboxId.startsWith('terminal:') ||
+      item.mailboxId.startsWith('chat:') ||
+      item.driver !== 'orca-terminal'
+    ) {
+      continue;
+    }
+    const { terminalHandle, retiredTerminalHandle, orcaSessionId, retiredOrcaSessionId, workspacePath, paneKey } =
+      readOrcaDriverConfig(item);
     if (includeRetired && retiredTerminalHandle) handles.add(retiredTerminalHandle);
-    if (!terminalHandle) continue;
-    const isSessionAlias = mailboxId.startsWith('terminal:') ||
-      mailboxId.startsWith('worktree:') || item.mailboxId.startsWith('worktree:');
+    const normalizedRetiredChat = includeRetired ? normalizeOrcaSessionId(retiredOrcaSessionId) : undefined;
+    if (normalizedRetiredChat) chatSessionIds.add(normalizedRetiredChat);
+    const normalizedChat = normalizeOrcaSessionId(orcaSessionId);
+    if (!terminalHandle && !normalizedChat) continue;
+    const isSessionAlias =
+      mailboxId.startsWith('terminal:') ||
+      mailboxId.startsWith('chat:') ||
+      mailboxId.startsWith('worktree:') ||
+      item.mailboxId.startsWith('worktree:');
     // A recorded pane retains its session identity when Orca replaces the terminal handle.
-    const sameTab = terminalHandle === bound.terminalHandle || Boolean(paneKey && paneKey === bound.paneKey);
+    const sameTab =
+      (Boolean(terminalHandle) && terminalHandle === bound.terminalHandle) ||
+      (Boolean(normalizedChat) && normalizedChat === boundChatSessionId) ||
+      Boolean(paneKey && paneKey === bound.paneKey);
     if (isSessionAlias && sameTab && sameCallerWorkspace(bound.workspacePath, workspacePath)) continue;
-    handles.add(terminalHandle);
+    if (terminalHandle) handles.add(terminalHandle);
+    if (normalizedChat) chatSessionIds.add(normalizedChat);
     if (paneKey && paneKey === bound.paneKey && sameCallerWorkspace(bound.workspacePath, workspacePath)) paneClaimed = true;
   }
-  return { handles, paneClaimed };
+  return { handles, chatSessionIds, paneClaimed };
 }
 
 function checkOrcaPointerIdle(
@@ -357,7 +446,11 @@ function callerOwnsExplicitOrcaWakeTarget(
   id: string, existing: WakeTargetState | undefined, caller: CallerOrcaIdentity, store?: MailboxStore,
 ): boolean {
   if (id === caller.mailboxId) return true;
+  const callerChatId = normalizeOrcaSessionId(caller.orcaSessionId);
   if (caller.terminalHandle && id === `terminal:${caller.terminalHandle}`) {
+    return !existing || existing.driver === 'passive' || sameCallerWorkspace(readOrcaDriverConfig(existing).workspacePath, caller.workspacePath);
+  }
+  if (callerChatId && id === orcaChatMailboxId(callerChatId)) {
     return !existing || existing.driver === 'passive' || sameCallerWorkspace(readOrcaDriverConfig(existing).workspacePath, caller.workspacePath);
   }
   if (existing?.driver !== 'orca-terminal') return false;
@@ -366,9 +459,17 @@ function callerOwnsExplicitOrcaWakeTarget(
   const callerWorktreeId = normalizeOrcaWorktreeId(caller.worktreeId);
   const boundWorktreeId = normalizeOrcaWorktreeId(bound.worktreeId);
   if (callerWorktreeId && boundWorktreeId && callerWorktreeId !== boundWorktreeId) return false;
-  if (caller.terminalHandle && store && claimedOrcaTerminals(store, id, bound).handles.has(caller.terminalHandle)) return false;
-  return Boolean((caller.terminalHandle && bound.terminalHandle === caller.terminalHandle)
-    || (caller.paneKey && bound.paneKey === caller.paneKey));
+  if (store) {
+    const claimed = claimedOrcaTerminals(store, id, bound);
+    if (caller.terminalHandle && claimed.handles.has(caller.terminalHandle)) return false;
+    if (callerChatId && claimed.chatSessionIds.has(callerChatId)) return false;
+  }
+  const boundChatId = normalizeOrcaSessionId(bound.orcaSessionId);
+  return Boolean(
+    (caller.terminalHandle && bound.terminalHandle === caller.terminalHandle) ||
+    (callerChatId && boundChatId === callerChatId) ||
+    (caller.paneKey && bound.paneKey === caller.paneKey),
+  );
 }
 
 export function reconcileCallerOrcaWakeTarget(
@@ -381,13 +482,25 @@ export function reconcileCallerOrcaWakeTarget(
   if (existing?.driver === 'orca-run' || existing?.driver === 'agent-host') return undefined;
   if (options.requireBoundOwner && !callerOwnsExplicitOrcaWakeTarget(id, existing, caller, store)) return undefined;
   const bound = existing?.driver === 'orca-terminal' ? readOrcaDriverConfig(existing) : undefined;
+  const callerChatId = normalizeOrcaSessionId(caller.orcaSessionId);
+  const boundChatId = normalizeOrcaSessionId(bound?.orcaSessionId);
   const preserveDelivery = bound && !isCallerOrcaIdentitySwitch(bound, caller) &&
     sameCallerWorkspace(bound.workspacePath, caller.workspacePath) &&
-    Boolean((caller.terminalHandle && bound.terminalHandle === caller.terminalHandle) || (caller.paneKey && bound.paneKey === caller.paneKey));
+    Boolean(
+      (caller.terminalHandle && bound.terminalHandle === caller.terminalHandle) ||
+      (callerChatId && boundChatId === callerChatId) ||
+      (caller.paneKey && bound.paneKey === caller.paneKey),
+    );
   const updated = store.upsertWakeTarget(id, resolveCallerOrcaWakeTargetPatch(existing, caller),
     preserveDelivery ? { preservePendingDeliveryFromRevision: existing?.bindingRevision ?? 0 } : undefined);
-  const handle = readOrcaDriverConfig(updated).terminalHandle;
-  if (updated.rotateAfterWaves !== undefined && handle) pinOrcaTerminalSessionMailbox(store, id, handle);
+  const updatedConfig = readOrcaDriverConfig(updated);
+  if (updated.rotateAfterWaves !== undefined) {
+    if (effectiveOrcaSurface(updatedConfig) === 'chat' && updatedConfig.orcaSessionId) {
+      pinOrcaTerminalSessionMailbox(store, id, undefined, { orcaSessionId: updatedConfig.orcaSessionId });
+    } else if (updatedConfig.terminalHandle) {
+      pinOrcaTerminalSessionMailbox(store, id, updatedConfig.terminalHandle);
+    }
+  }
   return updated;
 }
 
@@ -396,10 +509,17 @@ function isCallerOrcaIdentitySwitch(
 ): boolean {
   const callerWorktreeId = normalizeOrcaWorktreeId(caller.worktreeId);
   const existingWorktreeId = normalizeOrcaWorktreeId(existing?.worktreeId);
+  const callerChatId = normalizeOrcaSessionId(caller.orcaSessionId);
+  const existingChatId = normalizeOrcaSessionId(existing?.orcaSessionId);
+  const callerIsChat = Boolean(callerChatId && !caller.terminalHandle);
+  const existingIsChat = effectiveOrcaSurface(existing) === 'chat';
   return Boolean(
     (caller.workspacePath && existing?.workspacePath && !sameCanonicalOrcaWorkspacePath(existing.workspacePath, caller.workspacePath)) ||
     (callerWorktreeId && existingWorktreeId && callerWorktreeId !== existingWorktreeId) ||
     (caller.sessionId && existing?.sessionId && caller.sessionId !== existing.sessionId) ||
+    (callerChatId && existingChatId && callerChatId !== existingChatId) ||
+    (callerIsChat && existing?.terminalHandle && !existingIsChat) ||
+    (caller.terminalHandle && existingIsChat) ||
     (caller.paneKey && existing?.paneKey && caller.paneKey !== existing.paneKey) ||
     (caller.agent && existing?.agent && caller.agent !== existing.agent) ||
     (caller.terminalHandle && existing?.terminalHandle && caller.terminalHandle !== existing.terminalHandle &&
@@ -422,6 +542,8 @@ export function resolveCallerOrcaWakeTargetPatch(
   const existing = snapshot && readOrcaWakeTarget(snapshot);
   const callerWorktreeId = normalizeOrcaWorktreeId(caller.worktreeId);
   const existingWorktreeId = normalizeOrcaWorktreeId(existing?.worktreeId);
+  const callerChatId = normalizeOrcaSessionId(caller.orcaSessionId);
+  const callerIsChat = Boolean(callerChatId && !caller.terminalHandle);
   const workspaceChanged = Boolean(
     caller.workspacePath && existing?.workspacePath && !sameCanonicalOrcaWorkspacePath(existing.workspacePath, caller.workspacePath),
   );
@@ -438,6 +560,7 @@ export function resolveCallerOrcaWakeTargetPatch(
       interactiveCommand: existing?.interactiveCommand, resumeCommand: existing?.resumeCommand });
   return orcaWakeTargetPatch({
     driver: 'orca-terminal',
+    ...(callerIsChat ? { surface: 'chat' } : caller.terminalHandle ? { surface: undefined } : {}),
     ...(caller.workspacePath
       ? { workspacePath: caller.workspacePath }
       : worktreeChanged
@@ -448,12 +571,19 @@ export function resolveCallerOrcaWakeTargetPatch(
       : persistedWorktreeId !== undefined
         ? { worktreeId: persistedWorktreeId }
         : {}),
-    ...(clearLaunchConfig ? { interactiveCommand: undefined, resumeCommand: undefined } : {}),
+    ...(clearLaunchConfig || callerIsChat ? { interactiveCommand: undefined, resumeCommand: undefined } : {}),
     ...(switchedIdentity ? {
-      completedWaves: 0, terminalHandle: caller.terminalHandle, paneKey: caller.paneKey, sessionId: caller.sessionId, agent: caller.agent,
+      completedWaves: 0,
+      terminalHandle: callerIsChat ? undefined : caller.terminalHandle,
+      orcaSessionId: callerIsChat ? callerChatId : undefined,
+      paneKey: caller.paneKey,
+      sessionId: caller.sessionId,
+      agent: caller.agent,
       retiredTerminalHandle: undefined,
+      lastSendRequestId: undefined,
     } : {
       ...(caller.terminalHandle ? { terminalHandle: caller.terminalHandle } : {}),
+      ...(callerIsChat ? { orcaSessionId: callerChatId, terminalHandle: undefined } : {}),
       ...(caller.paneKey ? { paneKey: caller.paneKey } : {}),
       ...(caller.sessionId ? { sessionId: caller.sessionId } : {}),
       ...(caller.agent ? { agent: caller.agent } : {}),
@@ -466,7 +596,7 @@ export function resolveConfiguredOrcaWakeTargetPatch(
   snapshot: WakeTargetState | undefined,
   input: {
     mailboxId?: string; runId?: string; workspacePath?: string; worktreeId?: string; configuredTerminalHandle?: string;
-    configuredAgent?: SupportedOrcaAgent; configuredSessionId?: string;
+    configuredAgent?: SupportedOrcaAgent; configuredSurface?: OrcaSurface; configuredSessionId?: string;
     configuredInteractiveCommand?: string; configuredResumeCommand?: string; hasTopicBinding: boolean; authoritativeConfig: boolean;
   },
 ): Partial<WakeTargetState> {
@@ -479,7 +609,9 @@ export function resolveConfiguredOrcaWakeTargetPatch(
     ? { resumeCommand: input.configuredResumeCommand } : {};
   const nextConfiguredHandle = input.configuredTerminalHandle?.trim() || undefined;
   if (input.runId) return orcaWakeTargetPatch({
-    driver: 'orca-run', completedWaves: 0, retiredSessionId: undefined, terminalHandle: nextConfiguredHandle, paneKey: undefined,
+    driver: 'orca-run', completedWaves: 0, surface: undefined, orcaSessionId: undefined,
+    retiredOrcaSessionId: undefined, lastSendRequestId: undefined,
+    retiredSessionId: undefined, terminalHandle: nextConfiguredHandle, paneKey: undefined,
     sessionId: undefined, configuredSessionId: undefined, configuredTerminalHandle: undefined,
     retiredTerminalHandle: undefined,
     worktreeId: input.workspacePath
@@ -488,7 +620,14 @@ export function resolveConfiguredOrcaWakeTargetPatch(
     ...(input.hasTopicBinding || input.configuredAgent !== undefined ? { agent: input.configuredAgent } : {}),
     ...commandPatch, ...resumeCommandPatch,
   });
-  const nextConfiguredSession = input.configuredSessionId?.trim() || undefined;
+  const nextSurface: OrcaSurface =
+    input.configuredSurface ??
+    (input.hasTopicBinding || input.authoritativeConfig ? 'terminal' : effectiveOrcaSurface(existing));
+  const isChat = nextSurface === 'chat';
+  const rawConfiguredSession = input.configuredSessionId?.trim() || undefined;
+  const nextConfiguredSession = isChat
+    ? (rawConfiguredSession ? normalizeOrcaSessionId(rawConfiguredSession) : undefined)
+    : rawConfiguredSession;
   const prevConfiguredSession = existing?.configuredSessionId;
   const effectiveWorkspacePath = input.authoritativeConfig ? input.workspacePath : (input.workspacePath ?? existing?.workspacePath);
   const sameWorkspacePath = existing?.driver === 'orca-terminal' && (
@@ -506,51 +645,78 @@ export function resolveConfiguredOrcaWakeTargetPatch(
   const handleUnchangedSinceConfig = nextConfiguredHandle !== undefined && nextConfiguredHandle === existing?.configuredTerminalHandle;
   const samePinnedHandle = nextConfiguredHandle === undefined || nextConfiguredHandle === existing?.terminalHandle || handleUnchangedSinceConfig;
   const sameAgent = input.configuredAgent === undefined || existing?.agent === undefined || input.configuredAgent === existing.agent;
-  const compatible = sameWorkspace && samePinnedHandle && sameAgent;
-  const alreadyRetired = compatible && nextConfiguredSession !== undefined && nextConfiguredSession === existing?.retiredSessionId;
+  const sameSurface = existing === undefined || effectiveOrcaSurface(existing) === nextSurface;
+  const compatible = sameWorkspace && samePinnedHandle && sameAgent && sameSurface;
+  const alreadyRetired = compatible && nextConfiguredSession !== undefined && (
+    nextConfiguredSession === existing?.retiredSessionId ||
+    (isChat && nextConfiguredSession === existing?.retiredOrcaSessionId)
+  );
   const unchangedConfigured = nextConfiguredSession !== undefined && (nextConfiguredSession === prevConfiguredSession || alreadyRetired);
   const addedOrChanged = input.hasTopicBinding && nextConfiguredSession !== undefined && !unchangedConfigured;
   const removed = input.hasTopicBinding && nextConfiguredSession === undefined && prevConfiguredSession !== undefined;
-  const preserved = {
-    terminalHandle: handleUnchangedSinceConfig ? existing?.terminalHandle : (nextConfiguredHandle ?? existing?.terminalHandle),
-    paneKey: existing?.paneKey, sessionId: existing?.sessionId,
-    agent: input.configuredAgent ?? existing?.agent,
-    retiredTerminalHandle: existing?.retiredTerminalHandle,
-  };
+  const preserved: Partial<OrcaWakeTarget> = isChat
+    ? {
+        surface: 'chat',
+        orcaSessionId: existing?.orcaSessionId,
+        retiredOrcaSessionId: existing?.retiredOrcaSessionId,
+        lastSendRequestId: existing?.lastSendRequestId,
+        terminalHandle: undefined,
+        paneKey: existing?.paneKey,
+        sessionId: existing?.sessionId,
+        agent: input.configuredAgent ?? existing?.agent,
+        retiredTerminalHandle: undefined,
+      }
+    : {
+        terminalHandle: handleUnchangedSinceConfig ? existing?.terminalHandle : (nextConfiguredHandle ?? existing?.terminalHandle),
+        paneKey: existing?.paneKey, sessionId: existing?.sessionId,
+        agent: input.configuredAgent ?? existing?.agent,
+        retiredTerminalHandle: existing?.retiredTerminalHandle,
+      };
+  const resetIdentity = (sessionValue: string | undefined, agentValue: SupportedOrcaAgent | undefined, terminalValue?: string): Partial<OrcaWakeTarget> => ({
+    completedWaves: 0,
+    surface: isChat ? 'chat' : undefined,
+    orcaSessionId: isChat ? sessionValue : undefined,
+    retiredOrcaSessionId: undefined,
+    lastSendRequestId: undefined,
+    retiredSessionId: undefined,
+    terminalHandle: isChat ? undefined : terminalValue,
+    paneKey: undefined,
+    sessionId: sessionValue,
+    agent: agentValue,
+    retiredTerminalHandle: undefined,
+  });
   let identity: Partial<OrcaWakeTarget>;
   if (addedOrChanged) {
     const handleBelongsToPrevious = nextConfiguredHandle !== undefined &&
       (nextConfiguredHandle === existing?.terminalHandle || handleUnchangedSinceConfig);
-    identity = compatible && existing?.sessionId === nextConfiguredSession ? preserved : {
-      completedWaves: 0, retiredSessionId: undefined,
-      terminalHandle: handleBelongsToPrevious ? undefined : nextConfiguredHandle, paneKey: undefined, sessionId: nextConfiguredSession,
-      agent: input.configuredAgent ?? (sameWorkspace && sameAgent ? existing?.agent : undefined),
-      retiredTerminalHandle: undefined,
-    };
+    const sameExistingSession = isChat
+      ? existing?.orcaSessionId === nextConfiguredSession
+      : existing?.sessionId === nextConfiguredSession;
+    identity = compatible && sameExistingSession
+      ? preserved
+      : resetIdentity(
+          nextConfiguredSession,
+          input.configuredAgent ?? (sameWorkspace && sameAgent && sameSurface ? existing?.agent : undefined),
+          handleBelongsToPrevious ? undefined : nextConfiguredHandle,
+        );
     identity = { ...identity, configuredSessionId: nextConfiguredSession };
   } else if (removed) {
-    identity = existing?.sessionId === prevConfiguredSession || !compatible ? {
-      completedWaves: 0, retiredSessionId: undefined,
-      terminalHandle: nextConfiguredHandle, paneKey: undefined, sessionId: undefined,
-      agent: input.configuredAgent ?? (compatible ? existing?.agent : undefined),
-      retiredTerminalHandle: undefined,
-    } : preserved;
+    const matchesPrevSession = isChat
+      ? existing?.orcaSessionId === prevConfiguredSession
+      : existing?.sessionId === prevConfiguredSession;
+    identity = matchesPrevSession || !compatible
+      ? resetIdentity(undefined, input.configuredAgent ?? (compatible ? existing?.agent : undefined), nextConfiguredHandle)
+      : preserved;
     identity = { ...identity, configuredSessionId: undefined, retiredSessionId: undefined };
   } else if (unchangedConfigured) {
-    identity = compatible ? { ...preserved, retiredSessionId: existing?.retiredSessionId } : {
-      completedWaves: 0, retiredSessionId: undefined,
-      terminalHandle: nextConfiguredHandle, paneKey: undefined,
-      sessionId: nextConfiguredSession, agent: input.configuredAgent,
-      retiredTerminalHandle: undefined,
-    };
+    identity = compatible
+      ? { ...preserved, retiredSessionId: existing?.retiredSessionId }
+      : resetIdentity(nextConfiguredSession, input.configuredAgent, nextConfiguredHandle);
     identity = { ...identity, configuredSessionId: nextConfiguredSession };
   } else {
-    identity = compatible ? { ...preserved, configuredSessionId: input.hasTopicBinding ? undefined : existing?.configuredSessionId } : {
-      completedWaves: 0, retiredSessionId: undefined,
-      terminalHandle: nextConfiguredHandle, paneKey: undefined, sessionId: undefined,
-      configuredSessionId: undefined, agent: input.configuredAgent,
-      retiredTerminalHandle: undefined,
-    };
+    identity = compatible
+      ? { ...preserved, configuredSessionId: input.hasTopicBinding ? undefined : existing?.configuredSessionId }
+      : { ...resetIdentity(undefined, input.configuredAgent, nextConfiguredHandle), configuredSessionId: undefined };
   }
   const clearLaunchConfig = !input.authoritativeConfig && input.configuredInteractiveCommand === undefined && input.configuredResumeCommand === undefined &&
     (existing?.interactiveCommand !== undefined || existing?.resumeCommand !== undefined) &&
@@ -559,13 +725,15 @@ export function resolveConfiguredOrcaWakeTargetPatch(
   return orcaWakeTargetPatch({
     driver: 'orca-terminal', ...identity,
     worktreeId: persistedWorktreeId,
-    configuredTerminalHandle: input.hasTopicBinding || nextConfiguredHandle !== undefined ? nextConfiguredHandle : existing?.configuredTerminalHandle,
-    ...commandPatch, ...resumeCommandPatch,
+    configuredTerminalHandle: isChat
+      ? undefined
+      : (input.hasTopicBinding || nextConfiguredHandle !== undefined ? nextConfiguredHandle : existing?.configuredTerminalHandle),
+    ...(isChat ? { interactiveCommand: undefined, resumeCommand: undefined } : { ...commandPatch, ...resumeCommandPatch }),
     ...(clearLaunchConfig ? { interactiveCommand: undefined, resumeCommand: undefined } : {}),
   });
 }
 
-/** Persist custody before any terminal creation or shell bootstrap, including their unknown outcomes. */
+/** Persist custody before any terminal/chat creation or shell bootstrap, including their unknown outcomes. */
 export async function launchFencedOrcaWorkspaceTerminal(
   store: MailboxStore,
   runner: CommandRunner,
@@ -575,6 +743,7 @@ export async function launchFencedOrcaWorkspaceTerminal(
     workspacePath: string;
     worktreeId?: string;
     agent?: WakeTargetState['agent'];
+    surface?: OrcaSurface;
     interactiveCommand?: string;
     resumeCommand?: string;
     sessionId?: string;
@@ -589,6 +758,40 @@ export async function launchFencedOrcaWorkspaceTerminal(
   const expectedRevision = options.expectedRevision ?? store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
   let launchFenced = false;
   try {
+    if (options.surface === 'chat') {
+      const fenced = store.beginWakeDelivery(mailboxId, expectedRevision);
+      if (!fenced) {
+        return {
+          committed: false as const,
+          handle: '',
+          orcaSessionId: undefined as string | undefined,
+          paneKey: undefined as string | undefined,
+          raw: undefined,
+          target: readOrcaWakeTarget(store.getWakeTarget(mailboxId)!),
+        };
+      }
+      launchFenced = true;
+      const retiredCompletedWaves = fenced.completedWaves;
+      const launched = await launchNativeOrcaAgentChat(runner, options.command, options.workspacePath, options.signal, {
+        agent: options.agent,
+        worktreeId: options.worktreeId,
+      });
+      const settled = store.commitWakeLaunch(mailboxId, fenced.bindingRevision ?? 0, current =>
+        buildLaunchedOrcaWakeTargetPatch(mailboxId, current, {
+          orcaSessionId: launched.orcaSessionId,
+          paneKey: launched.paneKey,
+          resetCompletedWaves: options.resetCompletedWaves,
+          retiredCompletedWaves,
+        }));
+      return {
+        handle: '',
+        orcaSessionId: launched.orcaSessionId,
+        paneKey: launched.paneKey,
+        raw: launched.raw,
+        ...settled,
+        target: readOrcaWakeTarget(settled.target),
+      };
+    }
     const useNativeLaunch =
       !options.shellTerminalHandle &&
       canUseNativeOrcaAgentLaunch({
@@ -601,7 +804,16 @@ export async function launchFencedOrcaWorkspaceTerminal(
       ? undefined
       : buildOrcaAgentLaunchCommand({ ...options, sessionId: resumeSessionId });
     const fenced = store.beginWakeDelivery(mailboxId, expectedRevision);
-    if (!fenced) return { committed: false as const, handle: '', raw: undefined, target: readOrcaWakeTarget(store.getWakeTarget(mailboxId)!) };
+    if (!fenced) {
+      return {
+        committed: false as const,
+        handle: '',
+        orcaSessionId: undefined as string | undefined,
+        paneKey: undefined as string | undefined,
+        raw: undefined,
+        target: readOrcaWakeTarget(store.getWakeTarget(mailboxId)!),
+      };
+    }
     launchFenced = true;
     const retiredCompletedWaves = fenced.completedWaves;
     let launched: { handle: string; raw: unknown };
@@ -624,7 +836,13 @@ export async function launchFencedOrcaWorkspaceTerminal(
         resetCompletedWaves: options.resetCompletedWaves,
         retiredCompletedWaves,
       }));
-    return { ...launched, ...settled, target: readOrcaWakeTarget(settled.target) };
+    return {
+      ...launched,
+      orcaSessionId: undefined as string | undefined,
+      paneKey: undefined as string | undefined,
+      ...settled,
+      target: readOrcaWakeTarget(settled.target),
+    };
   } catch (error) {
     if (launchFenced) {
       const current = store.getWakeTarget(mailboxId);
@@ -656,24 +874,67 @@ export async function launchFencedOrcaWorkspaceTerminal(
 }
 
 /**
- * Single owner for the spawned terminal's initial wake. A busy or unverifiable terminal is never
- * injected; it keeps `pendingWake` and the persisted handle so the redrive service resumes it.
- * Only the terminal send crosses the external boundary and can create an unknown-outcome fence.
+ * Single owner for the spawned session's initial wake. A busy or unverifiable session is never
+ * injected; it keeps `pendingWake` and the persisted handle/sessionId so the redrive service resumes it.
+ * Only the send crosses the external boundary and can create an unknown-outcome fence.
  */
 export async function deliverSpawnedOrcaTerminalWakeup(
   store: MailboxStore,
   runner: CommandRunner,
   mailboxId: string,
   options: { signal?: AbortSignal; now?: number } = {},
-): Promise<{ pointer?: string; terminalHandle?: string; sent: boolean }> {
+): Promise<{ pointer?: string; terminalHandle?: string; orcaSessionId?: string; sent: boolean }> {
   const now = options.now ?? Date.now();
   let deliveryBegun = false;
   let expectedRevision = 0;
   let terminalHandle: string | undefined;
+  let orcaSessionId: string | undefined;
   try {
     const state = store.getWakeTarget(mailboxId);
     expectedRevision = state?.bindingRevision ?? 0;
     const target = state ? readOrcaWakeTarget(state) : undefined;
+    const isChat = effectiveOrcaSurface(target) === 'chat';
+    if (isChat) {
+      orcaSessionId = normalizeOrcaSessionId(target?.orcaSessionId);
+      if (!target || !orcaSessionId) throw new Error(`Orca chat wake target missing orcaSessionId: ${mailboxId}`);
+      const command = target.orcaCommand ?? 'orca';
+      const preview = store.check({ mailboxId, peek: true });
+      const idle = await probeOrcaChatIdle(runner, command, orcaSessionId, target.workspacePath, options.signal, {
+        allowEmptyFreshLaunch: true,
+      });
+      if (!idle.idle) {
+        store.retainPendingWakeIfCurrent(mailboxId, expectedRevision);
+        return { orcaSessionId, sent: false };
+      }
+      const pointer = buildWakeupPointer(mailboxId, target, preview);
+      if (!pointer) {
+        store.completeWakeDelivery(mailboxId, maxPreviewSequence(preview), {}, undefined, expectedRevision);
+        return { orcaSessionId, sent: false };
+      }
+      const deliveredSequence = maxPreviewSequence(preview);
+      const pinnedSession = pinnedOrcaDeliverySession(target, undefined, orcaSessionId);
+      const fenced = store.beginWakeDelivery(mailboxId, expectedRevision, { deliveredSequence, pinnedSession });
+      if (!fenced) return { orcaSessionId, sent: false };
+      deliveryBegun = true;
+      const sent = await sendOrcaChatMessage(runner, command, orcaSessionId, pointer, {
+        cwd: target.workspacePath,
+        worktreeId: target.worktreeId,
+        signal: options.signal,
+      });
+      const patchDriverConfig: Partial<OrcaTerminalDriverConfig> = {
+        ...(sent.requestId ? { lastSendRequestId: sent.requestId } : {}),
+        ...(idle.paneKey && idle.paneKey !== target.paneKey ? { paneKey: idle.paneKey } : {}),
+      };
+      const completed = store.completeWakeDelivery(
+        mailboxId,
+        deliveredSequence,
+        Object.keys(patchDriverConfig).length > 0 ? { driverConfig: patchDriverConfig } : {},
+        pinnedSession,
+        expectedRevision,
+      );
+      if (completed.superseded) return { pointer, orcaSessionId, sent: false };
+      return { pointer, orcaSessionId, sent: true };
+    }
     if (!target?.terminalHandle) throw new Error(`Orca terminal wake target missing handle: ${mailboxId}`);
     terminalHandle = target.terminalHandle;
     const command = target.orcaCommand ?? 'orca';
@@ -705,8 +966,15 @@ export async function deliverSpawnedOrcaTerminalWakeup(
   } catch (error) {
     const current = store.getWakeTarget(mailboxId);
     if (deliveryBegun && !current?.deliveryInDoubt) {
-      const sameTerminal = current?.driver === 'orca-terminal' && readOrcaDriverConfig(current).terminalHandle === terminalHandle;
-      return { terminalHandle, sent: current?.bindingRevision === expectedRevision || sameTerminal };
+      const currentCfg = current?.driver === 'orca-terminal' ? readOrcaDriverConfig(current) : undefined;
+      const sameTarget = orcaSessionId
+        ? normalizeOrcaSessionId(currentCfg?.orcaSessionId) === orcaSessionId
+        : currentCfg?.terminalHandle === terminalHandle;
+      return {
+        ...(terminalHandle ? { terminalHandle } : {}),
+        ...(orcaSessionId ? { orcaSessionId } : {}),
+        sent: current?.bindingRevision === expectedRevision || sameTarget,
+      };
     }
     if (deliveryBegun) {
       settleOrcaWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision);
@@ -717,8 +985,21 @@ export async function deliverSpawnedOrcaTerminalWakeup(
   }
 }
 
-function pinnedOrcaDeliverySession(target: OrcaWakeTarget, terminalHandle?: string) {
-  if (target.rotateAfterWaves === undefined || !terminalHandle) return undefined;
+function pinnedOrcaDeliverySession(target: OrcaWakeTarget, terminalHandle?: string, orcaSessionId?: string) {
+  if (target.rotateAfterWaves === undefined) return undefined;
+  if (effectiveOrcaSurface(target) === 'chat') {
+    const sid = normalizeOrcaSessionId(orcaSessionId ?? target.orcaSessionId);
+    if (!sid) return undefined;
+    const sameSession = !target.orcaSessionId || normalizeOrcaSessionId(target.orcaSessionId) === sid;
+    return {
+      sessionMailboxId: orcaChatMailboxId(sid),
+      driver: 'orca-terminal',
+      driverConfig: { surface: 'chat', orcaSessionId: sid },
+      ...(!sameSession && { omitSourceDriverConfig: ['sessionId', 'paneKey', 'lastSendRequestId'] }),
+      unsetDriverConfig: ['configuredSessionId', 'configuredTerminalHandle', 'retiredSessionId', 'retiredTerminalHandle', 'retiredOrcaSessionId', 'terminalHandle'],
+    };
+  }
+  if (!terminalHandle) return undefined;
   const sameHandle = !target.terminalHandle || target.terminalHandle === terminalHandle;
   return {
     sessionMailboxId: `terminal:${terminalHandle}`,
@@ -733,27 +1014,43 @@ export function pinOrcaTerminalSessionMailbox(
   store: MailboxStore,
   mailboxId: string,
   terminalHandle?: string,
-  options: { inferredCallerMailboxId?: string } = {},
+  options: { inferredCallerMailboxId?: string; orcaSessionId?: string } = {},
 ): string {
   const id = normalizeMailboxId(mailboxId);
+  const chatSessionId = normalizeOrcaSessionId(options.orcaSessionId);
   const handle = terminalHandle?.trim();
-  if (!handle) return id;
+  if (!handle && !chatSessionId) return id;
   const target = store.getWakeTarget(id);
   let rotatingOwner = target?.driver === 'orca-terminal' && target.rotateAfterWaves !== undefined ? target : undefined;
-  if (!rotatingOwner && id === options.inferredCallerMailboxId && id.startsWith('worktree:')) {
+  if (!rotatingOwner && chatSessionId && (id === options.inferredCallerMailboxId || id === orcaChatMailboxId(chatSessionId) || id.startsWith('worktree:'))) {
+    rotatingOwner = store.listWakeTargets().find(item => {
+      if (item.driver !== 'orca-terminal' || item.rotateAfterWaves === undefined) return false;
+      const cfg = readOrcaDriverConfig(item);
+      return effectiveOrcaSurface(cfg) === 'chat' && normalizeOrcaSessionId(cfg.orcaSessionId) === chatSessionId;
+    });
+  } else if (!rotatingOwner && handle && id === options.inferredCallerMailboxId && id.startsWith('worktree:')) {
     rotatingOwner = store.listWakeTargets().find(item => item.driver === 'orca-terminal' && item.rotateAfterWaves !== undefined
       && readOrcaDriverConfig(item).terminalHandle === handle);
   }
-  const pinnedSession = rotatingOwner && pinnedOrcaDeliverySession(readOrcaWakeTarget(rotatingOwner), handle);
+  const pinnedSession = rotatingOwner && pinnedOrcaDeliverySession(
+    readOrcaWakeTarget(rotatingOwner),
+    handle,
+    chatSessionId,
+  );
   if (!pinnedSession || !rotatingOwner) return id;
   // The live target can be advertised as a reply address. Wake completion pins committed routes.
   return store.pinSessionMailbox(rotatingOwner.mailboxId, pinnedSession.sessionMailboxId, pinnedSession);
 }
 
 export function orcaSessionMailboxIdFor(target: WakeTargetState): string | undefined {
-  const { terminalHandle } = readOrcaDriverConfig(target);
-  const handle = terminalHandle?.trim();
-  return target.rotateAfterWaves !== undefined && handle ? `terminal:${handle}` : undefined;
+  if (target.rotateAfterWaves === undefined) return undefined;
+  const cfg = readOrcaDriverConfig(target);
+  if (effectiveOrcaSurface(cfg) === 'chat') {
+    const sid = normalizeOrcaSessionId(cfg.orcaSessionId);
+    return sid ? orcaChatMailboxId(sid) : undefined;
+  }
+  const handle = cfg.terminalHandle?.trim();
+  return handle ? `terminal:${handle}` : undefined;
 }
 
 class OrcaWakeDelivery {
@@ -781,15 +1078,15 @@ class OrcaWakeDelivery {
     const { mailboxId, hasPendingWave } = context;
     try {
       const preview: MailboxCheckResult = { mailboxId, deliveryId: null, redelivered: false, newerQueuedCount: 0, items: [] };
-      const { target, excludedHandles, dedicatedTab } = this.scopeWakeTarget(
+      const { target, excludedHandles, excludedChatSessionIds, dedicatedTab } = this.scopeWakeTarget(
         mailboxId, readOrcaWakeTarget(context.target), hasPendingWave ? undefined : preview,
       );
       if (hasPendingWave) {
-        return await this.probeLeasedWave(target, excludedHandles);
+        return await this.probeLeasedWave(target, excludedHandles, excludedChatSessionIds);
       }
 
       const command = target.orcaCommand ?? this.command;
-      const retired = target.retiredTerminalHandle?.trim();
+      const retired = effectiveOrcaSurface(target) === 'chat' ? undefined : target.retiredTerminalHandle?.trim();
       if (needsSessionRotation(target, preview) && retired && retired !== target.terminalHandle?.trim() &&
         target.workspacePath && !this.idleCheck) {
         const activeClaims = claimedOrcaTerminals(this.store, mailboxId, target, { includeRetired: false }).handles;
@@ -804,7 +1101,7 @@ class OrcaWakeDelivery {
 
       const idle = !this.idleCheck && target.driver === 'orca-run'
         ? await this.probeOrcaRunActivity(target, command, excludedHandles)
-        : await this.authoritativeIdle(target, preview, dedicatedTab, excludedHandles, true);
+        : await this.authoritativeIdle(target, preview, dedicatedTab, excludedHandles, excludedChatSessionIds, true);
       if (!idle.idle && idle.reason === 'Workspace not found' && !this.idleCheck &&
         target.driver === 'orca-terminal' && target.autoCreateWorkspace === true) {
         if (!target.repoRoot?.trim()) {
@@ -825,6 +1122,7 @@ class OrcaWakeDelivery {
   private async probeLeasedWave(
     target: OrcaWakeTarget,
     excludedHandles: ReadonlySet<string>,
+    excludedChatSessionIds: ReadonlySet<string>,
   ): Promise<SlotProbeResult> {
     const quiescent = { busy: false, ready: false, reason: 'quiescent_leased_wave' };
     const unbound = { busy: false, ready: false, reason: 'unbound_leased_wave' };
@@ -838,6 +1136,46 @@ class OrcaWakeDelivery {
     const { workspacePath, worktreeId, terminalHandle, paneKey, agent } = target;
     if (target.driver === 'orca-run') {
       return waveActivity(await this.probeOrcaRunActivity(target, command, excludedHandles));
+    }
+    if (effectiveOrcaSurface(target) === 'chat') {
+      const chatSessionId = normalizeOrcaSessionId(target.orcaSessionId ?? target.configuredSessionId);
+      if (!workspacePath) {
+        if (!chatSessionId) return unbound;
+        return waveActivity(await probeOrcaChatIdle(this.runner, command, chatSessionId, undefined, undefined, {
+          throwOnProbeError: true,
+        }));
+      }
+      if (!chatSessionId && !paneKey) return unbound;
+      if (worktreeId) {
+        await assertOrcaWorktreeBindingMatches(this.runner, command, workspacePath, worktreeId, undefined, true);
+      }
+      const chats = await listOrcaWorkspaceChats(this.runner, command, workspacePath, workspacePath, undefined, true, worktreeId);
+      const liveChat = chatSessionId ? chats.find(chat => chat.orcaSessionId === chatSessionId) : undefined;
+      if (liveChat) {
+        return waveActivity(await checkOrcaChatWorkspaceIdle(this.runner, command, workspacePath, undefined, {
+          worktreeId,
+          targetSessionId: chatSessionId,
+          targetPaneKey: paneKey ?? liveChat.paneKey,
+          pinnedConfiguredSession: Boolean(normalizeOrcaSessionId(target.configuredSessionId)),
+          agent,
+          excludedSessionIds: excludedChatSessionIds,
+          excludedHandles,
+          advisory: true,
+          throwOnProbeError: true,
+        }));
+      }
+      const idle = await checkOrcaChatWorkspaceIdle(this.runner, command, workspacePath, undefined, {
+        worktreeId,
+        targetSessionId: null,
+        retiringSessionId: chatSessionId,
+        retiringPaneKey: paneKey,
+        agent,
+        excludedSessionIds: excludedChatSessionIds,
+        excludedHandles,
+        advisory: true,
+        throwOnProbeError: true,
+      });
+      return { busy: !idle.idle, ready: false, reason: idle.idle ? 'chat_gone' : idle.reason };
     }
     if (!workspacePath) {
       if (!terminalHandle) return unbound;
@@ -952,18 +1290,40 @@ class OrcaWakeDelivery {
   }
 
   private scopeWakeTarget(mailboxId: string, target: OrcaWakeTarget, preview?: MailboxCheckResult) {
-    if (target.driver !== 'orca-terminal') return { target, excludedHandles: new Set<string>(), dedicatedTab: false };
+    if (target.driver !== 'orca-terminal') {
+      return { target, excludedHandles: new Set<string>(), excludedChatSessionIds: new Set<string>(), dedicatedTab: false };
+    }
     const dedicatedTab = this.needsDedicatedTab(mailboxId, target);
-    const { handles: excludedHandles, paneClaimed } = claimedOrcaTerminals(this.store, mailboxId, target);
+    const { handles: excludedHandles, chatSessionIds: excludedChatSessionIds, paneClaimed } =
+      claimedOrcaTerminals(this.store, mailboxId, target);
+    if (effectiveOrcaSurface(target) === 'chat') {
+      const boundChatId = normalizeOrcaSessionId(target.orcaSessionId);
+      const hasConfiguredSession = Boolean(normalizeOrcaSessionId(target.configuredSessionId));
+      const claimedChat = Boolean(boundChatId && excludedChatSessionIds.has(boundChatId));
+      if (claimedChat && (!hasConfiguredSession || (preview && needsSessionRotation(target, preview)))) {
+        return {
+          target: { ...target, orcaSessionId: undefined, paneKey: undefined },
+          excludedHandles,
+          excludedChatSessionIds,
+          dedicatedTab,
+        };
+      }
+      return { target, excludedHandles, excludedChatSessionIds, dedicatedTab };
+    }
     const hasSession = Boolean(target.sessionId?.trim());
     const claimedHandle = target.terminalHandle && excludedHandles.has(target.terminalHandle);
     // Keep the original identity as recovery evidence when another slot owns the terminal.
     // Rotation opens a different conversation, and pane-only slots can take an independent tab.
     if ((claimedHandle && (!hasSession || (preview && needsSessionRotation(target, preview)))) ||
       (!target.terminalHandle && !hasSession && paneClaimed)) {
-      return { target: { ...target, terminalHandle: undefined, paneKey: undefined }, excludedHandles, dedicatedTab };
+      return {
+        target: { ...target, terminalHandle: undefined, paneKey: undefined },
+        excludedHandles,
+        excludedChatSessionIds,
+        dedicatedTab,
+      };
     }
-    return { target, excludedHandles, dedicatedTab };
+    return { target, excludedHandles, excludedChatSessionIds, dedicatedTab };
   }
 
   async run(context: WakeupDriverContext): Promise<WakeupDriverOutcome> {
@@ -971,9 +1331,11 @@ class OrcaWakeDelivery {
     let activeRevision = context.target.bindingRevision ?? 0;
     let deliveryBegun = false;
     try {
-      let { target, excludedHandles, dedicatedTab } = this.scopeWakeTarget(mailboxId, readOrcaWakeTarget(context.target), preview);
+      let { target, excludedHandles, excludedChatSessionIds, dedicatedTab } = this.scopeWakeTarget(
+        mailboxId, readOrcaWakeTarget(context.target), preview,
+      );
       activeRevision = target.bindingRevision ?? 0;
-      let idle = await this.authoritativeIdle(target, preview, dedicatedTab, excludedHandles);
+      let idle = await this.authoritativeIdle(target, preview, dedicatedTab, excludedHandles, excludedChatSessionIds);
       // A standing receiver-managed workspace is provisioned only when the authoritative probe
       // proves it missing; a healthy workspace never pays for an inventory subprocess.
       if (
@@ -1001,9 +1363,9 @@ class OrcaWakeDelivery {
           if (updated.superseded) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
           target = readOrcaWakeTarget(updated.target);
           activeRevision = target.bindingRevision ?? 0;
-          ({ target, excludedHandles, dedicatedTab } = this.scopeWakeTarget(mailboxId, target, preview));
+          ({ target, excludedHandles, excludedChatSessionIds, dedicatedTab } = this.scopeWakeTarget(mailboxId, target, preview));
         }
-        idle = await this.authoritativeIdle(target, preview, dedicatedTab, excludedHandles);
+        idle = await this.authoritativeIdle(target, preview, dedicatedTab, excludedHandles, excludedChatSessionIds);
       }
       if (!idle.idle || idle.plan.kind === 'defer') {
         // A workspace whose directory is gone can never become idle again; retrying it forever
@@ -1020,7 +1382,7 @@ class OrcaWakeDelivery {
         return this.defer(mailboxId, target, idle.reason ?? 'Workspace is busy');
       }
       return await this.deliver(mailboxId, target, preview, {
-        plan: idle.plan, dedicatedTab, excludedHandles, signal: context.signal,
+        plan: idle.plan, dedicatedTab, excludedHandles, excludedChatSessionIds, signal: context.signal,
         onDeliveryBegun: () => { deliveryBegun = true; },
       }, revision => { activeRevision = revision; });
     } catch (error) {
@@ -1058,6 +1420,7 @@ class OrcaWakeDelivery {
     command: string,
     dedicatedTab: boolean,
     excludedHandles: ReadonlySet<string>,
+    excludedChatSessionIds: ReadonlySet<string>,
     advisory: boolean,
   ): Promise<OrcaWakePlan> {
     if (target.driver !== 'orca-terminal') return { kind: 'reuse' };
@@ -1070,6 +1433,24 @@ class OrcaWakeDelivery {
     }
     if (needsSessionRotation(target, preview)) return { kind: 'rotate' };
     if (!workspacePath) return { kind: 'reuse' };
+    if (effectiveOrcaSurface(target) === 'chat') {
+      const configuredChatId = normalizeOrcaSessionId(target.configuredSessionId);
+      if (configuredChatId) {
+        // An explicitly pinned chat session never silently opens an unrelated replacement.
+        return { kind: 'reuse' };
+      }
+      const boundChatId = normalizeOrcaSessionId(target.orcaSessionId);
+      if (!boundChatId) {
+        return dedicatedTab ? { kind: 'spawn-unbound' } : { kind: 'reuse' };
+      }
+      if (excludedChatSessionIds.has(boundChatId)) {
+        return { kind: 'defer', reason: `Chat session ${boundChatId} is claimed by another mailbox` };
+      }
+      if (this.idleCheck) return { kind: 'reuse' };
+      const chats = await listOrcaWorkspaceChats(this.runner, command, workspacePath, workspacePath, undefined, advisory, target.worktreeId);
+      const present = chats.some(chat => chat.orcaSessionId === boundChatId);
+      return !present && dedicatedTab ? { kind: 'recover-absent' } : { kind: 'reuse' };
+    }
     const { terminalHandle, paneKey } = target;
     const exclusive = dedicatedTab || Boolean(target.sessionId?.trim());
     if (!terminalHandle && !paneKey) {
@@ -1096,25 +1477,31 @@ class OrcaWakeDelivery {
     preview: MailboxCheckResult,
     dedicatedTab: boolean,
     excludedHandles: ReadonlySet<string>,
+    excludedChatSessionIds: ReadonlySet<string>,
     advisory = false,
   ): Promise<WakeupIdleDecision> {
     const command = target.orcaCommand ?? this.command;
+    const isChat = target.driver === 'orca-terminal' && effectiveOrcaSurface(target) === 'chat';
     if (!this.idleCheck && target.workspacePath && target.worktreeId) {
       await assertOrcaWorktreeBindingMatches(this.runner, command, target.workspacePath, target.worktreeId, undefined, advisory);
     }
     let plan: OrcaWakePlan;
     try {
-      plan = await this.resolveSessionPlan(target, preview, command, dedicatedTab, excludedHandles, advisory);
+      plan = await this.resolveSessionPlan(target, preview, command, dedicatedTab, excludedHandles, excludedChatSessionIds, advisory);
     } catch (error) {
       if (
         error instanceof OrcaWorktreeSelectorAmbiguousError ||
         error instanceof OrcaWorktreeBindingMismatchError ||
         !target.workspacePath
       ) throw error;
-      // The workspace census can still prove absence when the terminal inventory fails.
-      const workspace = await checkOrcaWorkspaceIdle(this.runner, command, target.workspacePath, undefined, {
-        worktreeId: target.worktreeId, targetTerminalHandle: null, advisory, throwOnProbeError: advisory,
-      });
+      // The workspace census can still prove absence when the terminal/agent inventory fails.
+      const workspace = isChat
+        ? await checkOrcaChatWorkspaceIdle(this.runner, command, target.workspacePath, undefined, {
+            worktreeId: target.worktreeId, targetSessionId: null, advisory, throwOnProbeError: advisory,
+          })
+        : await checkOrcaWorkspaceIdle(this.runner, command, target.workspacePath, undefined, {
+            worktreeId: target.worktreeId, targetTerminalHandle: null, advisory, throwOnProbeError: advisory,
+          });
       if (workspace.reason !== 'Workspace not found') throw error;
       return { ...workspace, plan: { kind: 'reuse' } };
     }
@@ -1131,6 +1518,40 @@ class OrcaWakeDelivery {
       }
       // Orchestration mail queues without touching a TUI composer, so no keystroke race exists.
       return withPlan({ idle: true });
+    }
+    if (isChat) {
+      const configuredChatId = normalizeOrcaSessionId(target.configuredSessionId);
+      const activeChatId = normalizeOrcaSessionId(target.orcaSessionId ?? configuredChatId);
+      if (target.workspacePath) {
+        const opensTab = plan.kind !== 'reuse';
+        return withPlan(
+          await checkOrcaChatWorkspaceIdle(this.runner, command, target.workspacePath, undefined, {
+            worktreeId: target.worktreeId,
+            targetSessionId: opensTab ? null : activeChatId,
+            targetPaneKey: opensTab ? undefined : target.paneKey,
+            pinnedConfiguredSession: Boolean(configuredChatId),
+            retiringSessionId: opensTab ? activeChatId : undefined,
+            retiringPaneKey: opensTab ? target.paneKey : undefined,
+            verifyAbsentForRecovery: plan.kind === 'recover-absent',
+            agent: target.agent,
+            excludedSessionIds: excludedChatSessionIds,
+            excludedHandles,
+            advisory,
+            throwOnProbeError: advisory,
+          }),
+        );
+      }
+      if (activeChatId) {
+        return withPlan(
+          await probeOrcaChatIdle(this.runner, command, activeChatId, undefined, undefined, {
+            throwOnProbeError: advisory,
+          }),
+        );
+      }
+      return withPlan({
+        idle: false,
+        reason: 'Authoritative chat idle check required',
+      });
     }
     if (target.workspacePath) {
       const opensTab = plan.kind !== 'reuse';
@@ -1212,6 +1633,7 @@ class OrcaWakeDelivery {
     target?: OrcaWakeTarget;
     parked?: OrcaTerminalCloseRejectedError;
   }> {
+    if (effectiveOrcaSurface(target) === 'chat') return { revision };
     const retiredHandle = target.retiredTerminalHandle?.trim();
     if (!retiredHandle) return { revision };
     const clearRetirement = (): { revision: number; target?: OrcaWakeTarget } => {
@@ -1256,8 +1678,10 @@ class OrcaWakeDelivery {
   private async canSyncStandingWorktree(
     mailboxId: string, target: OrcaWakeTarget, command: string, workspacePath: string, revision: number,
     ownHandle?: string,
+    ownChatSessionId?: string,
   ): Promise<boolean> {
     const effectiveHandle = ownHandle ?? target.terminalHandle;
+    const effectiveChatId = normalizeOrcaSessionId(ownChatSessionId ?? target.orcaSessionId);
     const ownsWorkspace = () => {
       if (this.store.getWakeTarget(mailboxId)?.bindingRevision !== revision) return false;
       const hasObligations = (binding: WakeTargetState, sessionMailboxId?: string): boolean => {
@@ -1271,29 +1695,41 @@ class OrcaWakeDelivery {
           return path ? sameCallerWorkspace(workspacePath, path) : hasObligations(binding);
         }
         if (binding.driver !== 'orca-terminal' && binding.driver !== 'orca-run') return hasObligations(binding);
-        const { workspacePath: path, terminalHandle, retiredTerminalHandle, paneKey } = readOrcaDriverConfig(binding);
+        const { workspacePath: path, terminalHandle, retiredTerminalHandle, orcaSessionId, paneKey } =
+          readOrcaDriverConfig(binding);
         if (path && !sameCallerWorkspace(workspacePath, path)) return false;
+        const bindingChatId = normalizeOrcaSessionId(orcaSessionId);
         const sharesTab = Boolean(terminalHandle && terminalHandle === effectiveHandle) ||
+          Boolean(bindingChatId && bindingChatId === effectiveChatId) ||
           Boolean(paneKey && paneKey === target.paneKey);
-        if (!path && !sharesTab && (terminalHandle || paneKey)) return false;
+        if (!path && !sharesTab && (terminalHandle || bindingChatId || paneKey)) return false;
         const sessionMailboxId = binding.driver === 'orca-terminal' ? orcaSessionMailboxIdFor(binding) : undefined;
         return hasObligations(binding, sessionMailboxId) || Boolean(retiredTerminalHandle?.trim());
       });
     };
-    return ownsWorkspace() && (await checkOrcaWorkspaceIdle(this.runner, command, workspacePath, undefined, {
-      worktreeId: target.worktreeId,
-      exclusiveTerminal: { handle: effectiveHandle, paneKey: target.paneKey },
-      throwOnProbeError: true,
-    })).idle && ownsWorkspace();
+    const isChat = effectiveOrcaSurface(target) === 'chat';
+    const workspaceIdle = isChat
+      ? (await checkOrcaChatWorkspaceIdle(this.runner, command, workspacePath, undefined, {
+          worktreeId: target.worktreeId,
+          exclusiveChat: true,
+          throwOnProbeError: true,
+        })).idle
+      : (await checkOrcaWorkspaceIdle(this.runner, command, workspacePath, undefined, {
+          worktreeId: target.worktreeId,
+          exclusiveTerminal: { handle: effectiveHandle, paneKey: target.paneKey },
+          throwOnProbeError: true,
+        })).idle;
+    return ownsWorkspace() && workspaceIdle && ownsWorkspace();
   }
 
   private async syncStandingWorktree(
     mailboxId: string, target: OrcaWakeTarget, command: string, workspacePath: string, revision: number,
     ownHandle?: string,
+    ownChatSessionId?: string,
   ): Promise<void> {
     try {
       await tryFastForwardCleanWorktree(this.runner, workspacePath,
-        () => this.canSyncStandingWorktree(mailboxId, target, command, workspacePath, revision, ownHandle));
+        () => this.canSyncStandingWorktree(mailboxId, target, command, workspacePath, revision, ownHandle, ownChatSessionId));
     } catch (error) {
       this.report(error);
     }
@@ -1334,16 +1770,20 @@ class OrcaWakeDelivery {
       plan: Exclude<OrcaWakePlan, { kind: 'defer' }>;
       dedicatedTab: boolean;
       excludedHandles: ReadonlySet<string>;
+      excludedChatSessionIds: ReadonlySet<string>;
       signal?: AbortSignal;
       onDeliveryBegun: () => void;
     },
     setActiveRevision: (revision: number) => void,
   ): Promise<WakeupDriverOutcome> {
     const command = target.orcaCommand ?? this.command;
+    const isChat = target.driver === 'orca-terminal' && effectiveOrcaSurface(target) === 'chat';
     let activeRevision = target.bindingRevision ?? 0;
     let rebound = false;
     let checkedTerminal = false;
     let terminalHandle = target.terminalHandle;
+    let orcaSessionId = isChat ? normalizeOrcaSessionId(target.orcaSessionId ?? target.configuredSessionId) : undefined;
+    let observedPaneKey = target.paneKey;
     let warning: string | undefined;
     const appendWarning = (message: string): void => {
       warning = warning === undefined ? message : `${warning}; ${message}`;
@@ -1387,62 +1827,182 @@ class OrcaWakeDelivery {
         throw new Error(`Orca session rotation requires a workspacePath: ${mailboxId}`);
       }
       const workspacePath = target.workspacePath;
-      // A previous rotation's close may still be unconfirmed. Retry it before this launch, because
-      // the launch patch would overwrite the persisted retired handle; until it closes, the next
-      // rotation is deferred so a slot never loses track of a live retired terminal.
-      if (needsRotation && target.retiredTerminalHandle) {
-        const prior = await this.retireReplacedTerminal(mailboxId, target, terminalHandle, command, activeRevision);
-        if (prior.parked) return { kind: 'noop', reason: prior.parked.message };
-        if (this.store.getWakeTarget(mailboxId)?.bindingRevision !== prior.revision) {
-          return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+      if (isChat) {
+        if (canSyncWorktree(workspacePath)) {
+          worktreeSynced = true;
+          await this.syncStandingWorktree(mailboxId, target, command, workspacePath, activeRevision, undefined, orcaSessionId);
         }
-        if (prior.target) target = prior.target;
-        activeRevision = prior.revision;
+        if (options.plan.kind === 'recover-absent' && !this.idleCheck && orcaSessionId) {
+          const liveChats = await listOrcaWorkspaceChats(this.runner, command, workspacePath, workspacePath, options.signal, false, target.worktreeId);
+          if (liveChats.some(chat => chat.orcaSessionId === orcaSessionId)) {
+            return this.defer(mailboxId, target, 'Bound Orca chat session reappeared before replacement launch');
+          }
+        }
+        const spawned = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
+          surface: 'chat',
+          command,
+          workspacePath,
+          worktreeId: target.worktreeId,
+          agent: target.agent,
+          expectedRevision: activeRevision,
+          signal: options.signal,
+          now: this.now(),
+          resetCompletedWaves: needsRotation,
+        });
+        if (!spawned.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+        orcaSessionId = spawned.orcaSessionId;
+        observedPaneKey = spawned.paneKey;
+        target = spawned.target;
+        activeRevision = target.bindingRevision ?? 0;
         setActiveRevision(activeRevision);
-        if (target.retiredTerminalHandle) {
-          return this.defer(mailboxId, target, prior.warning ?? 'Retired terminal close pending before next rotation');
+        rotated = needsRotation;
+        retirementAttempted = true;
+        if (!this.idleCheck && orcaSessionId) {
+          const ready = await probeOrcaChatIdle(this.runner, command, orcaSessionId, workspacePath, options.signal, {
+            allowEmptyFreshLaunch: true,
+          });
+          if (!ready.idle) {
+            const deferred = this.defer(
+              mailboxId,
+              target,
+              ready.reason ?? (needsRotation
+                ? 'Chat session rotated; waiting for chat readiness before wakeup'
+                : 'Chat session launched; waiting for chat readiness before wakeup'),
+            );
+            return needsRotation ? { ...deferred, rotated: true } : deferred;
+          }
+          if (ready.paneKey) observedPaneKey = ready.paneKey;
         }
+        checkedTerminal = true;
+      } else {
+        // A previous rotation's close may still be unconfirmed. Retry it before this launch, because
+        // the launch patch would overwrite the persisted retired handle; until it closes, the next
+        // rotation is deferred so a slot never loses track of a live retired terminal.
+        if (needsRotation && target.retiredTerminalHandle) {
+          const prior = await this.retireReplacedTerminal(mailboxId, target, terminalHandle, command, activeRevision);
+          if (prior.parked) return { kind: 'noop', reason: prior.parked.message };
+          if (this.store.getWakeTarget(mailboxId)?.bindingRevision !== prior.revision) {
+            return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+          }
+          if (prior.target) target = prior.target;
+          activeRevision = prior.revision;
+          setActiveRevision(activeRevision);
+          if (target.retiredTerminalHandle) {
+            return this.defer(mailboxId, target, prior.warning ?? 'Retired terminal close pending before next rotation');
+          }
+        }
+        if (canSyncWorktree(workspacePath)) {
+          worktreeSynced = true;
+          await this.syncStandingWorktree(mailboxId, target, command, workspacePath, activeRevision, target.terminalHandle);
+        }
+        if (options.plan.kind === 'recover-absent' && await this.boundTerminalReappeared(target, command, workspacePath)) {
+          return this.defer(mailboxId, target, 'Bound Orca terminal reappeared before replacement launch');
+        }
+        const spawned = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
+          command,
+          workspacePath,
+          worktreeId: target.worktreeId,
+          agent: target.agent,
+          interactiveCommand: target.interactiveCommand, resumeCommand: target.resumeCommand, sessionId: target.sessionId, expectedRevision: activeRevision,
+          signal: options.signal,
+          now: this.now(),
+          resetCompletedWaves: needsRotation,
+        });
+        if (!spawned.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+        terminalHandle = spawned.handle;
+        target = spawned.target;
+        activeRevision = target.bindingRevision ?? 0;
+        setActiveRevision(activeRevision);
+        rotated = needsRotation;
+        // One slot keeps at most one live terminal: the replacement is committed, so the retired
+        // tab is closed before the pointer is written. A deterministic refusal parks the target.
+        const retirement = await attemptRetirement();
+        if (retirement.parked) return { kind: 'noop', reason: retirement.parked.message };
+        const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
+        if (!idle.idle) {
+          const deferred = this.defer(
+            mailboxId,
+            target,
+            idle.reason ?? (needsRotation
+              ? 'Session rotated; waiting for tui-idle before wakeup'
+              : 'Terminal spawned; waiting for tui-idle before wakeup'),
+          );
+          return needsRotation ? { ...deferred, rotated: true } : deferred;
+        }
+        checkedTerminal = true;
       }
-      if (canSyncWorktree(workspacePath)) {
-        worktreeSynced = true;
-        await this.syncStandingWorktree(mailboxId, target, command, workspacePath, activeRevision, target.terminalHandle);
-      }
-      if (options.plan.kind === 'recover-absent' && await this.boundTerminalReappeared(target, command, workspacePath)) {
-        return this.defer(mailboxId, target, 'Bound Orca terminal reappeared before replacement launch');
-      }
-      const spawned = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
-        command,
-        workspacePath,
+    } else if (isChat && ((!orcaSessionId && !target.paneKey) || !this.idleCheck) && target.workspacePath) {
+      const chatPlan = await planOrcaWorkspaceChat(this.runner, command, target.workspacePath, options.signal, {
         worktreeId: target.worktreeId,
         agent: target.agent,
-        interactiveCommand: target.interactiveCommand, resumeCommand: target.resumeCommand, sessionId: target.sessionId, expectedRevision: activeRevision,
-        signal: options.signal,
-        now: this.now(),
-        resetCompletedWaves: needsRotation,
+        preferredSessionId: normalizeOrcaSessionId(target.orcaSessionId),
+        configuredSessionId: normalizeOrcaSessionId(target.configuredSessionId),
+        dedicatedTab: options.dedicatedTab,
+        excludedSessionIds: options.excludedChatSessionIds,
       });
-      if (!spawned.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
-      terminalHandle = spawned.handle;
-      target = spawned.target;
-      activeRevision = target.bindingRevision ?? 0;
-      setActiveRevision(activeRevision);
-      rotated = needsRotation;
-      // One slot keeps at most one live terminal: the replacement is committed, so the retired
-      // tab is closed before the pointer is written. A deterministic refusal parks the target.
-      const retirement = await attemptRetirement();
-      if (retirement.parked) return { kind: 'noop', reason: retirement.parked.message };
-      const idle = await this.waitFreshTabIdle(target, terminalHandle, command, options.excludedHandles, options.signal);
-      if (!idle.idle) {
-        const deferred = this.defer(
-          mailboxId,
-          target,
-          idle.reason ?? (needsRotation
-            ? 'Session rotated; waiting for tui-idle before wakeup'
-            : 'Terminal spawned; waiting for tui-idle before wakeup'),
-        );
-        return needsRotation ? { ...deferred, rotated: true } : deferred;
+      if (chatPlan.kind === 'absent-pinned' || chatPlan.kind === 'busy') {
+        return this.defer(mailboxId, target, chatPlan.reason);
       }
-      checkedTerminal = true;
+      if (chatPlan.kind === 'existing') {
+        const liveClaims = claimedOrcaTerminals(this.store, mailboxId, target);
+        if (
+          liveClaims.chatSessionIds.has(chatPlan.orcaSessionId) ||
+          (!options.dedicatedTab && chatPlan.orcaSessionId !== normalizeOrcaSessionId(target.orcaSessionId) && this.needsDedicatedTab(mailboxId, target))
+        ) {
+          return this.defer(mailboxId, target, 'Orca chat session ownership changed during selection');
+        }
+        orcaSessionId = chatPlan.orcaSessionId;
+        observedPaneKey = chatPlan.paneKey ?? target.paneKey;
+        rebound = orcaSessionId !== normalizeOrcaSessionId(target.orcaSessionId) ||
+          (observedPaneKey !== undefined && observedPaneKey !== target.paneKey);
+      } else {
+        if (target.orcaSessionId) {
+          const idle = await checkOrcaChatWorkspaceIdle(this.runner, command, target.workspacePath, options.signal, {
+            worktreeId: target.worktreeId,
+            targetSessionId: null,
+            retiringSessionId: target.orcaSessionId,
+            retiringPaneKey: target.paneKey,
+            agent: target.agent,
+            excludedSessionIds: options.excludedChatSessionIds,
+            excludedHandles: options.excludedHandles,
+            verifyAbsentForRecovery: true,
+          });
+          if (!idle.idle) return this.defer(mailboxId, target, idle.reason ?? 'Workspace is busy');
+        }
+        if (canSyncWorktree(target.workspacePath)) {
+          worktreeSynced = true;
+          await this.syncStandingWorktree(mailboxId, target, command, target.workspacePath, activeRevision, undefined, orcaSessionId);
+        }
+        const launched = await launchFencedOrcaWorkspaceTerminal(this.store, this.runner, mailboxId, {
+          surface: 'chat',
+          command,
+          workspacePath: target.workspacePath,
+          worktreeId: target.worktreeId,
+          agent: target.agent,
+          expectedRevision: activeRevision,
+          signal: options.signal,
+          now: this.now(),
+        });
+        if (!launched.committed) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+        orcaSessionId = launched.orcaSessionId;
+        observedPaneKey = launched.paneKey;
+        target = launched.target;
+        activeRevision = target.bindingRevision ?? 0;
+        setActiveRevision(activeRevision);
+        retirementAttempted = true;
+        if (!this.idleCheck && orcaSessionId) {
+          const ready = await probeOrcaChatIdle(this.runner, command, orcaSessionId, target.workspacePath, options.signal, {
+            allowEmptyFreshLaunch: true,
+          });
+          if (!ready.idle) {
+            return this.defer(mailboxId, target, ready.reason ?? 'Chat session launched; waiting for chat readiness before wakeup');
+          }
+          if (ready.paneKey) observedPaneKey = ready.paneKey;
+        }
+        checkedTerminal = true;
+      }
     } else if (
+      !isChat &&
       ((!terminalHandle && !target.paneKey) || !this.idleCheck) &&
       target.workspacePath &&
       target.driver === 'orca-terminal'
@@ -1536,25 +2096,57 @@ class OrcaWakeDelivery {
     }
     if (!preview.deliveryId && canSyncWorktree(target.workspacePath)) {
       worktreeSynced = true;
-      await this.syncStandingWorktree(mailboxId, target, command, target.workspacePath, activeRevision, terminalHandle);
+      await this.syncStandingWorktree(mailboxId, target, command, target.workspacePath, activeRevision, terminalHandle, orcaSessionId);
     }
 
     if (target.driver === 'orca-run' && !target.runId) throw new Error('orca-run wake target requires runId');
-    if (target.driver === 'orca-terminal' && !terminalHandle)
+    if (isChat && !orcaSessionId) {
+      throw new Error('orca-terminal chat wake target requires orcaSessionId or workspacePath');
+    }
+    if (target.driver === 'orca-terminal' && !isChat && !terminalHandle) {
       throw new Error('orca-terminal wake target requires terminalHandle or workspacePath');
-    if (target.driver === 'orca-terminal' && terminalHandle && !this.idleCheck && !checkedTerminal) {
+    }
+    if (isChat && orcaSessionId && !this.idleCheck && !checkedTerminal) {
+      const liveClaims = claimedOrcaTerminals(this.store, mailboxId, target);
+      const idle = target.workspacePath
+        ? await checkOrcaChatWorkspaceIdle(this.runner, command, target.workspacePath, options.signal, {
+            worktreeId: target.worktreeId,
+            targetSessionId: orcaSessionId,
+            targetPaneKey: observedPaneKey,
+            pinnedConfiguredSession: Boolean(normalizeOrcaSessionId(target.configuredSessionId)),
+            agent: target.agent,
+            excludedSessionIds: liveClaims.chatSessionIds,
+            excludedHandles: liveClaims.handles,
+          })
+        : await probeOrcaChatIdle(this.runner, command, orcaSessionId, undefined, options.signal);
+      if (!idle.idle) return this.defer(mailboxId, target, idle.reason ?? 'Chat session is busy');
+      if (idle.paneKey && idle.paneKey !== observedPaneKey) {
+        observedPaneKey = idle.paneKey;
+        rebound = true;
+      }
+    }
+    if (!isChat && target.driver === 'orca-terminal' && terminalHandle && !this.idleCheck && !checkedTerminal) {
       const idle = await checkOrcaPointerIdle(this.runner, command, target, terminalHandle, {
         excludedHandles: claimedOrcaTerminals(this.store, mailboxId, target).handles,
         signal: options.signal, readScreen: this.readScreen,
       });
       if (!idle.idle) return this.defer(mailboxId, target, idle.reason ?? 'Terminal is busy');
     }
-    if (target.driver === 'orca-terminal' && terminalHandle && claimedOrcaTerminals(this.store, mailboxId, target).handles.has(terminalHandle)) {
+    if (isChat && orcaSessionId && claimedOrcaTerminals(this.store, mailboxId, target).chatSessionIds.has(orcaSessionId)) {
+      return this.defer(mailboxId, target, 'Orca chat session ownership changed before delivery');
+    }
+    if (!isChat && target.driver === 'orca-terminal' && terminalHandle && claimedOrcaTerminals(this.store, mailboxId, target).handles.has(terminalHandle)) {
       return this.defer(mailboxId, target, 'Orca terminal ownership changed before delivery');
     }
     if (rebound) {
-      // Publish the recovered handle before sending so a sibling cannot select it during the send.
-      const updated = this.store.updateWakeDriverConfigIfCurrent(mailboxId, activeRevision, { terminalHandle, paneKey: target.paneKey });
+      // Publish the recovered handle/session before sending so a sibling cannot select it during the send.
+      const updated = this.store.updateWakeDriverConfigIfCurrent(
+        mailboxId,
+        activeRevision,
+        isChat
+          ? { surface: 'chat', orcaSessionId, ...(observedPaneKey ? { paneKey: observedPaneKey } : {}) }
+          : { terminalHandle, paneKey: target.paneKey },
+      );
       if (updated.superseded) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
       activeRevision = updated.target.bindingRevision ?? 0;
       setActiveRevision(activeRevision);
@@ -1562,10 +2154,11 @@ class OrcaWakeDelivery {
     // The pointer is the only external effect left; fence it so a crash or an unconfirmed send
     // stays parked instead of being replayed by the next tick or restart.
     const deliveredSequence = maxPreviewSequence(preview);
-    const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle);
+    const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle, orcaSessionId);
     const fenced = this.store.beginWakeDelivery(mailboxId, activeRevision, { deliveredSequence, pinnedSession });
     if (!fenced) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
     options.onDeliveryBegun();
+    let sentRequestId: string | undefined;
     if (target.driver === 'orca-run') {
       const output = await orcaMutationRunner(this.runner)({
         command,
@@ -1588,6 +2181,13 @@ class OrcaWakeDelivery {
       if (JSON.parse(output.stdout).ok === false) {
         throw new Error('Orca wakeup delivery failed');
       }
+    } else if (isChat) {
+      const sent = await sendOrcaChatMessage(this.runner, command, orcaSessionId!, pointer, {
+        cwd: target.workspacePath,
+        worktreeId: target.worktreeId,
+        signal: options.signal,
+      });
+      sentRequestId = sent.requestId;
     } else {
       await sendOrcaTerminalText(this.runner, command, terminalHandle!, pointer, {
         cwd: target.workspacePath,
@@ -1598,10 +2198,16 @@ class OrcaWakeDelivery {
 
     await updateWorkspaceComment();
 
+    const completionDriverPatch: Partial<OrcaTerminalDriverConfig> = isChat
+      ? {
+          ...(sentRequestId ? { lastSendRequestId: sentRequestId } : {}),
+          ...(observedPaneKey && observedPaneKey !== target.paneKey ? { paneKey: observedPaneKey } : {}),
+        }
+      : {};
     const completed = this.store.completeWakeDelivery(
       mailboxId,
       deliveredSequence,
-      {},
+      Object.keys(completionDriverPatch).length > 0 ? { driverConfig: completionDriverPatch } : {},
       pinnedSession,
       activeRevision,
     );
@@ -1632,6 +2238,7 @@ export function createOrcaTerminalWakeupDriver(options: OrcaWakeupDriverOptions 
         baseTarget.driver !== 'orca-terminal' ||
         !base.workspacePath?.trim() ||
         base.configuredTerminalHandle?.trim() ||
+        base.configuredSessionId?.trim() ||
         base.runId?.trim()
       ) {
         return undefined;
@@ -1650,6 +2257,7 @@ export function createOrcaTerminalWakeupDriver(options: OrcaWakeupDriverOptions 
         driverConfig: serializeOrcaDriverConfig({
           orcaCommand: base.orcaCommand,
           agent: base.agent,
+          surface: base.surface,
           workspacePath: base.workspacePath,
           worktreeId: normalizeOrcaWorktreeId(base.worktreeId),
           repoRoot: base.repoRoot,
@@ -1661,6 +2269,50 @@ export function createOrcaTerminalWakeupDriver(options: OrcaWakeupDriverOptions 
     },
     sessionMailboxIdFor: orcaSessionMailboxIdFor,
     async resolveSessionTarget(mailboxId) {
+      if (mailboxId.startsWith('chat:') && mailboxId.length > 5) {
+        const orcaSessionId = normalizeOrcaSessionId(mailboxId.slice(5));
+        if (!orcaSessionId) return undefined;
+        let workspacePath: string | undefined;
+        let worktreeId: string | undefined;
+        let paneKey: string | undefined;
+        let agent: SupportedOrcaAgent | undefined;
+        try {
+          const shown = await readOrcaAgentShow(
+            options.commandRunner ?? runCommand,
+            options.orcaCommand ?? 'orca',
+            orcaSessionId,
+          );
+          const place = shown?.places.find(entry => !entry.kind || entry.kind === 'chat') ?? shown?.places[0];
+          if (place?.worktreeId) {
+            worktreeId = normalizeOrcaWorktreeId(place.worktreeId);
+            workspacePath = place.workspacePath ?? workspacePathFromOrcaWorktreeId(worktreeId);
+          } else if (place?.workspacePath) {
+            workspacePath = place.workspacePath;
+          }
+          if (place?.paneKey) paneKey = place.paneKey;
+          if (place?.agent === 'antigravity' || place?.agent === 'claude' || place?.agent === 'codex') {
+            agent = place.agent;
+          } else if (place?.agent === 'claude-code') {
+            agent = 'claude';
+          }
+        } catch (error) {
+          if (isCommandNotFoundError(error)) return undefined;
+          if (error instanceof CommandNotStartedError) throw error;
+          // Optional address enrichment only: the delivery-time chat probe still fails closed.
+        }
+        return {
+          driver: 'orca-terminal',
+          driverConfig: {
+            surface: 'chat',
+            orcaSessionId,
+            orcaCommand: options.orcaCommand ?? 'orca',
+            ...(workspacePath ? { workspacePath } : {}),
+            ...(worktreeId ? { worktreeId } : {}),
+            ...(paneKey ? { paneKey } : {}),
+            ...(agent ? { agent } : {}),
+          },
+        };
+      }
       if (mailboxId.startsWith('terminal:') && mailboxId.length > 9) {
         let workspacePath: string | undefined;
         let worktreeId: string | undefined;

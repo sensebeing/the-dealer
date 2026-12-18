@@ -18,6 +18,8 @@ import {
   resolveTopicAddress,
 } from '../mailbox/index.ts';
 import type { MailboxStore, MailboxEnqueueResult, MailboxTopicBinding, WakeTargetState, WakeupRedriveService } from '../mailbox/index.ts';
+import { normalizeOrcaSessionId, parseOrcaSurface } from './chat.ts';
+import type { OrcaSurface } from './chat.ts';
 import { setOrcaWorkspaceComment, orcaAgent, pickSeaCreatureName } from './workspace.ts';
 import type { SupportedOrcaAgent } from './workspace.ts';
 import { buildOrcaWorktreeSelector, normalizeOrcaWorktreeId, orcaMutationRunner } from './inventories.ts';
@@ -56,6 +58,7 @@ export interface OrcaTopicBinding extends MailboxTopicBinding {
   defaultMode?: AgentConversationMode;
   executor?: string;
   agent?: string;
+  surface?: OrcaSurface;
   noParent?: boolean;
   projectId?: string;
   workspacePath?: string;
@@ -82,6 +85,7 @@ export interface OrcaSpawnOptions {
   mode?: AgentConversationMode;
   conversationMode?: AgentConversationMode;
   agent?: SupportedOrcaAgent;
+  surface?: OrcaSurface;
   interactive?: boolean;
   namePrefix?: string;
   orcaCommand?: string;
@@ -196,6 +200,27 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
       options.interactive === true;
     const store = options.store ?? config.store;
     const effectiveAgent = orcaAgent(payload.agent ?? binding?.agent ?? config.agent ?? options.agent);
+    let effectiveSurface: OrcaSurface;
+    try {
+      effectiveSurface = parseOrcaSurface(binding?.surface ?? config.surface ?? options.surface) ?? 'terminal';
+    } catch (error) {
+      throw beforeExternalEffect(error instanceof Error ? error : new Error(String(error)));
+    }
+    if (effectiveSurface === 'chat') {
+      if (!interactive) {
+        throw beforeExternalEffect(new Error('Orca chat surface requires interactive orca-spawn'));
+      }
+      if (
+        binding?.interactiveCommand?.trim() ||
+        config.interactiveCommand?.trim() ||
+        options.interactiveCommand?.trim() ||
+        binding?.resumeCommand?.trim() ||
+        config.resumeCommand?.trim() ||
+        options.resumeCommand?.trim()
+      ) {
+        throw beforeExternalEffect(new Error('Orca chat surface does not support custom terminal commands'));
+      }
+    }
     const wakeup = options.wakeup ?? config.wakeup;
     const configuredCwd =
       binding?.workspacePath ??
@@ -322,12 +347,17 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
         ) {
           trustAntigravityWorkspace(path, settingsFile);
         }
-        const interactiveCommand =
-          binding?.interactiveCommand?.trim() ||
-          config.interactiveCommand?.trim() ||
-          options.interactiveCommand?.trim() ||
-          defaultAgentLaunchCommand(effectiveAgent);
-        const resumeCommand = binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand;
+        const interactiveCommand = effectiveSurface === 'chat'
+          ? undefined
+          : (
+              binding?.interactiveCommand?.trim() ||
+              config.interactiveCommand?.trim() ||
+              options.interactiveCommand?.trim() ||
+              defaultAgentLaunchCommand(effectiveAgent)
+            );
+        const resumeCommand = effectiveSurface === 'chat'
+          ? undefined
+          : (binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand);
         const workspaceComment =
           typeof payload.workspaceComment === 'string' && payload.workspaceComment.trim()
             ? payload.workspaceComment
@@ -345,7 +375,7 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
               coalesceMs: 0,
               driverConfig: {
                 agent: effectiveAgent,
-                interactiveCommand, resumeCommand,
+                ...(effectiveSurface === 'chat' ? { surface: 'chat' } : { interactiveCommand, resumeCommand }),
                 orcaCommand: command,
                 workspacePath: path,
                 ...(worktreeId ? { worktreeId } : {}),
@@ -375,6 +405,7 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
           let terminal;
           try {
             const launched = await launchFencedOrcaWorkspaceTerminal(store, runner, mailboxId, {
+              surface: effectiveSurface,
               command,
               workspacePath: path,
               worktreeId,
@@ -534,6 +565,7 @@ export function createOrcaSpawnExecutorPlugin(options: OrcaSpawnOptions = {}): E
 
 export interface OrcaWaveOptions {
   agent?: SupportedOrcaAgent;
+  surface?: OrcaSurface;
   interactiveCommand?: string;
   resumeCommand?: string;
   resolveTopicBinding?: (kind: string, streamKey?: string) => OrcaTopicBinding | undefined;
@@ -709,6 +741,23 @@ async function prepareOrcaWaveBatch(
       optionalString(envelopes.at(-1)?.payload?.workspaceComment) ?? optionalString(binding?.workspaceComment);
     const explicitAgent = binding?.agent ?? config.agent ?? options.agent ?? (hasReceiverTarget ? undefined : payload.agent);
     const configuredAgent = explicitAgent !== undefined ? orcaAgent(explicitAgent) : undefined;
+    const configuredSurface = parseOrcaSurface(binding?.surface ?? config.surface ?? options.surface);
+    const configuredInteractiveCommand = binding?.interactiveCommand ?? config.interactiveCommand ?? options.interactiveCommand;
+    const configuredResumeCommand = binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand;
+    if (configuredSurface === 'chat') {
+      if (normalizedTerminalHandle) {
+        throw beforeExternalEffect(new Error('Orca chat surface cannot be combined with terminalHandle'));
+      }
+      if (runId) {
+        throw beforeExternalEffect(new Error('Orca chat surface cannot be combined with runId'));
+      }
+      if (configuredInteractiveCommand?.trim() || configuredResumeCommand?.trim()) {
+        throw beforeExternalEffect(new Error('Orca chat surface does not support custom terminal commands'));
+      }
+      if (configuredSessionId !== undefined && !normalizeOrcaSessionId(configuredSessionId)) {
+        throw beforeExternalEffect(new Error('Invalid Orca chat sessionId'));
+      }
+    }
     const autoCreateWorkspace = resolveOrcaManagedAutoCreateWorkspace({
       explicitAutoCreate: binding?.autoCreateWorkspace,
       managesWorkspace: Boolean(receiverCwd),
@@ -726,9 +775,10 @@ async function prepareOrcaWaveBatch(
       rotateAfterWaves,
       customWorkspaceComment,
       configuredAgent,
+      configuredSurface,
       configuredSessionId,
-      configuredInteractiveCommand: binding?.interactiveCommand ?? config.interactiveCommand ?? options.interactiveCommand,
-      configuredResumeCommand: binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand,
+      configuredInteractiveCommand,
+      configuredResumeCommand,
       hasTopicBinding: binding !== undefined,
       wakeupPrefix: binding?.wakeupPrefix,
       repoRoot: binding?.repoRoot,
@@ -751,6 +801,7 @@ async function prepareOrcaWaveBatch(
       worktreeId: preparedConfig.worktreeId,
       configuredTerminalHandle: preparedConfig.terminalHandle,
       configuredAgent: preparedConfig.configuredAgent,
+      configuredSurface: preparedConfig.configuredSurface,
       configuredSessionId: preparedConfig.configuredSessionId,
       configuredInteractiveCommand: preparedConfig.configuredInteractiveCommand,
       configuredResumeCommand: preparedConfig.configuredResumeCommand,
@@ -797,7 +848,7 @@ async function prepareOrcaWaveBatch(
       const mailboxId = resolveMailboxId(envelope, binding, threadLocal, 'wave', localThread.hasLocalThread);
       const boundMailboxId = binding ? resolveBoundMailboxId(bindingKind, binding, 'wave') : undefined;
       // A session or thread retains its wake target instead of inheriting topic configuration.
-      const isSession = mailboxId.startsWith('worktree:') || mailboxId.startsWith('terminal:') || mailboxId.startsWith('task:');
+      const isSession = mailboxId.startsWith('worktree:') || mailboxId.startsWith('terminal:') || mailboxId.startsWith('chat:') || mailboxId.startsWith('task:');
       const topic = (binding ? mailboxId === boundMailboxId : !isSession) ? route : undefined;
       // Validate every topic route's effective configuration eagerly before any group commits.
       const preparedConfig = topic ? prepareTopicWakeConfig(route.envelopes, topic) : undefined;

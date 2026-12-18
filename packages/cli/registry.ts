@@ -35,6 +35,7 @@ export interface ExecutorDescriptor {
   interactiveAgent?: boolean;
   acceptsInboxOnly?: boolean;
   acceptsMaxConcurrency?: boolean;
+  acceptsSurface?: boolean;
   validateBinding?(binding: TopicBindingConfig, kind: string, executorConfig?: Record<string, unknown>): void;
   toMailboxBinding?(binding: TopicBindingConfig, executorConfig?: ExecutorConfig, payload?: Record<string, unknown>): MailboxTopicBinding;
   syncTopicWakeTarget?(ctx: { kind: string; mailboxId: string; binding: TopicBindingConfig; projectRoot?: string; executorConfig?: Record<string, unknown>; store: MailboxStore; wave: RuntimeConfig['wave']; addressing: MailboxTopicBinding }): void;
@@ -113,7 +114,7 @@ function agentOptions(deps: BuiltinExecutorDeps) {
 export function createDefaultHostPluginRegistry(): HostPluginRegistry {
   const registry = new HostPluginRegistry();
   for (const [name, factory] of Object.entries({ 'orca': createOrcaExecutorPlugin, 'orca-spawn': createOrcaSpawnExecutorPlugin, 'orca-wave': createOrcaWaveExecutorPlugin })) {
-    registry.registerExecutor({ name, interactiveAgent: true,
+    registry.registerExecutor({ name, interactiveAgent: true, acceptsSurface: true,
       ...(name === 'orca' || name === 'orca-wave' ? { acceptsMaxConcurrency: true } : {}),
       validateBinding: validateOrcaBinding,
       toMailboxBinding: (binding, config, payload) => orcaMailboxBinding(binding, explicitMode(binding, config, payload)),

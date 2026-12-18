@@ -1,9 +1,14 @@
 import type { OrcaTopicBinding } from './executors.ts';
+import { normalizeOrcaSessionId, parseOrcaSurface } from './chat.ts';
 import { orcaAgent } from './workspace.ts';
-import { hasPinnedOrcaTarget, pinOrcaTerminalSessionMailbox, resolveConfiguredOrcaWakeTargetPatch, resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from './wakeup.ts';
+import { effectiveOrcaSurface, hasPinnedOrcaTarget, pinOrcaTerminalSessionMailbox, readOrcaDriverConfig, resolveConfiguredOrcaWakeTargetPatch, resolveOrcaManagedAutoCreateWorkspace, resolveOrcaWaveRotateAfterWaves } from './wakeup.ts';
 import { baseStreamKeyOf, resolveTopicAddress } from '../mailbox/index.ts';
 import type { MailboxStore, MailboxTopicBinding, WakeTargetState } from '../mailbox/index.ts';
 import { normalizeConversationModeInput } from '../core-types/index.ts';
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
 
 export function validateOrcaBinding(
   binding: OrcaTopicBinding,
@@ -11,6 +16,29 @@ export function validateOrcaBinding(
   executorConfig?: Record<string, unknown>,
 ): void {
   if (binding.agent !== undefined) orcaAgent(binding.agent);
+  const bindingSurface = parseOrcaSurface(binding.surface);
+  const configSurface = parseOrcaSurface(executorConfig?.surface);
+  const effectiveSurface = bindingSurface ?? configSurface ?? 'terminal';
+  if (effectiveSurface === 'chat') {
+    if (hasNonEmptyString(binding.terminalHandle ?? executorConfig?.terminalHandle)) {
+      throw new Error('Orca chat surface cannot be combined with terminalHandle');
+    }
+    if (hasNonEmptyString(binding.runId ?? executorConfig?.runId)) {
+      throw new Error('Orca chat surface cannot be combined with runId');
+    }
+    if (
+      hasNonEmptyString(binding.interactiveCommand ?? executorConfig?.interactiveCommand) ||
+      hasNonEmptyString(binding.resumeCommand ?? executorConfig?.resumeCommand)
+    ) {
+      throw new Error('Orca chat surface does not support custom terminal commands');
+    }
+    if (binding.executor === 'orca-spawn' && executorConfig?.interactive === false) {
+      throw new Error('Orca chat surface requires interactive orca-spawn');
+    }
+    if (binding.sessionId !== undefined && !normalizeOrcaSessionId(binding.sessionId)) {
+      throw new Error('Invalid Orca chat sessionId');
+    }
+  }
   if (binding.maxConcurrency !== undefined && binding.maxConcurrency > 1) {
     const explicitMode = normalizeConversationModeInput(binding) ?? normalizeConversationModeInput(executorConfig);
     const mode = orcaMailboxBinding(binding, explicitMode).mode;
@@ -71,6 +99,7 @@ export function syncOrcaTopicWakeTarget(ctx: {
   const identityPatch = resolveConfiguredOrcaWakeTargetPatch(current, {
     mailboxId, runId, workspacePath, worktreeId, configuredTerminalHandle: terminalHandle,
     configuredAgent: binding.agent ? orcaAgent(binding.agent) : undefined,
+    configuredSurface: binding.surface,
     configuredSessionId: binding.sessionId, configuredInteractiveCommand: interactiveCommand,
     configuredResumeCommand: binding.resumeCommand, hasTopicBinding: true, authoritativeConfig: true,
   });
@@ -87,7 +116,14 @@ export function syncOrcaTopicWakeTarget(ctx: {
 }
 
 export function pinDeliveredOrcaMailbox(store: MailboxStore, mailboxId: string, target: WakeTargetState): string {
-  const handle = target.driverConfig?.terminalHandle;
-  return !target.pendingWake && typeof handle === 'string'
-    ? pinOrcaTerminalSessionMailbox(store, mailboxId, handle) : mailboxId;
+  if (target.pendingWake || target.driver !== 'orca-terminal') return mailboxId;
+  const cfg = readOrcaDriverConfig(target);
+  if (effectiveOrcaSurface(cfg) === 'chat') {
+    return typeof cfg.orcaSessionId === 'string' && cfg.orcaSessionId.trim()
+      ? pinOrcaTerminalSessionMailbox(store, mailboxId, undefined, { orcaSessionId: cfg.orcaSessionId })
+      : mailboxId;
+  }
+  return typeof cfg.terminalHandle === 'string' && cfg.terminalHandle.trim()
+    ? pinOrcaTerminalSessionMailbox(store, mailboxId, cfg.terminalHandle)
+    : mailboxId;
 }

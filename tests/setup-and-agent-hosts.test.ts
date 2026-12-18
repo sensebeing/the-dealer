@@ -5666,3 +5666,80 @@ test('Codex active-writer fallback rotates cleanly in same app-server session an
     assert.equal(target.pendingWake, true);
   }
 });
+
+test('setup binding-preset and apply-preset support --surface chat|terminal for Orca and reject non-Orca or inbox-only hosts', async t => {
+  const root = directory(t);
+  const stateDir = join(root, 'state');
+  const workspacePath = join(root, 'dealer-inbox');
+  mkdirSync(workspacePath, { recursive: true });
+
+  const previewFixed = await cli(
+    ['setup', 'binding-preset', '--host', 'orca', '--mode', 'fixed', '--surface', 'chat', '--agent', 'antigravity', '--workspace-path', workspacePath],
+    stateDir,
+  );
+  assert.equal(previewFixed.binding.executor, 'orca');
+  assert.equal(previewFixed.binding.mode, 'fixed');
+  assert.equal(previewFixed.binding.surface, 'chat');
+  assert.equal(previewFixed.binding.autoCreateWorkspace, true);
+  assert.equal(previewFixed.binding.rotateAfterWaves, undefined);
+
+  const previewWave = await cli(
+    ['setup', 'binding-preset', '--host', 'orca', '--mode', 'wave', '--surface', 'chat', '--max-concurrency', '3', '--workspace-path', workspacePath],
+    stateDir,
+  );
+  assert.equal(previewWave.binding.surface, 'chat');
+  assert.equal(previewWave.binding.rotateAfterWaves, 1);
+  assert.equal(previewWave.binding.maxConcurrency, 3);
+
+  const previewSpawn = await cli(
+    ['setup', 'binding-preset', '--host', 'orca', '--mode', 'spawn', '--surface', 'chat', '--agent', 'claude', '--workspace-path', workspacePath],
+    stateDir,
+  );
+  assert.equal(previewSpawn.binding.surface, 'chat');
+  assert.equal(previewSpawn.executorConfig.orca.surface, 'chat');
+  assert.equal(previewSpawn.executorConfig.orca.interactive, true);
+
+  const runtime = new DealerNodeRuntime({ stateDir, transport: { discoveryDir: join(root, 'discovery') } });
+  await runtime.start();
+  t.after(() => runtime.stop());
+
+  const out: string[] = [];
+  const err: string[] = [];
+  assert.equal(
+    await runDealerCli(
+      ['setup', 'apply-preset', '--host', 'orca', '--mode', 'fixed', '--surface', 'chat', '--agent', 'antigravity', '--workspace-path', workspacePath, '--json'],
+      { runtime, stdout: line => out.push(line), stderr: line => err.push(line) },
+    ),
+    0,
+    err.join('\n'),
+  );
+  const applied = JSON.parse(out.join(''));
+  assert.equal(applied.binding.surface, 'chat');
+  assert.equal(runtime.config.topicBindings?.['*']?.surface, 'chat');
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox')?.driverConfig?.surface, 'chat');
+
+  // Switch back to --surface terminal cleanly resets target surface.
+  out.length = 0;
+  err.length = 0;
+  assert.equal(
+    await runDealerCli(
+      ['setup', 'apply-preset', '--host', 'orca', '--mode', 'fixed', '--surface', 'terminal', '--agent', 'antigravity', '--workspace-path', workspacePath, '--json'],
+      { runtime, stdout: line => out.push(line), stderr: line => err.push(line) },
+    ),
+    0,
+    err.join('\n'),
+  );
+  assert.equal(runtime.config.topicBindings?.['*']?.surface, 'terminal');
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox')?.driverConfig?.surface, undefined);
+
+  // Reject --surface on non-Orca host, inbox-only mode, or invalid value.
+  for (const badArgs of [
+    ['setup', 'binding-preset', '--host', 'codex-cli', '--mode', 'fixed', '--surface', 'chat', '--json'],
+    ['setup', 'binding-preset', '--host', 'orca', '--mode', 'inbox-only', '--surface', 'chat', '--json'],
+    ['setup', 'binding-preset', '--host', 'orca', '--mode', 'fixed', '--surface', 'browser', '--json'],
+  ]) {
+    const badErr: string[] = [];
+    const code = await runDealerCli(badArgs, { stateDir, stdout: () => {}, stderr: line => badErr.push(line) });
+    assert.equal(code, 1, `Expected failure for ${badArgs.join(' ')}`);
+  }
+});

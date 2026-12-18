@@ -1,4 +1,12 @@
-import { normalizeOrcaWorktreeId, reconcileCallerOrcaWakeTarget, sameOrcaWorktreeId } from '../plugins-orca/index.ts';
+import {
+  extractOrcaSessionIdFromPaneKey,
+  normalizeOrcaSessionId,
+  normalizeOrcaWorktreeId,
+  orcaChatMailboxId,
+  parseOrcaSurface,
+  reconcileCallerOrcaWakeTarget,
+  sameOrcaWorktreeId,
+} from '../plugins-orca/index.ts';
 import type { CallerOrcaIdentity } from '../plugins-orca/index.ts';
 import { pinOrcaTerminalSessionMailbox } from '../plugins-orca/index.ts';
 import { randomBytes } from 'node:crypto';
@@ -46,7 +54,7 @@ export * from './service.ts';
 
 const booleanFlags = ['json', 'quiet', 'force', 'hold', 'auto-route', 'trust-sender', 'all', 'include-acked', 'help', 'peek', 'wait', 'notify-lark', 'set-default', 'unreachable', 'default-for-member'] as const;
 const stringFlags = [
-  'host', 'mode', 'workspace-path', 'agent', 'agent-profile', 'target-bot', 'session-id', 'max-concurrency', 'peer-member',
+  'host', 'mode', 'surface', 'workspace-path', 'agent', 'agent-profile', 'target-bot', 'session-id', 'max-concurrency', 'peer-member',
   'thread', 'idempotency-key',
   'state',
   'limit',
@@ -97,7 +105,7 @@ const stringFlags = [
   'reply-to',
   'reply-mailbox',
   'target-mailbox',
-  'terminal-handle', 'caller-agent', 'caller-session-id', 'pane-key',
+  'terminal-handle', 'orca-session-id', 'caller-agent', 'caller-session-id', 'pane-key',
   'worktree-id',
   'subject',
   'bootstrap-peers',
@@ -1074,19 +1082,24 @@ type CallerOrcaBinding = CallerOrcaIdentity;
 function resolveCallerOrcaBinding(v: Record<string, any>): CallerOrcaBinding | undefined {
   const terminalHandle = typeof v['terminal-handle'] === 'string' && v['terminal-handle'].trim()
     ? v['terminal-handle'].trim() : undefined;
+  const paneKey = v['pane-key']?.trim() || undefined;
+  const orcaSessionId =
+    normalizeOrcaSessionId(typeof v['orca-session-id'] === 'string' ? v['orca-session-id'] : undefined) ??
+    extractOrcaSessionIdFromPaneKey(paneKey);
   const worktreeId = normalizeOrcaWorktreeId(typeof v['worktree-id'] === 'string' ? v['worktree-id'] : undefined);
   const explicitPath = typeof v['workspace-path'] === 'string' && v['workspace-path'].trim()
     ? resolve(v['workspace-path'].trim()) : undefined;
   const suffixPath = worktreeId?.includes('::') ? worktreeId.slice(worktreeId.indexOf('::') + 2) : undefined;
   const workspacePath = explicitPath ?? (suffixPath ? resolve(suffixPath) : undefined);
-  if (!terminalHandle && !worktreeId && !workspacePath) return undefined;
+  if (!terminalHandle && !orcaSessionId && !worktreeId && !workspacePath) return undefined;
   const mailboxId = workspacePath ? `worktree:${basename(workspacePath)}`
-    : worktreeId ? `worktree:${basename(worktreeId)}` : `terminal:${terminalHandle}`;
+    : worktreeId ? `worktree:${basename(worktreeId)}`
+      : terminalHandle ? `terminal:${terminalHandle}` : orcaChatMailboxId(orcaSessionId!);
   const agent = v['caller-agent'];
   if (agent !== undefined && !['antigravity', 'claude', 'codex'].includes(agent)) throw new Error('Invalid caller agent');
   return {
-    mailboxId, terminalHandle, worktreeId, workspacePath, agent,
-    paneKey: v['pane-key']?.trim() || undefined,
+    mailboxId, terminalHandle, orcaSessionId, worktreeId, workspacePath, agent,
+    paneKey,
     sessionId: v['caller-session-id']?.trim() || undefined,
   };
 }
@@ -1182,7 +1195,10 @@ async function runSessionCommand(
     store,
     callerMailboxFlag ?? (localMailbox !== 'default' ? localMailbox : caller?.mailboxId ?? 'default'),
     caller?.terminalHandle,
-    { inferredCallerMailboxId: callerMailboxFlag === undefined ? caller?.mailboxId : undefined },
+    {
+      inferredCallerMailboxId: callerMailboxFlag === undefined ? caller?.mailboxId : undefined,
+      orcaSessionId: caller?.orcaSessionId,
+    },
   );
   const ackId = typeof v.ack === 'string' && v.ack ? String(v.ack) : undefined;
   // The caller's inbound lease is burned only after the outbound send actually committed
@@ -1470,7 +1486,25 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         if (v['caller-agent'] === undefined) v['caller-agent'] = conversation[0];
         if (v['caller-session-id'] === undefined) v['caller-session-id'] = conversation[1];
       }
+      if (v['caller-agent'] === undefined && callerEnv.ORCA_ACP_DIRECT_MCP_AGENT?.trim()) {
+        const directAgent = callerEnv.ORCA_ACP_DIRECT_MCP_AGENT.trim();
+        if (directAgent === 'antigravity' || directAgent === 'claude' || directAgent === 'codex') {
+          v['caller-agent'] = directAgent;
+        } else if (directAgent === 'claude-code') {
+          v['caller-agent'] = 'claude';
+        }
+      }
       if (v['terminal-handle'] === undefined && callerEnv.ORCA_TERMINAL_HANDLE?.trim()) v['terminal-handle'] = callerEnv.ORCA_TERMINAL_HANDLE.trim();
+      const rawOrcaSession = (
+        callerEnv.ORCA_AGENT_SESSION_ID ??
+        callerEnv.ORCA_SESSION_ID ??
+        callerEnv.ORCA_CHAT_SESSION_ID
+      )?.trim();
+      const normalizedOrcaSession =
+        normalizeOrcaSessionId(rawOrcaSession) ?? extractOrcaSessionIdFromPaneKey(v['pane-key']);
+      if (v['orca-session-id'] === undefined && normalizedOrcaSession) {
+        v['orca-session-id'] = normalizedOrcaSession;
+      }
       if (v['worktree-id'] === undefined && (callerEnv.ORCA_WORKTREE_ID ?? callerEnv.ORCA_WORKSPACE_ID)?.trim()) v['worktree-id'] = (callerEnv.ORCA_WORKTREE_ID ?? callerEnv.ORCA_WORKSPACE_ID)!.trim();
     }
     let target = p[2];
@@ -1560,6 +1594,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         const presetOptions = {
           host: required(v.host, '--host') as SupportedAgentHost,
           mode: v.mode as AgentConversationMode | undefined,
+          surface: parseOrcaSurface(v.surface),
           topic: v.topic, projectId: v.project, workspacePath: v['workspace-path'],
           agent: v.agent as Parameters<typeof resolveAgentBindingPreset>[0]['agent'], agentProfile: v['agent-profile'],
           targetBot: v['target-bot'], sessionId: v['session-id'], notifyLark: v['notify-lark'],
@@ -1635,6 +1670,8 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
         ...queue,
         workspacePath: typeof driverConfig?.workspacePath === 'string' ? driverConfig.workspacePath : undefined,
         terminalHandle: typeof driverConfig?.terminalHandle === 'string' ? driverConfig.terminalHandle : undefined,
+        ...(driverConfig?.surface === 'chat' ? { surface: 'chat' } : {}),
+        ...(typeof driverConfig?.orcaSessionId === 'string' ? { orcaSessionId: driverConfig.orcaSessionId } : {}),
       }));
       stdout(JSON.stringify({ summary, queues: projected }, null, v.json ? undefined : 2));
       return 0;
@@ -1814,6 +1851,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       result = await runtime.applyAgentPreset({
         host: required(v.host, '--host') as SupportedAgentHost,
         mode: v.mode as AgentConversationMode | undefined,
+        surface: parseOrcaSurface(v.surface),
         topic: v.topic, projectId: v.project, workspacePath: v['workspace-path'],
         agent: v.agent as Parameters<typeof resolveAgentBindingPreset>[0]['agent'], agentProfile: v['agent-profile'],
         targetBot: v['target-bot'], sessionId: v['session-id'],
@@ -2056,6 +2094,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       if (callerBinding && replyMailbox) {
         replyMailbox = pinOrcaTerminalSessionMailbox(runtime.mailbox, replyMailbox, callerBinding.terminalHandle, {
           inferredCallerMailboxId: explicitReplyMailbox === undefined ? callerBinding.mailboxId : undefined,
+          orcaSessionId: callerBinding.orcaSessionId,
         });
         bindCallerWakeTarget(runtime.mailbox, replyMailbox, callerBinding);
       }
