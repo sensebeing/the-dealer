@@ -27,11 +27,11 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, mkdirSync, renameSync, rmSync, writeFileSync, existsSync, readFileSync, chmodSync } from 'node:fs';
-import { tmpdir, homedir, networkInterfaces } from 'node:os';
+import os, { tmpdir, homedir, networkInterfaces } from 'node:os';
 import type { NetworkInterfaceInfo } from 'node:os';
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
-import { P2PTransportService, defaultAdvertisedHost, isTailscaleIpv4Host } from '../packages/transport/index.ts';
+import { P2PTransportService, defaultAdvertisedHost, isTailscaleIpv4Host, localTailscaleIpv4 } from '../packages/transport/index.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1118,16 +1118,29 @@ test('offline invite uses configured port with LAN address but never invents an 
 });
 
 
-test('advertised host ranks physical private LAN addresses and excludes TUN and link-local IPv4', () => {
+test('advertised host ranks Tailscale 100.64/10 above physical private LAN and excludes TUN and link-local IPv4', () => {
   const ipv4 = (address: string, internal = false): NetworkInterfaceInfo => ({
     address, family: 'IPv4', internal, netmask: '255.255.0.0', mac: '00:00:00:00:00:00', cidr: null,
   });
   const unusable = { lo0: [ipv4('127.0.0.1', true)], utun0: [ipv4('198.18.0.1')],
     utun1: [ipv4('198.19.255.1')], en0: [ipv4('169.254.1.2')] };
   assert.equal(defaultAdvertisedHost({}, unusable), '127.0.0.1');
+  assert.equal(localTailscaleIpv4(unusable), undefined);
+  for (const tsAddress of ['100.64.0.2', '100.100.50.1', '100.127.255.254']) {
+    const withTailscale = { ...unusable, en0: [ipv4('192.168.1.2')], public0: [ipv4('203.0.113.2')],
+      utun4: [ipv4(tsAddress)] };
+    assert.equal(localTailscaleIpv4(withTailscale), tsAddress);
+    assert.equal(defaultAdvertisedHost({}, withTailscale), tsAddress);
+    assert.equal(defaultAdvertisedHost({ listenHost: '127.0.0.1' }, withTailscale), '127.0.0.1');
+    assert.equal(defaultAdvertisedHost({ advertisedHost: 'relay.example' }, withTailscale), 'relay.example');
+  }
+  assert.equal(isTailscaleIpv4Host('100.64.relay.example'), false);
+  assert.equal(isTailscaleIpv4Host('100.63.0.1'), false);
+  assert.equal(isTailscaleIpv4Host('100.128.0.1'), false);
   for (const name of ['en0', 'eth0', 'wlan0']) {
     for (const address of ['10.1.2.3', '192.168.1.2', '172.16.0.2', '172.31.255.2']) {
       assert.equal(defaultAdvertisedHost({}, { ...unusable, vpn0: [ipv4('10.8.0.1')],
+        cgnatEdge: [ipv4('100.63.0.1'), ipv4('100.128.0.1')],
         public0: [ipv4('203.0.113.2')], [name]: [ipv4(address)] }), address);
     }
   }
@@ -1136,6 +1149,92 @@ test('advertised host ranks physical private LAN addresses and excludes TUN and 
   }
   assert.equal(defaultAdvertisedHost({}, { ...unusable, other0: [ipv4('203.0.113.2')] }), '203.0.113.2');
   assert.equal(defaultAdvertisedHost({}, {}), '127.0.0.1');
+});
+
+test('reachableEndpoint and registerPeerEndpoint apply symmetric Tailscale/LAN rules and never block on advertisedHost', async t => {
+  const ipv4 = (address: string): NetworkInterfaceInfo => ({
+    address, family: 'IPv4', internal: false, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: null,
+  });
+  const root = directory(t);
+  const peer = generateNodeKeyPair();
+  let mockedIfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+    en0: [ipv4('192.168.1.10')],
+    utun4: [ipv4('100.64.0.2')],
+  };
+  const mockIfaces = t.mock.method(os, 'networkInterfaces', () => mockedIfaces);
+  const transport = new P2PTransportService({
+    discoveryDir: join(root, 'mesh'),
+    multicast: false,
+    listenHost: '127.0.0.1',
+    advertisedHost: '100.64.0.2',
+  });
+  t.after(async () => {
+    mockIfaces.mock.restore();
+    await transport.dispose();
+  });
+  await transport.mountNetwork({ networkId: 'team', passphrase: 'secret' });
+
+  // 1. Explicit advertisedHost must NOT short-circuit peer endpoint upgrades over Tailscale.
+  assert.equal(
+    transport['reachableEndpoint']('10.165.36.65:45874', '100.64.0.28'),
+    '100.64.0.28:45874',
+  );
+  assert.equal(
+    transport['reachableEndpoint']('43.110.36.140:8880', '100.64.0.28'),
+    '43.110.36.140:8880',
+  );
+  assert.equal(
+    transport['reachableEndpoint']('100.64.relay.example:8880', '100.64.0.28'),
+    '100.64.relay.example:8880',
+  );
+
+  // 2. Non-Tailscale host on same LAN symmetrically rewrites peer's Tailscale advertisement
+  //    to the directly observed private LAN IP and protects it against Tailscale cards.
+  mockedIfaces = { en0: [ipv4('192.168.1.10')] };
+  assert.equal(localTailscaleIpv4(), undefined);
+  assert.equal(
+    transport['reachableEndpoint']('100.64.0.28:45874', '192.168.1.3'),
+    '192.168.1.3:45874',
+  );
+  assert.equal(
+    transport['reachableEndpoint']('43.110.36.140:8880', '192.168.1.3'),
+    '43.110.36.140:8880',
+  );
+  assert.equal(
+    transport['reachableEndpoint']('100.64.relay.example:8880', '192.168.1.3'),
+    '100.64.relay.example:8880',
+  );
+  // Start with a relay-gossiped Tailscale address, then upgrade to directly observed LAN IP.
+  transport.registerPeerEndpoint('team', peer.nodeId, '100.64.0.28:45874');
+  transport.registerPeerEndpoint('team', peer.nodeId, '192.168.1.3:45874');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '192.168.1.3:45874');
+  // A subsequent Tailscale NodeCard updates only the port and preserves the LAN host.
+  transport.registerPeerEndpoint('team', peer.nodeId, '100.64.0.28:45875');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '192.168.1.3:45875');
+  // Public IPv4 and DNS endpoints still replace the private LAN endpoint.
+  transport.registerPeerEndpoint('team', peer.nodeId, '43.110.36.140:8880');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '43.110.36.140:8880');
+
+  // Delayed direct LAN beacon upgrades relay-gossiped Tailscale endpoint without rolling back expiry.
+  const keys = deriveNetworkKeys('team', 'secret');
+  const lanPeer = generateNodeKeyPair();
+  const gossipExpires = Date.now() + 9_500;
+  const internal = transport as unknown as {
+    learnWithMeta(frame: unknown, remoteHost?: string, viaSeed?: string): { mount?: { beacons: Map<string, { expires: number }>; relays: Map<string, string> } };
+  };
+  const gossiped = internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.0.28:45874', expires: gossipExpires }, keys, lanPeer.nodeId),
+    undefined,
+    '43.110.36.140:8880',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(lanPeer.nodeId), '100.64.0.28:45874');
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.0.28:45874', expires: gossipExpires - 1_000 }, keys, lanPeer.nodeId),
+    '192.168.1.3',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(lanPeer.nodeId), '192.168.1.3:45874');
+  assert.equal(gossiped.mount?.relays.has(lanPeer.nodeId), false);
+  assert.equal(gossiped.mount?.beacons.get(lanPeer.nodeId)?.expires, gossipExpires);
 });
 
 test('TCP seed probes are bounded across 50ms ticks for discovered and unavailable seeds', async t => {

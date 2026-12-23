@@ -550,7 +550,8 @@ export class PeerDirectoryService implements NodeService {
     }
     let changed = false;
     for (const networkId of new Set(['local', ...mounted])) {
-      if (refresh || !this.self.has(networkId)) {
+      const current = this.self.get(networkId);
+      if (refresh || !current || current.endpointAddr !== this.transport.endpointAddr) {
         // The next self card must advance past any persisted or gossiped revision.
         const revision = Math.max((this.revisions.get(networkId) ?? 0) + 1, Date.now());
         this.revisions.set(networkId, revision);
