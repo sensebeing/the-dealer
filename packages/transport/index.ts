@@ -183,7 +183,6 @@ const BEACON_EXPIRY_GRACE_MS = 30_000;
 // Relay responses carry one base64 blob inside a JSON packet, so the raw blob may only
 // fill three quarters of the frame budget minus the packet envelope.
 const RELAY_BLOB_LIMIT = Math.floor((MAX_FRAME - 4096) * 3 / 4);
-const PRIVATE_IPV4 = /^(100\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/;
 const TAILSCALE_COMMANDS = [
   'tailscale',
   '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
@@ -193,14 +192,22 @@ const TAILSCALE_COMMANDS = [
 const TAILSCALE_CACHE_MS = 30_000;
 let tailscalePeersCache: { readAt: number; peers: string[] } | undefined;
 
-/** Tailscale's routed CGNAT range (100.64.0.0/10); these addresses stay reachable across subnets. */
-export function isTailscaleIpv4Host(host: string): boolean {
+function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
   const parts = host.split('.');
   if (parts.length !== 4 || parts.some(part => !/^(0|[1-9]\d{0,2})$/.test(part))) {
-    return false;
+    return undefined;
   }
   const [a, b, c, d] = parts.map(Number);
-  return a === 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255;
+  if (a > 255 || b > 255 || c > 255 || d > 255) {
+    return undefined;
+  }
+  return [a, b, c, d];
+}
+
+/** Tailscale's routed CGNAT range (100.64.0.0/10); these addresses stay reachable across subnets. */
+export function isTailscaleIpv4Host(host: string): boolean {
+  const octets = parseIpv4Octets(host);
+  return octets !== undefined && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
 
 /** First non-internal local Tailscale IPv4 address (100.64.0.0/10), if present. */
@@ -209,12 +216,7 @@ export function localTailscaleIpv4(
 ): string | undefined {
   for (const addresses of Object.values(interfaces)) {
     for (const address of addresses ?? []) {
-      if (
-        address.family === 'IPv4' &&
-        !address.internal &&
-        !/^(169\.254|198\.(18|19))\./.test(address.address) &&
-        isTailscaleIpv4Host(address.address)
-      ) {
+      if (address.family === 'IPv4' && !address.internal && isTailscaleIpv4Host(address.address)) {
         return address.address;
       }
     }
@@ -254,7 +256,7 @@ export async function discoverTailscaleIpv4Peers(): Promise<string[]> {
         continue;
       }
       for (const address of peer.TailscaleIPs) {
-        if (typeof address === 'string' && PRIVATE_IPV4.test(address)) {
+        if (typeof address === 'string' && (isTailscaleIpv4Host(address) || isPrivateLanIpv4Host(address))) {
           peers.add(address);
         }
       }
@@ -534,7 +536,7 @@ interface Mount {
   keys: DerivedNetworkKeys;
   peers: Map<string, string>;
   /** Latest valid sealed discovery beacon per sender, including this node; gossiped to seeds. */
-  beacons: Map<string, { frame: SealedNetworkFrame; expires: number }>;
+  beacons: Map<string, { frame: SealedNetworkFrame; expires: number; tailscaleUntil?: number }>;
   /** Peer node -> seed endpoint that introduced or can relay to that peer. */
   relays: Map<string, string>;
   /** Tunnels peers opened towards this node, keyed by peer node, so relays can push back. */
@@ -561,14 +563,11 @@ function normalizedHost(host: string): string {
 }
 
 function isPrivateLanIpv4Host(host: string): boolean {
-  const parts = host.split('.');
-  if (parts.length !== 4 || parts.some(part => !/^(0|[1-9]\d{0,2})$/.test(part))) {
+  const octets = parseIpv4Octets(host);
+  if (!octets) {
     return false;
   }
-  const [a, b, c, d] = parts.map(Number);
-  if (a > 255 || b > 255 || c > 255 || d > 255) {
-    return false;
-  }
+  const [a, b] = octets;
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
@@ -968,16 +967,26 @@ export class P2PTransportService implements TransportService {
     if (nodeId === this.localNodeId) {
       return;
     }
-    const peers = this.get(networkId).peers;
+    const mount = this.get(networkId);
+    const peers = mount.peers;
     const existing = peers.get(nodeId);
     const existingHost = existing ? parseEndpoint(existing).host : undefined;
+    const beacon = mount.beacons.get(nodeId);
+    // If a peer's prior Tailscale beacon proof has expired, allow a fresh private LAN
+    // beacon or re-signed NodeCard to replace the dead Tailscale address.
+    const tailscaleProofExpired =
+      existingHost !== undefined &&
+      isTailscaleIpv4Host(existingHost) &&
+      isPrivateLanIpv4Host(parsed.host) &&
+      beacon !== undefined &&
+      (beacon.tailscaleUntil ?? 0) < Date.now();
     // The transport owns endpoint reachability: preserve a routed Tailscale endpoint
-    // over private LAN when this host has Tailscale, and symmetrically preserve private
-    // LAN over Tailscale when this host has no local Tailscale interface. Public IPv4
-    // and DNS endpoints still replace both.
+    // over private LAN when this host has Tailscale (while Tailscale proof is live or
+    // no beacon exists yet), and symmetrically preserve private LAN over Tailscale when
+    // this host has no local Tailscale interface. Public IPv4 and DNS endpoints replace both.
     peers.set(
       nodeId,
-      existingHost && outranksEndpointHost(existingHost, parsed.host)
+      existingHost && !tailscaleProofExpired && outranksEndpointHost(existingHost, parsed.host)
         ? `${existingHost}:${parsed.port}`
         : address,
     );
@@ -1906,17 +1915,22 @@ export class P2PTransportService implements TransportService {
     const current = m.beacons.get(frame.senderNodeId);
     if (current && beacon.expires <= current.expires) {
       // A fast relay seed can gossip a peer's lower-priority address ahead of the direct
-      // packet from the same or an earlier generation. Upgrade the endpoint when direct
-      // observation proves a better local path without rolling back expiry.
+      // packet from the same or an earlier generation. Upgrade only the host (preserving
+      // the newer endpoint's port) when direct observation proves a better local path,
+      // without rolling back expiry.
       if (effectiveViaSeed === undefined && remoteHost) {
         const priorEndpoint = m.peers.get(frame.senderNodeId);
         const observed = this.reachableEndpoint(beacon.endpointAddr, remoteHost);
-        if (priorEndpoint && observed !== priorEndpoint) {
-          try {
-            const priorHost = parseEndpoint(priorEndpoint).host;
-            const observedHost = parseEndpoint(observed).host;
-            if (outranksEndpointHost(observedHost, priorHost)) {
-              this.registerPeerEndpoint(m.config.networkId, frame.senderNodeId, observed);
+        try {
+          const observedHost = parseEndpoint(observed).host;
+          if (isTailscaleIpv4Host(observedHost)) {
+            current.tailscaleUntil = Math.max(current.tailscaleUntil ?? 0, beacon.expires);
+          }
+          if (priorEndpoint) {
+            const priorParsed = parseEndpoint(priorEndpoint);
+            const upgraded = `${observedHost.includes(':') ? `[${observedHost}]` : observedHost}:${priorParsed.port}`;
+            if (upgraded !== priorEndpoint && outranksEndpointHost(observedHost, priorParsed.host)) {
+              this.registerPeerEndpoint(m.config.networkId, frame.senderNodeId, upgraded);
               m.relays.delete(frame.senderNodeId);
               if (m.peers.get(frame.senderNodeId) !== priorEndpoint) {
                 this.ctx?.emit('transport/peer-reachable', {
@@ -1926,9 +1940,9 @@ export class P2PTransportService implements TransportService {
                 });
               }
             }
-          } catch {
-            // Malformed endpoint strings cannot upgrade an existing peer entry.
           }
+        } catch {
+          // Malformed endpoint strings cannot upgrade an existing peer entry.
         }
       }
       return { mount: m, reply: beacon.reply === true };
@@ -1936,15 +1950,21 @@ export class P2PTransportService implements TransportService {
     const now = Date.now();
     const hadFreshBeacon = (current?.expires ?? 0) >= now;
     const priorEndpoint = m.peers.get(frame.senderNodeId);
-    this.registerPeerEndpoint(
-      m.config.networkId,
-      frame.senderNodeId,
-      this.reachableEndpoint(beacon.endpointAddr, remoteHost),
-    );
-    const nextEndpoint = m.peers.get(frame.senderNodeId);
+    const observed = this.reachableEndpoint(beacon.endpointAddr, remoteHost);
+    const observedHost = parseEndpoint(observed).host;
+    const tailscaleUntil = isTailscaleIpv4Host(observedHost)
+      ? Math.max(current?.tailscaleUntil ?? 0, beacon.expires)
+      : current?.tailscaleUntil;
     // Sealed discovery frames are the only beacon form a seed can gossip without
-    // being able to forge endpoints; keep the freshest one per sender.
-    m.beacons.set(frame.senderNodeId, { frame, expires: beacon.expires });
+    // being able to forge endpoints; keep the freshest one per sender and track when
+    // Tailscale reachability was last proven so LAN fallback works after Tailscale drops.
+    m.beacons.set(frame.senderNodeId, {
+      frame,
+      expires: beacon.expires,
+      ...(tailscaleUntil !== undefined ? { tailscaleUntil } : {}),
+    });
+    this.registerPeerEndpoint(m.config.networkId, frame.senderNodeId, observed);
+    const nextEndpoint = m.peers.get(frame.senderNodeId);
     if (effectiveViaSeed !== undefined) {
       // Always retain the authenticated relay candidate as fallback (including inbound-
       // discovered relays absent from bootstrapPeers); exchange() still tries direct first.
@@ -2317,18 +2337,32 @@ export class P2PTransportService implements TransportService {
         // A confirmed spool is a successful handoff to durable relay storage: never try a
         // second seed, which would duplicate entries and extend the caller's latency.
         if (error instanceof OfflinePeerSpooledError) {
-          throw error;
+          if (targetDeliveryTimeout === undefined) {
+            throw error;
+          }
+          lastError = error;
+          continue;
         }
         // Local attachment/framing failures are deterministic and must never be masked as
-        // peer unreachability (which would enqueue the same broken bytes forever).
+        // peer unreachability (which would enqueue the same broken bytes forever). Once an
+        // earlier connected leg already timed out in-doubt, a fallback relay's protocol
+        // error (e.g. unsolicited spool) must not mask targetDeliveryTimeout.
         if (error instanceof LocalDeliveryError) {
-          throw error;
+          if (targetDeliveryTimeout === undefined) {
+            throw error;
+          }
+          lastError = error;
+          continue;
         }
         // Only a connection-class failure may advance to the next seed; a malformed or
         // mismatched response is deterministic and must surface as such. A self endpoint
         // proven at runtime is exactly such a hop failure: keep trying real seeds.
         if (!(error instanceof PeerUnreachableError) && !isConnectionFailure(error)) {
-          throw error;
+          if (targetDeliveryTimeout === undefined) {
+            throw error;
+          }
+          lastError = asError(error);
+          continue;
         }
         lastError = asError(error);
         if (isDeliveryTimeoutFailure(lastError)) {
@@ -2453,15 +2487,28 @@ export class P2PTransportService implements TransportService {
     timeoutMs: number,
     onWrite?: () => void,
   ): () => void {
-    // track owns timeout classification; disable its RPC timer until TCP connects.
+    // track owns timeout classification; disable its idle timer until TCP connects, then
+    // enforce an absolute RPC deadline so a trickling peer cannot reset and starve fallbacks.
     const startedAt = Date.now();
     socket.setTimeout(0);
+    let rpcTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimers = () => {
+      clearTimeout(connectTimer);
+      if (rpcTimer !== undefined) {
+        clearTimeout(rpcTimer);
+        rpcTimer = undefined;
+      }
+    };
     const connectTimer = setTimeout(() => {
       socket.destroy(Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }));
     }, Math.max(1, Math.min(timeoutMs, RELAY_CONNECT_TIMEOUT_MS)));
     const onConnect = () => {
       clearTimeout(connectTimer);
-      socket.setTimeout(Math.max(1, timeoutMs - (Date.now() - startedAt)));
+      const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+      rpcTimer = setTimeout(() => {
+        rpcTimer = undefined;
+        socket.emit('timeout');
+      }, remainingMs);
       try {
         onWrite?.();
         socket.write(wirePacket);
@@ -2470,9 +2517,11 @@ export class P2PTransportService implements TransportService {
       }
     };
     socket.once('connect', onConnect);
+    socket.once('close', clearTimers);
     return () => {
       socket.off('connect', onConnect);
-      clearTimeout(connectTimer);
+      socket.off('close', clearTimers);
+      clearTimers();
     };
   }
 
@@ -2599,6 +2648,9 @@ export class P2PTransportService implements TransportService {
         throw new PeerUnreachableError(target, 'Skipped self relay endpoint');
       }
       if (response?.spooled === true) {
+        if (options.spoolIfOffline !== true) {
+          throw new LocalDeliveryError('Unexpected relay spool response');
+        }
         if (response.seedNodeId === this.localNodeId) {
           throw new LocalDeliveryError('Invalid relay spool response');
         }
@@ -3030,9 +3082,11 @@ export class P2PTransportService implements TransportService {
     const reader = new SocketReader(socket);
     try {
       const metadata = await reader.json();
+      stopWriting();
       if (typeof metadata?.size !== 'number' || metadata.size > RELAY_BLOB_LIMIT) {
         throw new Error('Relay blob unavailable');
       }
+      socket.setTimeout(timeoutMs);
       const chunks: Buffer[] = [];
       let received = 0;
       for await (const chunk of reader.remaining()) {
@@ -3311,13 +3365,6 @@ export class P2PTransportService implements TransportService {
       throw new Error('Unknown swarm');
     }
     const event = this.inboundEvent(m, frame);
-    const known = m.peers.get(frame.senderNodeId);
-    if (known && socket.remoteAddress) {
-      const observed = this.reachableEndpoint(known, socket.remoteAddress);
-      if (observed !== known) {
-        this.registerPeerEndpoint(m.config.networkId, frame.senderNodeId, observed);
-      }
-    }
     const reply = await this.inboundReply(event);
     socket.end(
       packet({
@@ -3531,6 +3578,7 @@ export class P2PTransportService implements TransportService {
     const reader = new SocketReader(socket);
     try {
       const metadata = await reader.json();
+      stopWriting();
       if (metadata.size !== size) {
         throw new Error('Blob size mismatch');
       }
@@ -3561,12 +3609,14 @@ export class P2PTransportService implements TransportService {
     const reader = new SocketReader(socket);
     try {
       const metadata = await reader.json();
+      stopWriting();
       if (metadata?.error) {
         throw new Error(String(metadata.error));
       }
       if (metadata?.size !== size) {
         throw new Error('Blob size mismatch');
       }
+      socket.setTimeout(timeoutMs);
       await this.writeBlob(reader, size, hash, temp, error => socket.destroy(error));
     } finally {
       stopWriting();
