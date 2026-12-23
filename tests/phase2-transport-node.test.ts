@@ -8,7 +8,17 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, createServer, Socket } from 'node:net';
 import { Kernel } from '../packages/kernel/index.ts';
-import { generateNodeKeyPair, deriveNetworkKeys, sealNetworkFrame, signNodeCard, DeliveryTimeoutError, LocalDeliveryError } from '../packages/core-types/index.ts';
+import {
+  generateNodeKeyPair,
+  deriveNetworkKeys,
+  sealNetworkFrame,
+  signNodeCard,
+  verifyNodeCard,
+  DeliveryTimeoutError,
+  LocalDeliveryError,
+  OfflinePeerSpooledError,
+  isDeliveryTimeoutFailure,
+} from '../packages/core-types/index.ts';
 import type { InboundFrameEvent, NodeCard } from '../packages/core-types/index.ts';
 import { createTransportPlugin, P2PTransportService, blake3 } from '../packages/transport/index.ts';
 import { createNodePlugin, PeerDirectoryService } from '../packages/node/index.ts';
@@ -868,10 +878,14 @@ test('prunePeers removes targeted or unreachable cards, preserves replay/equivoc
 
 test('delayed direct Tailscale beacon upgrades relay-gossiped LAN endpoint without rolling back expiry', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dealer-tailscale-upgrade-'));
+  const mockIfaces = t.mock.method(os, 'networkInterfaces', () => ({
+    en0: [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.10/24' }],
+    utun4: [{ address: '100.64.0.2', netmask: '255.255.255.255', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '100.64.0.2/32' }],
+  }));
   const kernel = new Kernel([
     { plugin: createTransportPlugin({ discoveryDir: dir, multicast: false, discoveryIntervalMs: 60_000 }) },
   ]);
-  t.after(async () => { await kernel.stop(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { mockIfaces.mock.restore(); await kernel.stop(); await rm(dir, { recursive: true, force: true }); });
   await kernel.start();
   const transport = kernel.ctx.services.transport as P2PTransportService;
   await transport.mountNetwork({ networkId: 'team', passphrase: 'secret' });
@@ -885,16 +899,18 @@ test('delayed direct Tailscale beacon upgrades relay-gossiped LAN endpoint witho
   };
   const gossipExpires = Date.now() + 9_500;
   const gossipFrame = sealNetworkFrame(
-    { type: 'discovery', endpointAddr: '10.165.37.126:45874', expires: gossipExpires },
+    { type: 'discovery', endpointAddr: '10.165.37.126:45875', expires: gossipExpires },
     keys,
     peer.nodeId,
   );
   const first = internal.learnWithMeta(gossipFrame, undefined, '43.110.36.140:8880');
-  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '10.165.37.126:45874');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '10.165.37.126:45875');
   assert.equal(first.mount?.relays.get(peer.nodeId), '43.110.36.140:8880');
   assert.equal(first.mount?.beacons.get(peer.nodeId)?.expires, gossipExpires);
   assert.deepEqual(events, [{ networkId: 'team', nodeId: peer.nodeId, via: 'relay' }]);
 
+  // Older direct beacon carries the old port (45874): upgrading the host must preserve
+  // the newer gossiped port (45875) and not roll back expiry.
   const directExpires = gossipExpires - 1_000;
   const directFrame = sealNetworkFrame(
     { type: 'discovery', endpointAddr: '10.165.37.126:45874', expires: directExpires },
@@ -902,7 +918,7 @@ test('delayed direct Tailscale beacon upgrades relay-gossiped LAN endpoint witho
     peer.nodeId,
   );
   internal.learnWithMeta(directFrame, '100.64.0.28');
-  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '100.64.0.28:45874');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '100.64.0.28:45875');
   assert.equal(first.mount?.relays.has(peer.nodeId), false);
   assert.equal(
     first.mount?.beacons.get(peer.nodeId)?.expires,
@@ -1022,10 +1038,14 @@ test('announce refreshes wildcard endpointAddr on DHCP IP change and fetchBlobTo
 
 test('relay gossip retains inbound relay fallback without emitting duplicate peer-reachable during direct or seed alternation', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dealer-relay-stability-'));
+  const mockIfaces = t.mock.method(os, 'networkInterfaces', () => ({
+    en0: [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.10/24' }],
+    utun4: [{ address: '100.64.0.2', netmask: '255.255.255.255', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '100.64.0.2/32' }],
+  }));
   const kernel = new Kernel([
     { plugin: createTransportPlugin({ discoveryDir: dir, multicast: false, discoveryIntervalMs: 60_000 }) },
   ]);
-  t.after(async () => { await kernel.stop(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { mockIfaces.mock.restore(); await kernel.stop(); await rm(dir, { recursive: true, force: true }); });
   await kernel.start();
   const transport = kernel.ctx.services.transport as P2PTransportService;
   await transport.mountNetwork({ networkId: 'team', passphrase: 'secret' });
@@ -1176,4 +1196,815 @@ test('relay gossip retains inbound relay fallback without emitting duplicate pee
 
   const reply = await senderNode.sendUnicast('team', receiverNode.localNodeId, Buffer.from('ping'));
   assert.equal(Buffer.from(reply).toString('utf8'), 'relayed-ok');
+});
+
+test('connected direct send with a fallback seed survives a >3.5s receiver response without relay failover', { timeout: 20_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-direct-rpc-budget-'));
+  const network = { networkId: 'slow-rpc-net', passphrase: 'secret' };
+  const seed = new P2PTransportService({
+    discoveryDir: join(dir, 'seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const target = new P2PTransportService({
+    discoveryDir: join(dir, 'target'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    await Promise.all([sender.dispose(), target.dispose(), seed.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await Promise.all([seed.mountNetwork(network), target.mountNetwork(network)]);
+  await sender.mountNetwork({ ...network, bootstrapPeers: [seed.endpointAddr!] });
+  sender.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
+
+  const relayRequests: string[] = [];
+  const seedServer = (seed as unknown as { server: ReturnType<typeof createServer> }).server;
+  seedServer.prependListener('connection', socket => {
+    let buffered = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < 4) return;
+      const len = buffered.readUInt32BE(0);
+      if (buffered.length < 4 + len) return;
+      socket.off('data', onData);
+      try {
+        const msg = JSON.parse(buffered.subarray(4, 4 + len).toString('utf8'));
+        if (msg?.type === 'relay' || msg?.type === 'relay_send') {
+          relayRequests.push(msg.type);
+        }
+      } catch {
+        // Non-JSON traffic is ignored.
+      }
+    };
+    socket.on('data', onData);
+  });
+  const relayExchangeSpy = t.mock.method(
+    sender as unknown as { relayExchange: (...args: unknown[]) => Promise<Uint8Array> },
+    'relayExchange',
+  );
+
+  // Receiver connects immediately over TCP, then spends 4s (> RELAY_CONNECT_TIMEOUT_MS 3.5s)
+  // simulating attachment fetch + persistence before returning its receipt.
+  target.onInboundFrame(async () => {
+    await new Promise(resolve => setTimeout(resolve, 4_000));
+    return Buffer.from('slow-direct-ok');
+  });
+
+  const started = performance.now();
+  const reply = await sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('with-blobs'), {
+    timeoutMs: 15_000,
+  });
+  const elapsed = performance.now() - started;
+  assert.equal(Buffer.from(reply).toString('utf8'), 'slow-direct-ok');
+  assert.ok(elapsed >= 3_800 && elapsed < 10_000, `expected ~4s direct reply, got ${Math.round(elapsed)}ms`);
+  assert.equal(relayExchangeSpy.mock.callCount(), 0, 'healthy connected direct RPC must not fail over to relayExchange at 3.5s');
+  assert.deepEqual(relayRequests, [], 'seed must receive zero relay/relay_send requests');
+});
+
+test('connected direct DeliveryTimeoutError is not masked by OfflinePeerSpooledError or spooled on fallback relay', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-no-spool-mask-'));
+  const network = { networkId: 'timeout-mask-net', passphrase: 'secret' };
+  const seed = new P2PTransportService({
+    discoveryDir: join(dir, 'seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+    spoolDir: join(dir, 'seed-spool'),
+    acceptRelaySpool: true,
+  });
+  const target = new P2PTransportService({
+    discoveryDir: join(dir, 'target'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  let releaseTarget: (() => void) | undefined;
+  t.after(async () => {
+    releaseTarget?.();
+    await Promise.all([sender.dispose(), target.dispose(), seed.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await Promise.all([seed.mountNetwork(network), target.mountNetwork(network)]);
+  // Seed does NOT know target, so a spoolable relay_send would spool and return OfflinePeerSpooledError.
+  await sender.mountNetwork({ ...network, bootstrapPeers: [seed.endpointAddr!] });
+  sender.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
+
+  // Target accepts the direct TCP connection and receives the frame, then stalls beyond the direct slice.
+  target.onInboundFrame(async () => {
+    await new Promise<void>(resolve => { releaseTarget = resolve; });
+    return Buffer.from('too-late');
+  });
+
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('in-doubt-frame'), {
+      timeoutMs: 1_200,
+      spoolIfOffline: true,
+      spoolKey: 'no-mask-key',
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof OfflinePeerSpooledError, false, 'OfflinePeerSpooledError must not mask DeliveryTimeoutError');
+      assert.equal(isDeliveryTimeoutFailure(error), true, 'connected direct timeout must preserve DeliveryTimeoutError');
+      assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
+      return true;
+    },
+  );
+  const seedMount = (seed as unknown as { mounts: Map<string, { relaySpool: Map<string, unknown[]> }> })
+    .mounts.get(network.networkId);
+  assert.equal(seedMount?.relaySpool.get(target.localNodeId)?.length ?? 0, 0,
+    'fallback relay after a connected direct DeliveryTimeoutError must not create a spool entry');
+});
+
+test('PeerDirectoryService automatically advances revision and re-signs NodeCard when transport.endpointAddr drifts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-card-drift-'));
+  const peersPath = join(dir, 'peers.json');
+  const keyPair = generateNodeKeyPair();
+  const kernel = new Kernel([
+    { plugin: createTransportPlugin({ localNodeId: keyPair.nodeId, discoveryDir: join(dir, 'mesh'), listenHost: '127.0.0.1', multicast: false, discoveryIntervalMs: 60_000 }) },
+    { plugin: createNodePlugin({ keyPair, member: 'ben.xu', nodeName: 'air', peersPath, exchangeIntervalMs: 60_000 }) },
+  ]);
+  t.after(async () => {
+    await kernel.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await kernel.start();
+  const transport = kernel.ctx.services.transport as P2PTransportService;
+  const node = kernel.ctx.services.node as PeerDirectoryService;
+  await transport.mountNetwork({ networkId: 'drift-net', passphrase: 'secret' });
+
+  const initialCard = node.getSelfCard('drift-net');
+  assert.equal(initialCard.endpointAddr, transport.endpointAddr);
+  assert.equal(verifyNodeCard(initialCard), true);
+
+  // Simulate transport refreshing its advertised endpoint after switching Wi-Fi / Tailscale.
+  const port = transport.endpointAddr!.slice(transport.endpointAddr!.lastIndexOf(':') + 1);
+  const driftedEndpoint = `100.64.0.2:${port}`;
+  transport.endpointAddr = driftedEndpoint;
+
+  // Periodic heartbeat calls publish(false); it must detect endpointAddr drift and re-sign.
+  await (node as unknown as { publish(refresh?: boolean): Promise<void> }).publish(false);
+  const refreshedCard = node.getSelfCard('drift-net');
+  assert.equal(refreshedCard.endpointAddr, driftedEndpoint);
+  assert.ok(refreshedCard.revision > initialCard.revision, 'endpoint drift must advance card revision');
+  assert.equal(verifyNodeCard(refreshedCard), true, 're-signed card must verify cleanly');
+
+  const persisted = JSON.parse(await readFile(peersPath, 'utf8'));
+  assert.equal(persisted.selfRevisions['drift-net'], refreshedCard.revision);
+
+  // A subsequent steady-state publish(false) with unchanged endpointAddr does not churn revision.
+  await (node as unknown as { publish(refresh?: boolean): Promise<void> }).publish(false);
+  assert.equal(node.getSelfCard('drift-net').revision, refreshedCard.revision);
+});
+
+test('relay-forwarded frame never overwrites the original sender endpoint with the relay IP', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-relay-frame-no-corrupt-'));
+  const mockIfaces = t.mock.method(os, 'networkInterfaces', () => ({
+    en0: [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.10/24' }],
+    utun4: [{ address: '100.64.0.2', netmask: '255.255.255.255', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '100.64.0.2/32' }],
+  }));
+  const network = { networkId: 'relay-frame-net', passphrase: 'secret' };
+  const receiver = new P2PTransportService({
+    discoveryDir: join(dir, 'receiver'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const relaySeed = new P2PTransportService({
+    discoveryDir: join(dir, 'seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    mockIfaces.mock.restore();
+    await Promise.all([sender.dispose(), relaySeed.dispose(), receiver.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await Promise.all([receiver.mountNetwork(network), relaySeed.mountNetwork(network)]);
+  await sender.mountNetwork({ ...network, bootstrapPeers: [relaySeed.endpointAddr!] });
+  relaySeed.registerPeerEndpoint(network.networkId, receiver.localNodeId, receiver.endpointAddr!);
+  // Receiver knows sender's own private LAN endpoint; relaySeed forwards via directFrame()
+  // from a Tailscale IP (simulated via socket.remoteAddress on the inbound TCP hop).
+  receiver.registerPeerEndpoint(network.networkId, sender.localNodeId, '10.165.36.65:45874');
+  const receiverServer = (receiver as unknown as { server: ReturnType<typeof createServer> }).server;
+  receiverServer.prependListener('connection', socket => {
+    Object.defineProperty(socket, 'remoteAddress', { value: '::ffff:100.64.0.99', configurable: true });
+  });
+
+  let endpointDuringInboundReply: string | undefined;
+  receiver.onInboundFrame(() => {
+    endpointDuringInboundReply = receiver.listPeerEndpoints(network.networkId).get(sender.localNodeId);
+    return Buffer.from('relayed-frame-ok');
+  });
+
+  const reply = await sender.sendUnicast(network.networkId, receiver.localNodeId, Buffer.from('via-seed'));
+  assert.equal(Buffer.from(reply).toString('utf8'), 'relayed-frame-ok');
+  assert.equal(
+    endpointDuringInboundReply,
+    '10.165.36.65:45874',
+    'relay-forwarded { type: "frame" } must never overwrite sender endpoint with the relay hop IP',
+  );
+  assert.equal(receiver.listPeerEndpoints(network.networkId).get(sender.localNodeId), '10.165.36.65:45874');
+});
+
+test('Tailscale peer protects against LAN oscillation while fresh and recovers to LAN once tailscaleUntil expires', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-ts-expiry-lan-'));
+  const mockIfaces = t.mock.method(os, 'networkInterfaces', () => ({
+    en0: [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.10/24' }],
+    utun4: [{ address: '100.64.0.2', netmask: '255.255.255.255', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '100.64.0.2/32' }],
+  }));
+  const transport = new P2PTransportService({
+    discoveryDir: dir,
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    mockIfaces.mock.restore();
+    await transport.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await transport.mountNetwork({ networkId: 'team', passphrase: 'secret' });
+  const keys = deriveNetworkKeys('team', 'secret');
+  const peer = generateNodeKeyPair();
+  const internal = transport as unknown as {
+    learnWithMeta(frame: unknown, remoteHost?: string, viaSeed?: string): {
+      mount?: { beacons: Map<string, { frame: unknown; expires: number; tailscaleUntil?: number }> };
+    };
+  };
+
+  // (a) While the peer's Tailscale proof is fresh, LAN beacons and LAN NodeCards do NOT oscillate.
+  const now = Date.now();
+  const tsMount = internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.0.28:45874', expires: now + 6_000 }, keys, peer.nodeId),
+    '100.64.0.28',
+  ).mount!;
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '100.64.0.28:45874');
+  assert.equal(tsMount.beacons.get(peer.nodeId)?.tailscaleUntil, now + 6_000);
+
+  // Fresher LAN beacon while tailscaleUntil is still live keeps Tailscale host (port updates only).
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '192.168.1.30:45875', expires: now + 8_000 }, keys, peer.nodeId),
+    '192.168.1.30',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '100.64.0.28:45875');
+  assert.equal(tsMount.beacons.get(peer.nodeId)?.tailscaleUntil, now + 6_000, 'LAN beacon must not extend tailscaleUntil');
+
+  // LAN NodeCard while tailscaleUntil is live also keeps Tailscale host.
+  transport.registerPeerEndpoint('team', peer.nodeId, '192.168.1.30:45876');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '100.64.0.28:45876');
+
+  // (b) Once tailscaleUntil expires (peer disconnected Tailscale while staying on same LAN),
+  //     a fresh direct LAN beacon or re-signed LAN NodeCard cleanly switches to the LAN IP.
+  tsMount.beacons.get(peer.nodeId)!.tailscaleUntil = now - 1;
+  transport.registerPeerEndpoint('team', peer.nodeId, '192.168.1.30:45876');
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '192.168.1.30:45876');
+
+  // Also verify direct LAN beacon recovery when peer still held a dead Tailscale endpoint after expiry.
+  transport.registerPeerEndpoint('team', peer.nodeId, '100.64.0.28:45876');
+  tsMount.beacons.get(peer.nodeId)!.tailscaleUntil = now - 1;
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '192.168.1.31:45877', expires: now + 12_000 }, keys, peer.nodeId),
+    '192.168.1.31',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '192.168.1.31:45877');
+
+  // Also verify post-prune (>30s sleep) recovery: once pruneBeacons() removes the expired
+  // beacon entry completely, a fresh LAN NodeCard replaces both stale Tailscale host and port.
+  transport.registerPeerEndpoint('team', peer.nodeId, '100.64.0.28:45874');
+  tsMount.beacons.get(peer.nodeId)!.expires = now - 60_000;
+  tsMount.beacons.get(peer.nodeId)!.tailscaleUntil = now - 60_000;
+  (transport as unknown as { pruneBeacons(m: unknown): void }).pruneBeacons(tsMount);
+  assert.equal(tsMount.beacons.has(peer.nodeId), false, 'pruneBeacons must delete >30s expired beacon');
+  transport.registerPeerEndpoint('team', peer.nodeId, '192.168.1.3:45875');
+  assert.equal(
+    transport.listPeerEndpoints('team').get(peer.nodeId),
+    '192.168.1.3:45875',
+    'after >30s sleep prune, a fresh LAN NodeCard must replace stale Tailscale host and port',
+  );
+
+  // Also verify two same-LAN machines on DIFFERENT tailnets (both have local Tailscale
+  // interfaces and advertise 100.64/10, but never observe direct Tailscale packets from
+  // each other): LAN beacon arrives without minting tailscaleUntil, rewrites to observed
+  // LAN IP, and is protected against the peer's advertised 100.64/10 NodeCard.
+  const otherTailnetPeer = generateNodeKeyPair();
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.99.9:45874', expires: now + 10_000 }, keys, otherTailnetPeer.nodeId),
+    '192.168.1.44',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(otherTailnetPeer.nodeId), '192.168.1.44:45874');
+  assert.equal(
+    tsMount.beacons.get(otherTailnetPeer.nodeId)?.tailscaleUntil,
+    undefined,
+    'advertised Tailscale address arriving over LAN must never mint tailscaleUntil',
+  );
+  transport.registerPeerEndpoint('team', otherTailnetPeer.nodeId, '100.64.99.9:45875');
+  assert.equal(
+    transport.listPeerEndpoints('team').get(otherTailnetPeer.nodeId),
+    '192.168.1.44:45875',
+    'unproven Tailscale NodeCard must not clobber a directly observed same-LAN endpoint',
+  );
+  // Once the same peer IS observed directly over Tailscale, it upgrades cleanly to Tailscale.
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.99.9:45875', expires: now + 11_000 }, keys, otherTailnetPeer.nodeId),
+    '100.64.99.9',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(otherTailnetPeer.nodeId), '100.64.99.9:45875');
+});
+
+test('unsolicited { spooled: true } on live-only relay fails immediately as LocalDeliveryError without trying next seed', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-unsolicited-spool-'));
+  const network = { networkId: 'unsolicited-spool-net', passphrase: 'secret' };
+  const rogueSeedId = generateNodeKeyPair().nodeId;
+  const rogueServer = createServer(socket => {
+    let buffered = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < 4) return;
+      const len = buffered.readUInt32BE(0);
+      if (buffered.length < 4 + len) return;
+      const payload = Buffer.from(JSON.stringify({ spooled: true, seedNodeId: rogueSeedId, spoolId: 'bogus-spool' }));
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(payload.length, 0);
+      socket.end(Buffer.concat([header, payload]));
+    });
+  });
+  rogueServer.listen(0, '127.0.0.1');
+  await once(rogueServer, 'listening');
+  const rogueEndpoint = `127.0.0.1:${(rogueServer.address() as { port: number }).port}`;
+
+  let secondSeedHits = 0;
+  const secondSeed = createServer(socket => {
+    secondSeedHits += 1;
+    socket.destroy();
+  });
+  secondSeed.listen(0, '127.0.0.1');
+  await once(secondSeed, 'listening');
+  const secondSeedEndpoint = `127.0.0.1:${(secondSeed.address() as { port: number }).port}`;
+
+  const target = new P2PTransportService({
+    discoveryDir: join(dir, 'target'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  let releaseTarget: (() => void) | undefined;
+  t.after(async () => {
+    releaseTarget?.();
+    rogueServer.close();
+    secondSeed.close();
+    await Promise.all([sender.dispose(), target.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await target.mountNetwork(network);
+  await sender.mountNetwork({ ...network, bootstrapPeers: [rogueEndpoint, secondSeedEndpoint] });
+  // Reset hits from mountNetwork's initial discovery probes so we only count exchange() fallbacks.
+  secondSeedHits = 0;
+
+  // 1. Live-only relay (no spoolIfOffline, no direct endpoint) rejects unsolicited { spooled: true }
+  //    immediately as LocalDeliveryError (NOT OfflinePeerSpooledError) without trying the second seed.
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('live-only-probe'), { timeoutMs: 2_000 }),
+    (error: unknown) =>
+      error instanceof LocalDeliveryError &&
+      !(error instanceof OfflinePeerSpooledError) &&
+      /Unexpected relay spool response/.test(error.message),
+  );
+  assert.equal(secondSeedHits, 0, 'deterministic LocalDeliveryError must stop fallback instead of trying a second seed');
+
+  // 2. After a connected direct DeliveryTimeoutError, fallback runs live-only: a rogue relay
+  //    returning unsolicited { spooled: true } still surfaces LocalDeliveryError immediately
+  //    (never OfflinePeerSpooledError, never tries secondSeed) while preserving beforeSend === false.
+  sender.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
+  target.onInboundFrame(async () => {
+    await new Promise<void>(resolve => { releaseTarget = resolve; });
+    return Buffer.from('too-late');
+  });
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('in-doubt-rogue'), {
+      timeoutMs: 1_500,
+      spoolIfOffline: true,
+      spoolKey: 'rogue-spool-key',
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof OfflinePeerSpooledError, false);
+      assert.equal(error instanceof LocalDeliveryError, true);
+      assert.match((error as Error).message, /Unexpected relay spool response/);
+      assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
+      return true;
+    },
+  );
+  assert.equal(secondSeedHits, 0, 'deterministic protocol error after direct timeout must still stop fallback immediately');
+
+  // 3. By contrast, when fallback seeds fail with connection-class errors after a connected
+  //    direct DeliveryTimeoutError, targetDeliveryTimeout is preserved.
+  const senderConnFallback = new P2PTransportService({
+    discoveryDir: join(dir, 'sender-conn'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(() => senderConnFallback.dispose());
+  await senderConnFallback.mountNetwork({ ...network, bootstrapPeers: [secondSeedEndpoint] });
+  senderConnFallback.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
+  await assert.rejects(
+    senderConnFallback.sendUnicast(network.networkId, target.localNodeId, Buffer.from('in-doubt-conn'), {
+      timeoutMs: 1_200,
+      spoolIfOffline: true,
+      spoolKey: 'conn-fallback-key',
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof OfflinePeerSpooledError, false);
+      assert.equal(isDeliveryTimeoutFailure(error), true, 'connection-class fallback failure must preserve DeliveryTimeoutError');
+      assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
+      return true;
+    },
+  );
+});
+
+test('trickling direct endpoint is cut off at the absolute slice deadline so fallback seed delivers within budget', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-trickle-deadline-'));
+  const network = { networkId: 'trickle-net', passphrase: 'secret' };
+  const seed = new P2PTransportService({
+    discoveryDir: join(dir, 'seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const target = new P2PTransportService({
+    discoveryDir: join(dir, 'target'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+
+  // Malicious/degraded direct endpoint: accepts TCP, advertises a huge packet length, then
+  // trickles 1 byte every 50ms so a resettable idle timeout would never fire.
+  const trickleIntervals = new Set<ReturnType<typeof setInterval>>();
+  const trickleSockets = new Set<Socket>();
+  const trickleServer = createServer(socket => {
+    trickleSockets.add(socket);
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(1024, 0);
+    socket.write(header);
+    const timer = setInterval(() => {
+      if (!socket.destroyed) socket.write(' ');
+    }, 50);
+    trickleIntervals.add(timer);
+    socket.once('close', () => {
+      clearInterval(timer);
+      trickleIntervals.delete(timer);
+      trickleSockets.delete(socket);
+    });
+  });
+  trickleServer.listen(0, '127.0.0.1');
+  await once(trickleServer, 'listening');
+  const trickleEndpoint = `127.0.0.1:${(trickleServer.address() as { port: number }).port}`;
+
+  t.after(async () => {
+    for (const timer of trickleIntervals) clearInterval(timer);
+    for (const socket of trickleSockets) socket.destroy();
+    trickleServer.close();
+    await Promise.all([sender.dispose(), target.dispose(), seed.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await Promise.all([seed.mountNetwork(network), target.mountNetwork(network)]);
+  seed.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
+  await sender.mountNetwork({ ...network, bootstrapPeers: [seed.endpointAddr!] });
+  sender.registerPeerEndpoint(network.networkId, target.localNodeId, trickleEndpoint);
+  target.onInboundFrame(() => Buffer.from('fallback-after-trickle'));
+
+  const started = performance.now();
+  const reply = await sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('trickle-test'), {
+    timeoutMs: 2_000,
+  });
+  const elapsed = performance.now() - started;
+  assert.equal(Buffer.from(reply).toString('utf8'), 'fallback-after-trickle');
+  // 2000ms budget with 1 fallback -> 1000ms direct slice; must fail over cleanly within 2s.
+  assert.ok(elapsed < 2_000, `trickling direct peer burned ${Math.round(elapsed)}ms of a 2000ms budget`);
+});
+
+test('post-write ECONNRESET and truncated direct responses stay live-only on fallback relay without spooling', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-post-write-reset-'));
+  const network = { networkId: 'post-write-net', passphrase: 'secret' };
+  const seed = new P2PTransportService({
+    discoveryDir: join(dir, 'seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+    spoolDir: join(dir, 'seed-spool'),
+    acceptRelaySpool: true,
+  });
+  const targetId = generateNodeKeyPair().nodeId;
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+
+  for (const mode of ['reset', 'truncated'] as const) {
+    const server = createServer(socket => {
+      socket.once('data', () => {
+        if (mode === 'reset') {
+          socket.resetAndDestroy();
+        } else {
+          // Write partial packet header then close -> Truncated stream after confirmed write.
+          socket.write(Buffer.from([0, 0, 0, 40]));
+          socket.end();
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const badDirect = `127.0.0.1:${(server.address() as { port: number }).port}`;
+    t.after(() => server.close());
+
+    if (mode === 'reset') {
+      await seed.mountNetwork(network);
+      await sender.mountNetwork({ ...network, bootstrapPeers: [seed.endpointAddr!] });
+      t.after(async () => {
+        await Promise.all([sender.dispose(), seed.dispose()]);
+        await rm(dir, { recursive: true, force: true });
+      });
+    }
+    sender.registerPeerEndpoint(network.networkId, targetId, badDirect);
+    await assert.rejects(
+      sender.sendUnicast(network.networkId, targetId, Buffer.from(`post-write-${mode}`), {
+        timeoutMs: 2_000,
+        spoolIfOffline: true,
+        spoolKey: `post-write-${mode}`,
+      }),
+      (error: unknown) => {
+        assert.equal(error instanceof OfflinePeerSpooledError, false, `${mode} after confirmed write must not spool`);
+        assert.equal((error as { beforeSend?: boolean }).beforeSend, false, `${mode} after confirmed write must stay inDoubt`);
+        return true;
+      },
+    );
+    const seedMount = (seed as unknown as { mounts: Map<string, { relaySpool: Map<string, unknown[]> }> })
+      .mounts.get(network.networkId);
+    assert.equal(seedMount?.relaySpool.get(targetId)?.length ?? 0, 0, `${mode} must not create a relay spool entry`);
+  }
+});
+
+test('spool-enabled relay rejects invalid seedNodeId or mismatched spoolId and respects deadline across delayed readSpoolBlobs', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-spool-ack-and-budget-'));
+  const network = { networkId: 'spool-validate-net', passphrase: 'secret' };
+  const targetId = generateNodeKeyPair().nodeId;
+  const validSeedId = generateNodeKeyPair().nodeId;
+
+  let nextResponse: Record<string, unknown> = { spooled: true, seedNodeId: validSeedId, spoolId: 'wrong-spool-id' };
+  let relaySocketsOpened = 0;
+  const mockSeed = createServer(socket => {
+    relaySocketsOpened += 1;
+    let buffered = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < 4) return;
+      const len = buffered.readUInt32BE(0);
+      if (buffered.length < 4 + len) return;
+      const payload = Buffer.from(JSON.stringify(nextResponse));
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(payload.length, 0);
+      socket.end(Buffer.concat([header, payload]));
+    });
+  });
+  mockSeed.listen(0, '127.0.0.1');
+  await once(mockSeed, 'listening');
+  const mockSeedEndpoint = `127.0.0.1:${(mockSeed.address() as { port: number }).port}`;
+
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    mockSeed.close();
+    await sender.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sender.mountNetwork({ ...network, bootstrapPeers: [mockSeedEndpoint] });
+
+  // 1. Mismatched spoolId on a spool-enabled request is rejected as LocalDeliveryError.
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, targetId, Buffer.from('bad-spool-id'), {
+      timeoutMs: 2_000,
+      spoolIfOffline: true,
+      spoolKey: 'expected-key',
+    }),
+    (error: unknown) =>
+      error instanceof LocalDeliveryError &&
+      !(error instanceof OfflinePeerSpooledError) &&
+      /Invalid relay spool response/.test(error.message),
+  );
+
+  // 2. Non-ed25519 seedNodeId is also rejected as LocalDeliveryError.
+  nextResponse = { spooled: true, seedNodeId: 'not-a-node-id', spoolId: `${sender.localNodeId}:expected-key` };
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, targetId, Buffer.from('bad-seed-id'), {
+      timeoutMs: 2_000,
+      spoolIfOffline: true,
+      spoolKey: 'expected-key',
+    }),
+    (error: unknown) =>
+      error instanceof LocalDeliveryError &&
+      !(error instanceof OfflinePeerSpooledError) &&
+      /Invalid relay spool response/.test(error.message),
+  );
+
+  // 3. Delayed readSpoolBlobs that exceeds the exchange deadline aborts promptly at the deadline
+  //    without awaiting the full slow read or initiating a relay socket write.
+  const blobPath = join(dir, 'blob.bin');
+  await writeFile(blobPath, Buffer.from('blob-content'));
+  const shared = await sender.shareFile(blobPath);
+  const origReadSpoolBlobs = (sender as unknown as {
+    readSpoolBlobs: (hashes: readonly string[], emptyBytes: number) => Promise<{ blobs: Record<string, string>; complete: boolean }>;
+  }).readSpoolBlobs.bind(sender);
+  const readMock = t.mock.method(
+    sender as unknown as { readSpoolBlobs: typeof origReadSpoolBlobs },
+    'readSpoolBlobs',
+    async (hashes: readonly string[], emptyBytes: number) => {
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 1_500);
+        timer.unref?.();
+      });
+      return origReadSpoolBlobs(hashes, emptyBytes);
+    },
+  );
+  relaySocketsOpened = 0;
+  const startedPrep = performance.now();
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, targetId, Buffer.from('expired-during-blob-read'), {
+      timeoutMs: 120,
+      spoolIfOffline: true,
+      spoolKey: 'expired-prep',
+      spoolBlobHashes: [shared.blake3Hash],
+    }),
+    (error: unknown) => !(error instanceof OfflinePeerSpooledError),
+  );
+  const prepElapsed = performance.now() - startedPrep;
+  assert.ok(prepElapsed < 700, `delayed readSpoolBlobs must abort at the 120ms deadline (took ${Math.round(prepElapsed)}ms)`);
+  assert.equal(relaySocketsOpened, 0, 'expired exchange deadline during readSpoolBlobs must not initiate a relay write');
+  readMock.mock.restore();
+
+  // 4. Expiration before connect completes never clamps to 1ms or writes bytes onto the socket.
+  let wroteAfterExpiry = false;
+  let onWriteCalled = false;
+  const fakeSocket = new Socket();
+  fakeSocket.on('error', () => {});
+  fakeSocket.write = (() => { wroteAfterExpiry = true; return true; }) as unknown as Socket['write'];
+  const destroySpy = t.mock.method(fakeSocket, 'destroy');
+  const nowSpy = t.mock.method(Date, 'now');
+  let fakeNow = 10_000;
+  nowSpy.mock.mockImplementation(() => fakeNow);
+  try {
+    const stopWriting = (sender as unknown as {
+      writeOnConnect: (socket: Socket, wire: Buffer, timeoutMs: number, onWrite?: () => void) => () => void;
+    }).writeOnConnect(fakeSocket, Buffer.from('late-packet'), 50, () => { onWriteCalled = true; });
+    fakeNow = 10_100; // Deadline already expired before 'connect' fires.
+    fakeSocket.emit('connect');
+    stopWriting();
+  } finally {
+    nowSpy.mock.restore();
+  }
+  assert.equal(onWriteCalled, false, 'expired connect must not invoke onWrite');
+  assert.equal(wroteAfterExpiry, false, 'expired connect must not write bytes');
+  assert.ok(destroySpy.mock.callCount() >= 1, 'expired connect must destroy the socket');
+  assert.equal((destroySpy.mock.calls[0].arguments[0] as { code?: string } | undefined)?.code, 'ETIMEDOUT');
+});
+
+test('multi-seed relay timeout with fresh target beacon keeps second seed live-only and preserves inDoubt', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-multi-seed-timeout-'));
+  const network = { networkId: 'multi-seed-net', passphrase: 'secret' };
+  const keys = deriveNetworkKeys(network.networkId, network.passphrase);
+  const target = generateNodeKeyPair();
+
+  // Closed direct port (pre-connect ECONNREFUSED -> targetWriteStarted remains false).
+  const closedDirect = createServer();
+  closedDirect.listen(0, '127.0.0.1');
+  await once(closedDirect, 'listening');
+  const deadDirectEndpoint = `127.0.0.1:${(closedDirect.address() as { port: number }).port}`;
+  await new Promise<void>(resolve => closedDirect.close(() => resolve()));
+
+  // First relay seed accepts TCP and holds open past its slice -> DeliveryTimeoutError because target beacon is fresh.
+  const silentSockets = new Set<Socket>();
+  const silentSeed = createServer(socket => {
+    silentSockets.add(socket);
+    socket.once('close', () => silentSockets.delete(socket));
+  });
+  silentSeed.listen(0, '127.0.0.1');
+  await once(silentSeed, 'listening');
+  const silentSeedEndpoint = `127.0.0.1:${(silentSeed.address() as { port: number }).port}`;
+
+  // Second relay seed is spool-capable and does not know target; it must receive live-only `relay` (not `relay_send`).
+  const spoolSeed = new P2PTransportService({
+    discoveryDir: join(dir, 'spool-seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+    spoolDir: join(dir, 'spool-dir'),
+    acceptRelaySpool: true,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    for (const s of silentSockets) s.destroy();
+    silentSeed.close();
+    await Promise.all([sender.dispose(), spoolSeed.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await spoolSeed.mountNetwork(network);
+  await sender.mountNetwork({
+    ...network,
+    bootstrapPeers: [silentSeedEndpoint, spoolSeed.endpointAddr!],
+  });
+  // Seed a fresh beacon for target so silentSeed's timeout is classified as DeliveryTimeoutError.
+  const senderInternal = sender as unknown as {
+    learnWithMeta(frame: unknown, remoteHost?: string, viaSeed?: string): unknown;
+  };
+  senderInternal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: deadDirectEndpoint, expires: Date.now() + 10_000 }, keys, target.nodeId),
+    undefined,
+    silentSeedEndpoint,
+  );
+
+  const secondSeedTypes: string[] = [];
+  const spoolServer = (spoolSeed as unknown as { server: ReturnType<typeof createServer> }).server;
+  spoolServer.prependListener('connection', socket => {
+    let buffered = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < 4) return;
+      const len = buffered.readUInt32BE(0);
+      if (buffered.length < 4 + len) return;
+      socket.off('data', onData);
+      try {
+        const msg = JSON.parse(buffered.subarray(4, 4 + len).toString('utf8'));
+        if (msg?.type === 'relay' || msg?.type === 'relay_send') {
+          secondSeedTypes.push(msg.type);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    socket.on('data', onData);
+  });
+
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, target.nodeId, Buffer.from('multi-seed-in-doubt'), {
+      timeoutMs: 1_500,
+      spoolIfOffline: true,
+      spoolKey: 'multi-seed-key',
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof OfflinePeerSpooledError, false, 'second seed must not mask first-seed DeliveryTimeoutError with OfflinePeerSpooledError');
+      assert.equal(isDeliveryTimeoutFailure(error), true, 'first-seed DeliveryTimeoutError must be preserved');
+      assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
+      return true;
+    },
+  );
+  assert.deepEqual(secondSeedTypes, ['relay'], 'second seed after first-seed DeliveryTimeoutError must receive live-only relay');
+  const spoolMount = (spoolSeed as unknown as { mounts: Map<string, { relaySpool: Map<string, unknown[]> }> })
+    .mounts.get(network.networkId);
+  assert.equal(spoolMount?.relaySpool.get(target.nodeId)?.length ?? 0, 0, 'second seed must not create a spool entry');
 });
