@@ -536,7 +536,10 @@ interface Mount {
   keys: DerivedNetworkKeys;
   peers: Map<string, string>;
   /** Latest valid sealed discovery beacon per sender, including this node; gossiped to seeds. */
-  beacons: Map<string, { frame: SealedNetworkFrame; expires: number; tailscaleUntil?: number }>;
+  beacons: Map<
+    string,
+    { frame: SealedNetworkFrame; expires: number; tailscaleUntil?: number; lanUntil?: number }
+  >;
   /** Peer node -> seed endpoint that introduced or can relay to that peer. */
   relays: Map<string, string>;
   /** Tunnels peers opened towards this node, keyed by peer node, so relays can push back. */
@@ -571,15 +574,27 @@ function isPrivateLanIpv4Host(host: string): boolean {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-/** Whether `preferred` outranks `other` between Tailscale and private LAN on this host. */
-function outranksEndpointHost(
-  preferred: string,
-  other: string,
-  hasTailscale = Boolean(localTailscaleIpv4()),
+/**
+ * Single host-precedence rule between Tailscale (100.64/10) and private LAN:
+ * - Tailscale beats private LAN only on Tailscale hosts with a live direct Tailscale proof.
+ * - Private LAN beats Tailscale on non-Tailscale hosts, or on Tailscale hosts when a direct
+ *   LAN path is live and no direct Tailscale path has been observed (e.g. different tailnets).
+ * - Public IPv4 and DNS hosts always pass through.
+ */
+function shouldKeepExistingHost(
+  existingHost: string,
+  incomingHost: string,
+  hasLocalTailscale: boolean,
+  hasLiveTailscale: boolean,
+  hasLiveLan: boolean,
 ): boolean {
-  return hasTailscale
-    ? isTailscaleIpv4Host(preferred) && isPrivateLanIpv4Host(other)
-    : isPrivateLanIpv4Host(preferred) && isTailscaleIpv4Host(other);
+  if (isTailscaleIpv4Host(existingHost) && isPrivateLanIpv4Host(incomingHost)) {
+    return hasLocalTailscale && hasLiveTailscale;
+  }
+  if (isPrivateLanIpv4Host(existingHost) && isTailscaleIpv4Host(incomingHost)) {
+    return !hasLocalTailscale || (hasLiveLan && !hasLiveTailscale);
+  }
+  return false;
 }
 
 /** Shared by the listener and offline invite generation. */
@@ -971,16 +986,17 @@ export class P2PTransportService implements TransportService {
     const peers = mount.peers;
     const existing = peers.get(nodeId);
     const existingHost = existing ? parseEndpoint(existing).host : undefined;
-    // The transport owns endpoint reachability: preserve a routed Tailscale endpoint
-    // over private LAN only while a live Tailscale beacon proof is still valid (so
-    // post-prune / post-disconnect LAN recovery works cleanly), and symmetrically
-    // preserve private LAN over Tailscale on non-Tailscale hosts. Public IPv4 and DNS
-    // endpoints replace both.
+    const now = Date.now();
+    const beacon = mount.beacons.get(nodeId);
     const keepExistingHost =
       existingHost !== undefined &&
-      outranksEndpointHost(existingHost, parsed.host) &&
-      (!isTailscaleIpv4Host(existingHost) ||
-        (mount.beacons.get(nodeId)?.tailscaleUntil ?? 0) >= Date.now());
+      shouldKeepExistingHost(
+        existingHost,
+        parsed.host,
+        Boolean(localTailscaleIpv4()),
+        (beacon?.tailscaleUntil ?? 0) >= now,
+        (beacon?.lanUntil ?? 0) >= now,
+      );
     peers.set(
       nodeId,
       keepExistingHost ? `${existingHost}:${parsed.port}` : address,
@@ -1907,24 +1923,54 @@ export class P2PTransportService implements TransportService {
     }
     const effectiveViaSeed =
       viaSeed !== undefined && !this.isSelfEndpoint(viaSeed) ? viaSeed : undefined;
+    const now = Date.now();
     const current = m.beacons.get(frame.senderNodeId);
+    // Only direct packet arrival proves direct Tailscale or LAN reachability; an advertised
+    // 100.64/10 address arriving over LAN or via a relay must never mint tailscaleUntil.
+    const directRemoteHost =
+      effectiveViaSeed === undefined ? remoteHost?.replace(/^::ffff:/, '') : undefined;
+    const observedOverTailscale =
+      directRemoteHost !== undefined && isTailscaleIpv4Host(directRemoteHost);
+    const observedOverLan =
+      directRemoteHost !== undefined && isPrivateLanIpv4Host(directRemoteHost);
+    const tailscaleUntil = observedOverTailscale
+      ? Math.max(current?.tailscaleUntil ?? 0, beacon.expires)
+      : current?.tailscaleUntil;
+    const lanUntil = observedOverLan
+      ? Math.max(current?.lanUntil ?? 0, beacon.expires)
+      : current?.lanUntil;
+    const hasLocalTailscale = Boolean(localTailscaleIpv4());
+    const hasLiveTailscale = (tailscaleUntil ?? 0) >= now;
+    const hasLiveLan = (lanUntil ?? 0) >= now;
     if (current && beacon.expires <= current.expires) {
       // A fast relay seed can gossip a peer's lower-priority address ahead of the direct
       // packet from the same or an earlier generation. Upgrade only the host (preserving
       // the newer endpoint's port) when direct observation proves a better local path,
       // without rolling back expiry.
       if (effectiveViaSeed === undefined && remoteHost) {
+        if (tailscaleUntil !== undefined) {
+          current.tailscaleUntil = tailscaleUntil;
+        }
+        if (lanUntil !== undefined) {
+          current.lanUntil = lanUntil;
+        }
         const priorEndpoint = m.peers.get(frame.senderNodeId);
-        const observed = this.reachableEndpoint(beacon.endpointAddr, remoteHost);
+        const observed = this.reachableEndpoint(beacon.endpointAddr, remoteHost, hasLiveTailscale);
         try {
           const observedHost = parseEndpoint(observed).host;
-          if (isTailscaleIpv4Host(observedHost)) {
-            current.tailscaleUntil = Math.max(current.tailscaleUntil ?? 0, beacon.expires);
-          }
           if (priorEndpoint) {
             const priorParsed = parseEndpoint(priorEndpoint);
             const upgraded = `${observedHost.includes(':') ? `[${observedHost}]` : observedHost}:${priorParsed.port}`;
-            if (upgraded !== priorEndpoint && outranksEndpointHost(observedHost, priorParsed.host)) {
+            if (
+              upgraded !== priorEndpoint &&
+              shouldKeepExistingHost(
+                observedHost,
+                priorParsed.host,
+                hasLocalTailscale,
+                hasLiveTailscale,
+                hasLiveLan,
+              )
+            ) {
               this.registerPeerEndpoint(m.config.networkId, frame.senderNodeId, upgraded);
               m.relays.delete(frame.senderNodeId);
               if (m.peers.get(frame.senderNodeId) !== priorEndpoint) {
@@ -1942,21 +1988,18 @@ export class P2PTransportService implements TransportService {
       }
       return { mount: m, reply: beacon.reply === true };
     }
-    const now = Date.now();
     const hadFreshBeacon = (current?.expires ?? 0) >= now;
     const priorEndpoint = m.peers.get(frame.senderNodeId);
-    const observed = this.reachableEndpoint(beacon.endpointAddr, remoteHost);
-    const observedHost = parseEndpoint(observed).host;
-    const tailscaleUntil = isTailscaleIpv4Host(observedHost)
-      ? Math.max(current?.tailscaleUntil ?? 0, beacon.expires)
-      : current?.tailscaleUntil;
+    const observed = this.reachableEndpoint(beacon.endpointAddr, remoteHost, hasLiveTailscale);
+    parseEndpoint(observed);
     // Sealed discovery frames are the only beacon form a seed can gossip without
-    // being able to forge endpoints; keep the freshest one per sender and track when
-    // Tailscale reachability was last proven so LAN fallback works after Tailscale drops.
+    // being able to forge endpoints; keep the freshest one per sender and track direct
+    // Tailscale/LAN observation lifetimes separately from advertised addresses.
     m.beacons.set(frame.senderNodeId, {
       frame,
       expires: beacon.expires,
       ...(tailscaleUntil !== undefined ? { tailscaleUntil } : {}),
+      ...(lanUntil !== undefined ? { lanUntil } : {}),
     });
     this.registerPeerEndpoint(m.config.networkId, frame.senderNodeId, observed);
     const nextEndpoint = m.peers.get(frame.senderNodeId);
@@ -1990,12 +2033,16 @@ export class P2PTransportService implements TransportService {
   }
 
   /**
-   * Prefer the address we actually reached the peer on when it outranks the advertised
-   * host on this machine (routed 100.64/10 over private LAN on Tailscale hosts, and
-   * observed private LAN over 100.64/10 on non-Tailscale same-LAN hosts). Public IPv4
-   * and DNS endpoints stay untouched.
+   * Prefer the directly observed address when it outranks the advertised host on this
+   * machine (routed 100.64/10 over private LAN on Tailscale hosts; observed private LAN
+   * over 100.64/10 on non-Tailscale hosts or when no live direct Tailscale proof exists).
+   * Public IPv4 and DNS endpoints stay untouched.
    */
-  private reachableEndpoint(endpointAddr: string, remoteHost?: string): string {
+  private reachableEndpoint(
+    endpointAddr: string,
+    remoteHost?: string,
+    hasLiveTailscale = false,
+  ): string {
     const host = remoteHost?.replace(/^::ffff:/, '');
     if (!host || host === '127.0.0.1' || host === '0.0.0.0') {
       return endpointAddr;
@@ -2009,7 +2056,16 @@ export class P2PTransportService implements TransportService {
     if (parsed.host === '127.0.0.1') {
       return endpointAddr;
     }
-    if (outranksEndpointHost(host, parsed.host) || parsed.host === host) {
+    if (
+      shouldKeepExistingHost(
+        host,
+        parsed.host,
+        Boolean(localTailscaleIpv4()),
+        hasLiveTailscale || isTailscaleIpv4Host(host),
+        isPrivateLanIpv4Host(host),
+      ) ||
+      parsed.host === host
+    ) {
       return `${host.includes(':') ? `[${host}]` : host}:${parsed.port}`;
     }
     return endpointAddr;
@@ -2240,9 +2296,14 @@ export class P2PTransportService implements TransportService {
     // direct RPCs keep their full post-connect budget (e.g. fetching large attachments).
     const fallbacks = this.peerFallbacks(target, [m]);
     let lastError: Error = new PeerUnreachableError(target, `Unknown peer: ${target}`);
-    // Preserve the typed delivery timeout across fallback failures. Write evidence
-    // separately tracks uncertainty on every leg, including relay-only exchanges.
+    // Preserve the typed delivery timeout and any confirmed target-side write across
+    // fallback legs so a later relay spool can never erase target execution uncertainty.
     let targetDeliveryTimeout: Error | undefined;
+    let targetWriteStarted = false;
+    const onTargetWrite = () => {
+      targetWriteStarted = true;
+      onWrite?.();
+    };
     if (address) {
       try {
         return await this.directExchange(
@@ -2253,7 +2314,7 @@ export class P2PTransportService implements TransportService {
           fallbacks.length
             ? Math.max(1, Math.floor(remaining() / (fallbacks.length + 1)))
             : remaining(),
-          onWrite,
+          onTargetWrite,
         );
       } catch (error) {
         lastError = asError(error);
@@ -2281,6 +2342,7 @@ export class P2PTransportService implements TransportService {
       // Split what is left across the fallbacks still untried: a blackholed seed must never
       // starve a live seed behind it, and the total still obeys the caller's deadline.
       const attemptTimeoutMs = Math.max(1, Math.floor(remaining() / (fallbacks.length - index)));
+      const attemptDeadline = Math.min(deadline, Date.now() + attemptTimeoutMs);
       try {
         if ('tunnel' in fallback) {
           // A tunnel whose peer beacon expired may be a dead half-open socket: bound the
@@ -2289,12 +2351,20 @@ export class P2PTransportService implements TransportService {
             (m.beacons.get(target)?.expires ?? 0) >= Date.now()
               ? attemptTimeoutMs
               : Math.min(attemptTimeoutMs, RELAY_CONNECT_TIMEOUT_MS);
-          return await this.exchangeOverTunnel(m, target, fallback.tunnel, frame, tunnelTimeoutMs, onWrite);
+          return await this.exchangeOverTunnel(
+            m,
+            target,
+            fallback.tunnel,
+            frame,
+            tunnelTimeoutMs,
+            onTargetWrite,
+          );
         }
-        // Once a connected direct/tunnel write timed out awaiting a receipt, keep
-        // subsequent relay failover live-only so OfflinePeerSpooledError never masks
-        // an in-doubt DeliveryTimeoutError or creates redundant offline spool entries.
-        const allowSpool = options.spoolIfOffline === true && targetDeliveryTimeout === undefined;
+        // Once a connected direct/tunnel leg already wrote bytes to the target (whether it
+        // ended in DeliveryTimeoutError, ECONNRESET, or Truncated stream), keep subsequent
+        // relay failover live-only so OfflinePeerSpooledError never clears inDoubt or
+        // creates redundant offline spool entries.
+        const allowSpool = options.spoolIfOffline === true && !targetWriteStarted;
         const attachmentPacket = allowSpool && options.blobHashes?.length
           ? await (blobs ??= this.readSpoolBlobs(
               options.blobHashes,
@@ -2309,12 +2379,20 @@ export class P2PTransportService implements TransportService {
               })),
             ))
           : { blobs: {}, complete: true };
+        const remainingAttemptMs = Math.min(attemptDeadline, deadline) - Date.now();
+        if (remainingAttemptMs <= 0) {
+          lastError = Object.assign(new Error('Relay transport timeout'), { code: 'ETIMEDOUT' });
+          if (Date.now() >= deadline) {
+            break;
+          }
+          continue;
+        }
         return await this.relayExchange(
           m,
           fallback.seed,
           target,
           frame,
-          attemptTimeoutMs,
+          remainingAttemptMs,
           allowSpool
             ? {
                 // An incomplete offer (an attachment exceeds one frame) stays live-only: the
@@ -2332,8 +2410,8 @@ export class P2PTransportService implements TransportService {
         // A confirmed spool is a successful handoff to durable relay storage: never try a
         // second seed, which would duplicate entries and extend the caller's latency.
         // Defense in depth: never let OfflinePeerSpooledError mask an earlier in-doubt
-        // targetDeliveryTimeout.
-        if (error instanceof OfflinePeerSpooledError && targetDeliveryTimeout === undefined) {
+        // target write.
+        if (error instanceof OfflinePeerSpooledError && !targetWriteStarted) {
           throw error;
         }
         // Local attachment/framing/protocol failures are deterministic and must surface
@@ -2634,10 +2712,12 @@ export class P2PTransportService implements TransportService {
         if (options.spoolIfOffline !== true) {
           throw new LocalDeliveryError('Unexpected relay spool response');
         }
-        if (response.seedNodeId === this.localNodeId) {
-          throw new LocalDeliveryError('Invalid relay spool response');
-        }
-        if (typeof response.seedNodeId !== 'string' || typeof response.spoolId !== 'string') {
+        if (
+          typeof response.seedNodeId !== 'string' ||
+          !/^ed25519:[0-9a-f]{64}$/.test(response.seedNodeId) ||
+          response.seedNodeId === this.localNodeId ||
+          response.spoolId !== this.relaySpoolEntryId(frame, options.spoolKey)
+        ) {
           throw new LocalDeliveryError('Invalid relay spool response');
         }
         throw new OfflinePeerSpooledError(target, response.seedNodeId, response.spoolId);

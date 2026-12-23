@@ -1503,6 +1503,34 @@ test('Tailscale peer protects against LAN oscillation while fresh and recovers t
     '192.168.1.3:45875',
     'after >30s sleep prune, a fresh LAN NodeCard must replace stale Tailscale host and port',
   );
+
+  // Also verify two same-LAN machines on DIFFERENT tailnets (both have local Tailscale
+  // interfaces and advertise 100.64/10, but never observe direct Tailscale packets from
+  // each other): LAN beacon arrives without minting tailscaleUntil, rewrites to observed
+  // LAN IP, and is protected against the peer's advertised 100.64/10 NodeCard.
+  const otherTailnetPeer = generateNodeKeyPair();
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.99.9:45874', expires: now + 10_000 }, keys, otherTailnetPeer.nodeId),
+    '192.168.1.44',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(otherTailnetPeer.nodeId), '192.168.1.44:45874');
+  assert.equal(
+    tsMount.beacons.get(otherTailnetPeer.nodeId)?.tailscaleUntil,
+    undefined,
+    'advertised Tailscale address arriving over LAN must never mint tailscaleUntil',
+  );
+  transport.registerPeerEndpoint('team', otherTailnetPeer.nodeId, '100.64.99.9:45875');
+  assert.equal(
+    transport.listPeerEndpoints('team').get(otherTailnetPeer.nodeId),
+    '192.168.1.44:45875',
+    'unproven Tailscale NodeCard must not clobber a directly observed same-LAN endpoint',
+  );
+  // Once the same peer IS observed directly over Tailscale, it upgrades cleanly to Tailscale.
+  internal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: '100.64.99.9:45875', expires: now + 11_000 }, keys, otherTailnetPeer.nodeId),
+    '100.64.99.9',
+  );
+  assert.equal(transport.listPeerEndpoints('team').get(otherTailnetPeer.nodeId), '100.64.99.9:45875');
 });
 
 test('unsolicited { spooled: true } on live-only relay fails immediately as LocalDeliveryError without trying next seed', { timeout: 15_000 }, async t => {
@@ -1688,4 +1716,161 @@ test('trickling direct endpoint is cut off at the absolute slice deadline so fal
   assert.equal(Buffer.from(reply).toString('utf8'), 'fallback-after-trickle');
   // 2000ms budget with 1 fallback -> 1000ms direct slice; must fail over cleanly within 2s.
   assert.ok(elapsed < 2_000, `trickling direct peer burned ${Math.round(elapsed)}ms of a 2000ms budget`);
+});
+
+test('post-write ECONNRESET and truncated direct responses stay live-only on fallback relay without spooling', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-post-write-reset-'));
+  const network = { networkId: 'post-write-net', passphrase: 'secret' };
+  const seed = new P2PTransportService({
+    discoveryDir: join(dir, 'seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+    spoolDir: join(dir, 'seed-spool'),
+    acceptRelaySpool: true,
+  });
+  const targetId = generateNodeKeyPair().nodeId;
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+
+  for (const mode of ['reset', 'truncated'] as const) {
+    const server = createServer(socket => {
+      socket.once('data', () => {
+        if (mode === 'reset') {
+          socket.resetAndDestroy();
+        } else {
+          // Write partial packet header then close -> Truncated stream after confirmed write.
+          socket.write(Buffer.from([0, 0, 0, 40]));
+          socket.end();
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const badDirect = `127.0.0.1:${(server.address() as { port: number }).port}`;
+    t.after(() => server.close());
+
+    if (mode === 'reset') {
+      await seed.mountNetwork(network);
+      await sender.mountNetwork({ ...network, bootstrapPeers: [seed.endpointAddr!] });
+      t.after(async () => {
+        await Promise.all([sender.dispose(), seed.dispose()]);
+        await rm(dir, { recursive: true, force: true });
+      });
+    }
+    sender.registerPeerEndpoint(network.networkId, targetId, badDirect);
+    await assert.rejects(
+      sender.sendUnicast(network.networkId, targetId, Buffer.from(`post-write-${mode}`), {
+        timeoutMs: 2_000,
+        spoolIfOffline: true,
+        spoolKey: `post-write-${mode}`,
+      }),
+      (error: unknown) => {
+        assert.equal(error instanceof OfflinePeerSpooledError, false, `${mode} after confirmed write must not spool`);
+        assert.equal((error as { beforeSend?: boolean }).beforeSend, false, `${mode} after confirmed write must stay inDoubt`);
+        return true;
+      },
+    );
+    const seedMount = (seed as unknown as { mounts: Map<string, { relaySpool: Map<string, unknown[]> }> })
+      .mounts.get(network.networkId);
+    assert.equal(seedMount?.relaySpool.get(targetId)?.length ?? 0, 0, `${mode} must not create a relay spool entry`);
+  }
+});
+
+test('spool-enabled relay rejects invalid seedNodeId or mismatched spoolId and respects deadline across delayed readSpoolBlobs', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-spool-ack-and-budget-'));
+  const network = { networkId: 'spool-validate-net', passphrase: 'secret' };
+  const targetId = generateNodeKeyPair().nodeId;
+  const validSeedId = generateNodeKeyPair().nodeId;
+
+  let nextResponse: Record<string, unknown> = { spooled: true, seedNodeId: validSeedId, spoolId: 'wrong-spool-id' };
+  let relaySocketsOpened = 0;
+  const mockSeed = createServer(socket => {
+    relaySocketsOpened += 1;
+    let buffered = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < 4) return;
+      const len = buffered.readUInt32BE(0);
+      if (buffered.length < 4 + len) return;
+      const payload = Buffer.from(JSON.stringify(nextResponse));
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(payload.length, 0);
+      socket.end(Buffer.concat([header, payload]));
+    });
+  });
+  mockSeed.listen(0, '127.0.0.1');
+  await once(mockSeed, 'listening');
+  const mockSeedEndpoint = `127.0.0.1:${(mockSeed.address() as { port: number }).port}`;
+
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    mockSeed.close();
+    await sender.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sender.mountNetwork({ ...network, bootstrapPeers: [mockSeedEndpoint] });
+
+  // 1. Mismatched spoolId on a spool-enabled request is rejected as LocalDeliveryError.
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, targetId, Buffer.from('bad-spool-id'), {
+      timeoutMs: 2_000,
+      spoolIfOffline: true,
+      spoolKey: 'expected-key',
+    }),
+    (error: unknown) =>
+      error instanceof LocalDeliveryError &&
+      !(error instanceof OfflinePeerSpooledError) &&
+      /Invalid relay spool response/.test(error.message),
+  );
+
+  // 2. Non-ed25519 seedNodeId is also rejected as LocalDeliveryError.
+  nextResponse = { spooled: true, seedNodeId: 'not-a-node-id', spoolId: `${sender.localNodeId}:expected-key` };
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, targetId, Buffer.from('bad-seed-id'), {
+      timeoutMs: 2_000,
+      spoolIfOffline: true,
+      spoolKey: 'expected-key',
+    }),
+    (error: unknown) =>
+      error instanceof LocalDeliveryError &&
+      !(error instanceof OfflinePeerSpooledError) &&
+      /Invalid relay spool response/.test(error.message),
+  );
+
+  // 3. Delayed readSpoolBlobs that consumes the whole exchange deadline must NOT open a relay socket.
+  const blobPath = join(dir, 'blob.bin');
+  await writeFile(blobPath, Buffer.from('blob-content'));
+  const shared = await sender.shareFile(blobPath);
+  const origReadSpoolBlobs = (sender as unknown as {
+    readSpoolBlobs: (hashes: readonly string[], emptyBytes: number) => Promise<{ blobs: Record<string, string>; complete: boolean }>;
+  }).readSpoolBlobs.bind(sender);
+  t.mock.method(
+    sender as unknown as { readSpoolBlobs: typeof origReadSpoolBlobs },
+    'readSpoolBlobs',
+    async (hashes: readonly string[], emptyBytes: number) => {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      return origReadSpoolBlobs(hashes, emptyBytes);
+    },
+  );
+  relaySocketsOpened = 0;
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, targetId, Buffer.from('expired-during-blob-read'), {
+      timeoutMs: 120,
+      spoolIfOffline: true,
+      spoolKey: 'expired-prep',
+      spoolBlobHashes: [shared.blake3Hash],
+    }),
+    (error: unknown) => !(error instanceof OfflinePeerSpooledError),
+  );
+  assert.equal(relaySocketsOpened, 0, 'expired exchange deadline during readSpoolBlobs must not initiate a relay write');
 });
