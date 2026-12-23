@@ -1847,22 +1847,27 @@ test('spool-enabled relay rejects invalid seedNodeId or mismatched spoolId and r
       /Invalid relay spool response/.test(error.message),
   );
 
-  // 3. Delayed readSpoolBlobs that consumes the whole exchange deadline must NOT open a relay socket.
+  // 3. Delayed readSpoolBlobs that exceeds the exchange deadline aborts promptly at the deadline
+  //    without awaiting the full slow read or initiating a relay socket write.
   const blobPath = join(dir, 'blob.bin');
   await writeFile(blobPath, Buffer.from('blob-content'));
   const shared = await sender.shareFile(blobPath);
   const origReadSpoolBlobs = (sender as unknown as {
     readSpoolBlobs: (hashes: readonly string[], emptyBytes: number) => Promise<{ blobs: Record<string, string>; complete: boolean }>;
   }).readSpoolBlobs.bind(sender);
-  t.mock.method(
+  const readMock = t.mock.method(
     sender as unknown as { readSpoolBlobs: typeof origReadSpoolBlobs },
     'readSpoolBlobs',
     async (hashes: readonly string[], emptyBytes: number) => {
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 1_500);
+        timer.unref?.();
+      });
       return origReadSpoolBlobs(hashes, emptyBytes);
     },
   );
   relaySocketsOpened = 0;
+  const startedPrep = performance.now();
   await assert.rejects(
     sender.sendUnicast(network.networkId, targetId, Buffer.from('expired-during-blob-read'), {
       timeoutMs: 120,
@@ -1872,5 +1877,134 @@ test('spool-enabled relay rejects invalid seedNodeId or mismatched spoolId and r
     }),
     (error: unknown) => !(error instanceof OfflinePeerSpooledError),
   );
+  const prepElapsed = performance.now() - startedPrep;
+  assert.ok(prepElapsed < 700, `delayed readSpoolBlobs must abort at the 120ms deadline (took ${Math.round(prepElapsed)}ms)`);
   assert.equal(relaySocketsOpened, 0, 'expired exchange deadline during readSpoolBlobs must not initiate a relay write');
+  readMock.mock.restore();
+
+  // 4. Expiration before connect completes never clamps to 1ms or writes bytes onto the socket.
+  let wroteAfterExpiry = false;
+  let onWriteCalled = false;
+  const fakeSocket = new Socket();
+  fakeSocket.on('error', () => {});
+  fakeSocket.write = (() => { wroteAfterExpiry = true; return true; }) as unknown as Socket['write'];
+  const destroySpy = t.mock.method(fakeSocket, 'destroy');
+  const nowSpy = t.mock.method(Date, 'now');
+  let fakeNow = 10_000;
+  nowSpy.mock.mockImplementation(() => fakeNow);
+  try {
+    const stopWriting = (sender as unknown as {
+      writeOnConnect: (socket: Socket, wire: Buffer, timeoutMs: number, onWrite?: () => void) => () => void;
+    }).writeOnConnect(fakeSocket, Buffer.from('late-packet'), 50, () => { onWriteCalled = true; });
+    fakeNow = 10_100; // Deadline already expired before 'connect' fires.
+    fakeSocket.emit('connect');
+    stopWriting();
+  } finally {
+    nowSpy.mock.restore();
+  }
+  assert.equal(onWriteCalled, false, 'expired connect must not invoke onWrite');
+  assert.equal(wroteAfterExpiry, false, 'expired connect must not write bytes');
+  assert.ok(destroySpy.mock.callCount() >= 1, 'expired connect must destroy the socket');
+  assert.equal((destroySpy.mock.calls[0].arguments[0] as { code?: string } | undefined)?.code, 'ETIMEDOUT');
+});
+
+test('multi-seed relay timeout with fresh target beacon keeps second seed live-only and preserves inDoubt', { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dealer-multi-seed-timeout-'));
+  const network = { networkId: 'multi-seed-net', passphrase: 'secret' };
+  const keys = deriveNetworkKeys(network.networkId, network.passphrase);
+  const target = generateNodeKeyPair();
+
+  // Closed direct port (pre-connect ECONNREFUSED -> targetWriteStarted remains false).
+  const closedDirect = createServer();
+  closedDirect.listen(0, '127.0.0.1');
+  await once(closedDirect, 'listening');
+  const deadDirectEndpoint = `127.0.0.1:${(closedDirect.address() as { port: number }).port}`;
+  await new Promise<void>(resolve => closedDirect.close(() => resolve()));
+
+  // First relay seed accepts TCP and holds open past its slice -> DeliveryTimeoutError because target beacon is fresh.
+  const silentSockets = new Set<Socket>();
+  const silentSeed = createServer(socket => {
+    silentSockets.add(socket);
+    socket.once('close', () => silentSockets.delete(socket));
+  });
+  silentSeed.listen(0, '127.0.0.1');
+  await once(silentSeed, 'listening');
+  const silentSeedEndpoint = `127.0.0.1:${(silentSeed.address() as { port: number }).port}`;
+
+  // Second relay seed is spool-capable and does not know target; it must receive live-only `relay` (not `relay_send`).
+  const spoolSeed = new P2PTransportService({
+    discoveryDir: join(dir, 'spool-seed'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+    spoolDir: join(dir, 'spool-dir'),
+    acceptRelaySpool: true,
+  });
+  const sender = new P2PTransportService({
+    discoveryDir: join(dir, 'sender'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    for (const s of silentSockets) s.destroy();
+    silentSeed.close();
+    await Promise.all([sender.dispose(), spoolSeed.dispose()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await spoolSeed.mountNetwork(network);
+  await sender.mountNetwork({
+    ...network,
+    bootstrapPeers: [silentSeedEndpoint, spoolSeed.endpointAddr!],
+  });
+  // Seed a fresh beacon for target so silentSeed's timeout is classified as DeliveryTimeoutError.
+  const senderInternal = sender as unknown as {
+    learnWithMeta(frame: unknown, remoteHost?: string, viaSeed?: string): unknown;
+  };
+  senderInternal.learnWithMeta(
+    sealNetworkFrame({ type: 'discovery', endpointAddr: deadDirectEndpoint, expires: Date.now() + 10_000 }, keys, target.nodeId),
+    undefined,
+    silentSeedEndpoint,
+  );
+
+  const secondSeedTypes: string[] = [];
+  const spoolServer = (spoolSeed as unknown as { server: ReturnType<typeof createServer> }).server;
+  spoolServer.prependListener('connection', socket => {
+    let buffered = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < 4) return;
+      const len = buffered.readUInt32BE(0);
+      if (buffered.length < 4 + len) return;
+      socket.off('data', onData);
+      try {
+        const msg = JSON.parse(buffered.subarray(4, 4 + len).toString('utf8'));
+        if (msg?.type === 'relay' || msg?.type === 'relay_send') {
+          secondSeedTypes.push(msg.type);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    socket.on('data', onData);
+  });
+
+  await assert.rejects(
+    sender.sendUnicast(network.networkId, target.nodeId, Buffer.from('multi-seed-in-doubt'), {
+      timeoutMs: 1_500,
+      spoolIfOffline: true,
+      spoolKey: 'multi-seed-key',
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof OfflinePeerSpooledError, false, 'second seed must not mask first-seed DeliveryTimeoutError with OfflinePeerSpooledError');
+      assert.equal(isDeliveryTimeoutFailure(error), true, 'first-seed DeliveryTimeoutError must be preserved');
+      assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
+      return true;
+    },
+  );
+  assert.deepEqual(secondSeedTypes, ['relay'], 'second seed after first-seed DeliveryTimeoutError must receive live-only relay');
+  const spoolMount = (spoolSeed as unknown as { mounts: Map<string, { relaySpool: Map<string, unknown[]> }> })
+    .mounts.get(network.networkId);
+  assert.equal(spoolMount?.relaySpool.get(target.nodeId)?.length ?? 0, 0, 'second seed must not create a spool entry');
 });

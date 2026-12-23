@@ -2360,24 +2360,43 @@ export class P2PTransportService implements TransportService {
             onTargetWrite,
           );
         }
-        // Once a connected direct/tunnel leg already wrote bytes to the target (whether it
-        // ended in DeliveryTimeoutError, ECONNRESET, or Truncated stream), keep subsequent
-        // relay failover live-only so OfflinePeerSpooledError never clears inDoubt or
-        // creates redundant offline spool entries.
-        const allowSpool = options.spoolIfOffline === true && !targetWriteStarted;
+        // Once a connected direct/tunnel leg already wrote bytes to the target OR an earlier
+        // relay timed out against a fresh target beacon (targetDeliveryTimeout), keep
+        // subsequent relay failover live-only so OfflinePeerSpooledError never clears
+        // inDoubt or creates redundant offline spool entries.
+        const allowSpool =
+          options.spoolIfOffline === true &&
+          !targetWriteStarted &&
+          targetDeliveryTimeout === undefined;
         const attachmentPacket = allowSpool && options.blobHashes?.length
-          ? await (blobs ??= this.readSpoolBlobs(
-              options.blobHashes,
-              Buffer.byteLength(JSON.stringify({
-                type: 'relay_send',
-                networkId: m.config.networkId,
-                target,
-                frame,
-                spoolIfOffline: true,
-                ...(options.spoolKey !== undefined ? { spoolKey: options.spoolKey } : {}),
-                blobs: {},
-              })),
-            ))
+          ? await new Promise<{ blobs: Record<string, string>; complete: boolean }>((resolve, reject) => {
+              const work = (blobs ??= this.readSpoolBlobs(
+                options.blobHashes!,
+                Buffer.byteLength(JSON.stringify({
+                  type: 'relay_send',
+                  networkId: m.config.networkId,
+                  target,
+                  frame,
+                  spoolIfOffline: true,
+                  ...(options.spoolKey !== undefined ? { spoolKey: options.spoolKey } : {}),
+                  blobs: {},
+                })),
+              ));
+              const leftMs = attemptDeadline - Date.now();
+              if (leftMs <= 0) {
+                work.catch(() => {});
+                reject(Object.assign(new Error('Relay transport timeout'), { code: 'ETIMEDOUT' }));
+                return;
+              }
+              const timer = setTimeout(() => {
+                work.catch(() => {});
+                reject(Object.assign(new Error('Relay transport timeout'), { code: 'ETIMEDOUT' }));
+              }, leftMs);
+              work.then(
+                value => { clearTimeout(timer); resolve(value); },
+                error => { clearTimeout(timer); reject(error); },
+              );
+            })
           : { blobs: {}, complete: true };
         const remainingAttemptMs = Math.min(attemptDeadline, deadline) - Date.now();
         if (remainingAttemptMs <= 0) {
@@ -2410,8 +2429,12 @@ export class P2PTransportService implements TransportService {
         // A confirmed spool is a successful handoff to durable relay storage: never try a
         // second seed, which would duplicate entries and extend the caller's latency.
         // Defense in depth: never let OfflinePeerSpooledError mask an earlier in-doubt
-        // target write.
-        if (error instanceof OfflinePeerSpooledError && !targetWriteStarted) {
+        // target write or delivery timeout.
+        if (
+          error instanceof OfflinePeerSpooledError &&
+          !targetWriteStarted &&
+          targetDeliveryTimeout === undefined
+        ) {
           throw error;
         }
         // Local attachment/framing/protocol failures are deterministic and must surface
@@ -2550,8 +2573,12 @@ export class P2PTransportService implements TransportService {
   ): () => void {
     // track owns timeout classification; disable its idle timer until TCP connects, then
     // enforce an absolute RPC deadline so a trickling peer cannot reset and starve fallbacks.
-    const startedAt = Date.now();
+    const deadline = Date.now() + timeoutMs;
     socket.setTimeout(0);
+    if (timeoutMs <= 0) {
+      socket.destroy(Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }));
+      return () => {};
+    }
     let rpcTimer: ReturnType<typeof setTimeout> | undefined;
     const clearTimers = () => {
       clearTimeout(connectTimer);
@@ -2565,7 +2592,11 @@ export class P2PTransportService implements TransportService {
     }, Math.max(1, Math.min(timeoutMs, RELAY_CONNECT_TIMEOUT_MS)));
     const onConnect = () => {
       clearTimeout(connectTimer);
-      const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        socket.destroy(Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }));
+        return;
+      }
       rpcTimer = setTimeout(() => {
         rpcTimer = undefined;
         socket.emit('timeout');
@@ -2647,7 +2678,7 @@ export class P2PTransportService implements TransportService {
     options: { spoolIfOffline?: boolean; spoolKey?: string; blobs?: Record<string, string> } = {},
     onWrite?: () => void,
   ): Promise<Uint8Array> {
-    const startedAt = Date.now();
+    const deadline = Date.now() + timeoutMs;
     const wirePacket = packet({
       // Use the original verb for a live send so older seeds can still forward it.
       type: options.spoolIfOffline ? 'relay_send' : 'relay',
@@ -2658,6 +2689,10 @@ export class P2PTransportService implements TransportService {
       ...(options.spoolKey !== undefined ? { spoolKey: options.spoolKey } : {}),
       ...(options.blobs && Object.keys(options.blobs).length ? { blobs: options.blobs } : {}),
     });
+    const remainingBeforeConnectMs = deadline - Date.now();
+    if (remainingBeforeConnectMs <= 0) {
+      throw Object.assign(new Error('Relay transport timeout'), { code: 'ETIMEDOUT' });
+    }
     const socket = this.track(
       createConnection(parseEndpoint(seed)),
       () =>
@@ -2669,7 +2704,12 @@ export class P2PTransportService implements TransportService {
     );
     let hopWriteStarted = false;
     let provenSelfRelay = false;
-    const stopWriting = this.writeOnConnect(socket, wirePacket, timeoutMs, () => { hopWriteStarted = true; });
+    const stopWriting = this.writeOnConnect(
+      socket,
+      wirePacket,
+      remainingBeforeConnectMs,
+      () => { hopWriteStarted = true; },
+    );
     try {
       this.inFlightSelfNonces.add(frame.nonce);
       let response: any;
@@ -2686,7 +2726,7 @@ export class P2PTransportService implements TransportService {
           (error as Error | undefined)?.message === 'Truncated stream'
         ) {
           const hasFreshBeacon = (m.beacons.get(target)?.expires ?? 0) >= Date.now();
-          const remainingMs = timeoutMs - (Date.now() - startedAt);
+          const remainingMs = deadline - Date.now();
           if (hasFreshBeacon && remainingMs > 0) {
             socket.destroy();
             return await this.relayExchange(m, seed, target, frame, remainingMs, {}, onWrite);
