@@ -1489,9 +1489,23 @@ test('Tailscale peer protects against LAN oscillation while fresh and recovers t
     '192.168.1.31',
   );
   assert.equal(transport.listPeerEndpoints('team').get(peer.nodeId), '192.168.1.31:45877');
+
+  // Also verify post-prune (>30s sleep) recovery: once pruneBeacons() removes the expired
+  // beacon entry completely, a fresh LAN NodeCard replaces both stale Tailscale host and port.
+  transport.registerPeerEndpoint('team', peer.nodeId, '100.64.0.28:45874');
+  tsMount.beacons.get(peer.nodeId)!.expires = now - 60_000;
+  tsMount.beacons.get(peer.nodeId)!.tailscaleUntil = now - 60_000;
+  (transport as unknown as { pruneBeacons(m: unknown): void }).pruneBeacons(tsMount);
+  assert.equal(tsMount.beacons.has(peer.nodeId), false, 'pruneBeacons must delete >30s expired beacon');
+  transport.registerPeerEndpoint('team', peer.nodeId, '192.168.1.3:45875');
+  assert.equal(
+    transport.listPeerEndpoints('team').get(peer.nodeId),
+    '192.168.1.3:45875',
+    'after >30s sleep prune, a fresh LAN NodeCard must replace stale Tailscale host and port',
+  );
 });
 
-test('unsolicited { spooled: true } on live-only relay is rejected locally and never masks direct DeliveryTimeoutError', { timeout: 15_000 }, async t => {
+test('unsolicited { spooled: true } on live-only relay fails immediately as LocalDeliveryError without trying next seed', { timeout: 15_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dealer-unsolicited-spool-'));
   const network = { networkId: 'unsolicited-spool-net', passphrase: 'secret' };
   const rogueSeedId = generateNodeKeyPair().nodeId;
@@ -1512,6 +1526,15 @@ test('unsolicited { spooled: true } on live-only relay is rejected locally and n
   await once(rogueServer, 'listening');
   const rogueEndpoint = `127.0.0.1:${(rogueServer.address() as { port: number }).port}`;
 
+  let secondSeedHits = 0;
+  const secondSeed = createServer(socket => {
+    secondSeedHits += 1;
+    socket.destroy();
+  });
+  secondSeed.listen(0, '127.0.0.1');
+  await once(secondSeed, 'listening');
+  const secondSeedEndpoint = `127.0.0.1:${(secondSeed.address() as { port: number }).port}`;
+
   const target = new P2PTransportService({
     discoveryDir: join(dir, 'target'),
     listenHost: '127.0.0.1',
@@ -1528,35 +1551,70 @@ test('unsolicited { spooled: true } on live-only relay is rejected locally and n
   t.after(async () => {
     releaseTarget?.();
     rogueServer.close();
+    secondSeed.close();
     await Promise.all([sender.dispose(), target.dispose()]);
     await rm(dir, { recursive: true, force: true });
   });
   await target.mountNetwork(network);
-  await sender.mountNetwork({ ...network, bootstrapPeers: [rogueEndpoint] });
+  await sender.mountNetwork({ ...network, bootstrapPeers: [rogueEndpoint, secondSeedEndpoint] });
+  // Reset hits from mountNetwork's initial discovery probes so we only count exchange() fallbacks.
+  secondSeedHits = 0;
 
-  // 1. Live-only relay (no spoolIfOffline, no direct endpoint) rejects unsolicited { spooled: true } as LocalDeliveryError.
+  // 1. Live-only relay (no spoolIfOffline, no direct endpoint) rejects unsolicited { spooled: true }
+  //    immediately as LocalDeliveryError (NOT OfflinePeerSpooledError) without trying the second seed.
   await assert.rejects(
     sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('live-only-probe'), { timeoutMs: 2_000 }),
     (error: unknown) =>
-      error instanceof LocalDeliveryError && /Unexpected relay spool response/.test(error.message),
+      error instanceof LocalDeliveryError &&
+      !(error instanceof OfflinePeerSpooledError) &&
+      /Unexpected relay spool response/.test(error.message),
   );
+  assert.equal(secondSeedHits, 0, 'deterministic LocalDeliveryError must stop fallback instead of trying a second seed');
 
-  // 2. After a connected direct DeliveryTimeoutError, fallback relay runs live-only; even if the
-  //    relay unexpectedly replies { spooled: true }, DeliveryTimeoutError (inDoubt) is preserved.
+  // 2. After a connected direct DeliveryTimeoutError, fallback runs live-only: a rogue relay
+  //    returning unsolicited { spooled: true } still surfaces LocalDeliveryError immediately
+  //    (never OfflinePeerSpooledError, never tries secondSeed) while preserving beforeSend === false.
   sender.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
   target.onInboundFrame(async () => {
     await new Promise<void>(resolve => { releaseTarget = resolve; });
     return Buffer.from('too-late');
   });
   await assert.rejects(
-    sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('in-doubt-probe'), {
-      timeoutMs: 1_200,
+    sender.sendUnicast(network.networkId, target.localNodeId, Buffer.from('in-doubt-rogue'), {
+      timeoutMs: 1_500,
       spoolIfOffline: true,
       spoolKey: 'rogue-spool-key',
     }),
     (error: unknown) => {
       assert.equal(error instanceof OfflinePeerSpooledError, false);
-      assert.equal(isDeliveryTimeoutFailure(error), true, 'DeliveryTimeoutError must be preserved over unsolicited relay spool');
+      assert.equal(error instanceof LocalDeliveryError, true);
+      assert.match((error as Error).message, /Unexpected relay spool response/);
+      assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
+      return true;
+    },
+  );
+  assert.equal(secondSeedHits, 0, 'deterministic protocol error after direct timeout must still stop fallback immediately');
+
+  // 3. By contrast, when fallback seeds fail with connection-class errors after a connected
+  //    direct DeliveryTimeoutError, targetDeliveryTimeout is preserved.
+  const senderConnFallback = new P2PTransportService({
+    discoveryDir: join(dir, 'sender-conn'),
+    listenHost: '127.0.0.1',
+    multicast: false,
+    discoveryIntervalMs: 60_000,
+  });
+  t.after(() => senderConnFallback.dispose());
+  await senderConnFallback.mountNetwork({ ...network, bootstrapPeers: [secondSeedEndpoint] });
+  senderConnFallback.registerPeerEndpoint(network.networkId, target.localNodeId, target.endpointAddr!);
+  await assert.rejects(
+    senderConnFallback.sendUnicast(network.networkId, target.localNodeId, Buffer.from('in-doubt-conn'), {
+      timeoutMs: 1_200,
+      spoolIfOffline: true,
+      spoolKey: 'conn-fallback-key',
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof OfflinePeerSpooledError, false);
+      assert.equal(isDeliveryTimeoutFailure(error), true, 'connection-class fallback failure must preserve DeliveryTimeoutError');
       assert.equal((error as { beforeSend?: boolean }).beforeSend, false);
       return true;
     },

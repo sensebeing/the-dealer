@@ -971,24 +971,19 @@ export class P2PTransportService implements TransportService {
     const peers = mount.peers;
     const existing = peers.get(nodeId);
     const existingHost = existing ? parseEndpoint(existing).host : undefined;
-    const beacon = mount.beacons.get(nodeId);
-    // If a peer's prior Tailscale beacon proof has expired, allow a fresh private LAN
-    // beacon or re-signed NodeCard to replace the dead Tailscale address.
-    const tailscaleProofExpired =
-      existingHost !== undefined &&
-      isTailscaleIpv4Host(existingHost) &&
-      isPrivateLanIpv4Host(parsed.host) &&
-      beacon !== undefined &&
-      (beacon.tailscaleUntil ?? 0) < Date.now();
     // The transport owns endpoint reachability: preserve a routed Tailscale endpoint
-    // over private LAN when this host has Tailscale (while Tailscale proof is live or
-    // no beacon exists yet), and symmetrically preserve private LAN over Tailscale when
-    // this host has no local Tailscale interface. Public IPv4 and DNS endpoints replace both.
+    // over private LAN only while a live Tailscale beacon proof is still valid (so
+    // post-prune / post-disconnect LAN recovery works cleanly), and symmetrically
+    // preserve private LAN over Tailscale on non-Tailscale hosts. Public IPv4 and DNS
+    // endpoints replace both.
+    const keepExistingHost =
+      existingHost !== undefined &&
+      outranksEndpointHost(existingHost, parsed.host) &&
+      (!isTailscaleIpv4Host(existingHost) ||
+        (mount.beacons.get(nodeId)?.tailscaleUntil ?? 0) >= Date.now());
     peers.set(
       nodeId,
-      existingHost && !tailscaleProofExpired && outranksEndpointHost(existingHost, parsed.host)
-        ? `${existingHost}:${parsed.port}`
-        : address,
+      keepExistingHost ? `${existingHost}:${parsed.port}` : address,
     );
   }
 
@@ -2336,33 +2331,21 @@ export class P2PTransportService implements TransportService {
       } catch (error) {
         // A confirmed spool is a successful handoff to durable relay storage: never try a
         // second seed, which would duplicate entries and extend the caller's latency.
-        if (error instanceof OfflinePeerSpooledError) {
-          if (targetDeliveryTimeout === undefined) {
-            throw error;
-          }
-          lastError = error;
-          continue;
+        // Defense in depth: never let OfflinePeerSpooledError mask an earlier in-doubt
+        // targetDeliveryTimeout.
+        if (error instanceof OfflinePeerSpooledError && targetDeliveryTimeout === undefined) {
+          throw error;
         }
-        // Local attachment/framing failures are deterministic and must never be masked as
-        // peer unreachability (which would enqueue the same broken bytes forever). Once an
-        // earlier connected leg already timed out in-doubt, a fallback relay's protocol
-        // error (e.g. unsolicited spool) must not mask targetDeliveryTimeout.
+        // Local attachment/framing/protocol failures are deterministic and must surface
+        // immediately without trying further seeds (emitter preserves inDoubt via onWrite).
         if (error instanceof LocalDeliveryError) {
-          if (targetDeliveryTimeout === undefined) {
-            throw error;
-          }
-          lastError = error;
-          continue;
+          throw error;
         }
         // Only a connection-class failure may advance to the next seed; a malformed or
         // mismatched response is deterministic and must surface as such. A self endpoint
         // proven at runtime is exactly such a hop failure: keep trying real seeds.
         if (!(error instanceof PeerUnreachableError) && !isConnectionFailure(error)) {
-          if (targetDeliveryTimeout === undefined) {
-            throw error;
-          }
-          lastError = asError(error);
-          continue;
+          throw error;
         }
         lastError = asError(error);
         if (isDeliveryTimeoutFailure(lastError)) {
