@@ -2224,6 +2224,9 @@ export class P2PTransportService implements TransportService {
 
   private async discover(announce = true): Promise<void> {
     for (const m of this.mounts.values()) {
+      if (this.closed) {
+        return;
+      }
       try {
         if (announce) await this.announce(m);
         for (const name of await readdir(dirname(m.file))) {
@@ -2300,10 +2303,22 @@ export class P2PTransportService implements TransportService {
     // fallback legs so a later relay spool can never erase target execution uncertainty.
     let targetDeliveryTimeout: Error | undefined;
     let targetWriteStarted = false;
-    const onTargetWrite = () => {
-      targetWriteStarted = true;
+    let anyWriteStarted = false;
+    const onAnyWrite = () => {
+      anyWriteStarted = true;
       onWrite?.();
     };
+    const onTargetWrite = () => {
+      targetWriteStarted = true;
+      onAnyWrite();
+    };
+    const closedUnreachable = () => {
+      const closedError = new PeerUnreachableError(target, 'Transport closed');
+      return anyWriteStarted ? closedError : markBeforeSendError(closedError);
+    };
+    if (this.closed) {
+      throw closedUnreachable();
+    }
     if (address) {
       try {
         return await this.directExchange(
@@ -2317,6 +2332,9 @@ export class P2PTransportService implements TransportService {
           onTargetWrite,
         );
       } catch (error) {
+        if (this.closed) {
+          throw closedUnreachable();
+        }
         lastError = asError(error);
         if (isDeliveryTimeoutFailure(lastError)) {
           targetDeliveryTimeout ??= lastError;
@@ -2336,6 +2354,9 @@ export class P2PTransportService implements TransportService {
     }
     let blobs: Promise<{ blobs: Record<string, string>; complete: boolean }> | undefined;
     for (const [index, fallback] of fallbacks.entries()) {
+      if (this.closed) {
+        throw closedUnreachable();
+      }
       if (Date.now() >= deadline) {
         break;
       }
@@ -2423,9 +2444,12 @@ export class P2PTransportService implements TransportService {
                   : {}),
               }
             : {},
-          onWrite,
+          onAnyWrite,
         );
       } catch (error) {
+        if (this.closed) {
+          throw closedUnreachable();
+        }
         // A confirmed spool is a successful handoff to durable relay storage: never try a
         // second seed, which would duplicate entries and extend the caller's latency.
         // Defense in depth: never let OfflinePeerSpooledError mask an earlier in-doubt
@@ -2722,6 +2746,7 @@ export class P2PTransportService implements TransportService {
         // original `relay` verb delivers now instead of queueing a reachable peer; without
         // one the fast failure is genuine and flows into the durable outbox.
         if (
+          !this.closed &&
           hopWriteStarted && options.spoolIfOffline === true &&
           (error as Error | undefined)?.message === 'Truncated stream'
         ) {

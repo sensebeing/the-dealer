@@ -4868,12 +4868,12 @@ test('runtime idle/drain waits for active background Codex turns and offline CLI
         },
         sender.privateKeyPem,
       );
-      const origOutboxStop = runtime.outboxRedrive.stop.bind(runtime.outboxRedrive);
-      runtime.outboxRedrive.stop = async () => {
-        // Dispatch while finishStop() is awaiting outboxRedrive.stop() and transport/dispatcher
+      const origWakeupsStop = runtime.wakeups.stop.bind(runtime.wakeups);
+      runtime.wakeups.stop = async () => {
+        // Dispatch while finishStop() is awaiting wakeups.stop() and transport/dispatcher
         // are still live, after wakeups.quiesce() has already fenced new launches.
         await runtime.kernel.ctx.services.dispatcher.dispatch(lateEnvelope);
-        await origOutboxStop();
+        await origWakeupsStop();
       };
       await runtime.stop();
       assert.equal(fakeCodex.sessions.length, 0, 'quiesced stop must not launch late inbound mail mid-teardown');

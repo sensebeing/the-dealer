@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { execFileSync, spawn } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { once } from 'node:events';
@@ -10,8 +11,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { computeRuntimeFingerprint, isSupervisedDaemonEnv, liveDaemonOwner, readDaemonFingerprint, selfUpdate, maybeTriggerBackgroundAutoUpdate } from '../packages/cli/auto-update.ts';
 import type { SelfUpdateReport } from '../packages/cli/auto-update.ts';
-import { DealerNodeRuntime, ensureDaemonRunning, restartDaemon, rpc, runDealerCli, runDealerDaemon, stopDaemonIfRunning } from '../packages/cli/index.ts';
+import { DealerNodeRuntime, ensureDaemonRunning, isReadOnlyControlCommand, restartDaemon, rpc, runDealerCli, runDealerDaemon, stopDaemonIfRunning } from '../packages/cli/index.ts';
+import { deriveNetworkKeys, generateNodeKeyPair, sealNetworkFrame, signEnvelope } from '../packages/core-types/index.ts';
 import { withOwnedLock } from '../packages/fs-atomic/index.ts';
+import { OutboxStore } from '../packages/mailbox/index.ts';
 import { holdOwnedDirectory, processOwnerRecord, releaseOwnedDirectory } from '../packages/process-lock/index.ts';
 
 const dealerBin = fileURLToPath(new URL('../bin/dealer.js', import.meta.url));
@@ -2249,4 +2252,578 @@ test('self-update preserves dirty feature branches and refuses existing merge/re
     assert.equal(git(checkout, ['stash', 'list']), '');
     rmSync(file, { recursive: true });
   }
+});
+
+test('stop() and SIGTERM interrupt hung outboxRedrive sockets quickly while preserving queued outbox obligations', { timeout: 60_000 }, async t => {
+  // Part A: connected silent TCP peer + fallback seed; runtime.stop() must fence control.sock
+  // with 503 immediately, unwind transport.dispose() before awaiting outboxRedrive.stop(), and
+  // preserve status: 'queued' (with inDoubt because bytes were already written) in <3s.
+  const { root, stateDir } = isolatedState();
+  const discoveryDir = join(root, 'discovery');
+  mkdirSync(discoveryDir, { recursive: true });
+  const silentSockets = new Set<import('node:net').Socket>();
+  let trackFlushData = false;
+  let receivedFlushBytes = false;
+  const silentServer = createTcpServer(socket => {
+    silentSockets.add(socket);
+    socket.once('close', () => silentSockets.delete(socket));
+    const isFlushCandidate = trackFlushData;
+    socket.on('data', () => {
+      if (isFlushCandidate) {
+        receivedFlushBytes = true;
+      }
+    });
+  });
+  silentServer.listen(0, '127.0.0.1');
+  await once(silentServer, 'listening');
+  const silentPort = (silentServer.address() as { port: number }).port;
+  const silentEndpoint = `127.0.0.1:${silentPort}`;
+
+  const runtime = new DealerNodeRuntime({
+    stateDir,
+    profile: 'headless-relay',
+    member: 'shutdown-node',
+    name: 'shutdown-node',
+    transport: {
+      discoveryDir,
+      multicast: false,
+      listenHost: '127.0.0.1',
+      advertisedHost: '127.0.0.1',
+      discoveryIntervalMs: 50,
+      socketTimeoutMs: 30_000,
+      tailscalePeers: () => [],
+    },
+  });
+  t.after(async () => {
+    await runtime.stop().catch(() => {});
+    for (const sock of silentSockets) sock.destroy();
+    await new Promise<void>(resolve => silentServer.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await runtime.start();
+  await runtime.serveControl(async argv => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runDealerCli(argv, {
+      runtime,
+      stdout: line => stdout.push(line),
+      stderr: line => stderr.push(line),
+    });
+    return { code, stdout, stderr };
+  }, { isReadOnlyArgv: isReadOnlyControlCommand });
+
+  const networkId = 'hang-shutdown-net';
+  const passphrase = 'test-passphrase-for-shutdown';
+  const peerKey = generateNodeKeyPair();
+  const keys = deriveNetworkKeys(networkId, passphrase);
+  await runtime.mountNetwork({
+    networkId,
+    passphrase,
+  });
+  const beaconDir = join(discoveryDir, keys.swarmTopicId);
+  mkdirSync(beaconDir, { recursive: true });
+  writeFileSync(
+    join(beaconDir, 'silent-peer.json'),
+    JSON.stringify(sealNetworkFrame(
+      { type: 'discovery', endpointAddr: silentEndpoint, expires: Date.now() + 20_000 },
+      keys,
+      peerKey.nodeId,
+    )),
+  );
+  await until(() => runtime.transport.isPeerReachable(networkId, peerKey.nodeId), 'silent peer beacon to be learned');
+
+  const senderKey = JSON.parse(readFileSync(join(stateDir, 'identity.json'), 'utf8'));
+  const envelope = signEnvelope({
+    id: 'hung-outbox-msg-1',
+    traceId: 'hung-outbox-msg-1',
+    networkId,
+    from: { nodeId: senderKey.nodeId, member: 'shutdown-node', nodeName: 'shutdown-node' },
+    routing: { mode: 'unicast', targets: [peerKey.nodeId] },
+    kind: 'collab.request.v1',
+    priority: 'normal',
+    subject: 'hung outbox test',
+    body: 'should stay queued on shutdown',
+    payload: {},
+    attachments: [],
+    createdAt: new Date().toISOString(),
+  }, senderKey.privateKeyPem);
+  runtime.outbox.enqueue({
+    envelope,
+    explicitTargets: [peerKey.nodeId],
+    pendingNodeIds: [peerKey.nodeId],
+  });
+
+  trackFlushData = true;
+  const flushPromise = runtime.outboxRedrive.flush({ force: true });
+  await until(
+    () => receivedFlushBytes && runtime.outbox.get(envelope.id)?.activeAttempt !== undefined,
+    'hung outbox delivery to write bytes to silent TCP server',
+  );
+
+  const stopStartedAt = Date.now();
+  const stopPromise = runtime.stop();
+  // Direct stop() must synchronously set draining = true so control.sock immediately answers 503
+  // (or closes once teardown completes) instead of answering 200 OK during shutdown.
+  const controlStatus = await new Promise<number | string>(resolve => {
+    const req = httpRequest(
+      { socketPath: runtime.socketPath, path: '/cli', method: 'POST' },
+      res => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on('error', error => resolve((error as NodeJS.ErrnoException).code ?? error.message));
+    req.end(JSON.stringify(['node', 'status', '--json']));
+  });
+  assert.ok(
+    controlStatus === 503 || controlStatus === 'ENOENT' || controlStatus === 'ECONNREFUSED' || controlStatus === 'ECONNRESET',
+    `expected 503 or closed control socket during direct stop, got ${String(controlStatus)}`,
+  );
+
+  await stopPromise;
+  await flushPromise;
+  const elapsedMs = Date.now() - stopStartedAt;
+  assert.ok(elapsedMs < 3_000, `expected stop() to interrupt hung outbox in <3s, took ${elapsedMs}ms`);
+
+  const persisted = new OutboxStore(join(stateDir, 'outbox.json'), join(stateDir, 'outbox-blobs')).get(envelope.id);
+  assert.ok(persisted);
+  assert.equal(persisted.status, 'queued');
+  assert.deepEqual(persisted.pendingNodeIds, [peerKey.nodeId]);
+  assert.deepEqual(persisted.failedNodeIds, []);
+  assert.deepEqual(persisted.inDoubtNodeIds, [peerKey.nodeId]);
+  assert.equal(persisted.activeAttempt, undefined);
+
+  // Part B: interrupting transport.sendUnicast() before TCP connect/write completes preserves
+  // PeerUnreachableError with beforeSend: true (never false inDoubt, never localFailure).
+  const preConnect = isolatedState();
+  const preDiscovery = join(preConnect.root, 'discovery');
+  mkdirSync(preDiscovery, { recursive: true });
+  const preRuntime = new DealerNodeRuntime({
+    stateDir: preConnect.stateDir,
+    profile: 'headless-relay',
+    member: 'pre-connect-node',
+    name: 'pre-connect-node',
+    transport: {
+      discoveryDir: preDiscovery,
+      multicast: false,
+      listenHost: '127.0.0.1',
+      advertisedHost: '127.0.0.1',
+      discoveryIntervalMs: 50,
+      socketTimeoutMs: 30_000,
+      tailscalePeers: () => [],
+    },
+  });
+  t.after(async () => {
+    await preRuntime.stop().catch(() => {});
+    rmSync(preConnect.root, { recursive: true, force: true });
+  });
+  await preRuntime.start();
+  await preRuntime.mountNetwork({
+    networkId,
+    passphrase,
+  });
+  const preBeaconDir = join(preDiscovery, keys.swarmTopicId);
+  mkdirSync(preBeaconDir, { recursive: true });
+  writeFileSync(
+    join(preBeaconDir, 'silent-peer.json'),
+    JSON.stringify(sealNetworkFrame(
+      { type: 'discovery', endpointAddr: silentEndpoint, expires: Date.now() + 20_000 },
+      keys,
+      peerKey.nodeId,
+    )),
+  );
+  await until(() => preRuntime.transport.isPeerReachable(networkId, peerKey.nodeId), 'pre-connect peer beacon');
+
+  // Invoke sendUnicast() and synchronously dispose transport in the same turn before TCP 'connect' fires.
+  const preSendPromise = preRuntime.transport.sendUnicast(networkId, peerKey.nodeId, Buffer.from('hello'));
+  const preDisposePromise = preRuntime.transport.dispose();
+  let preError: unknown;
+  try {
+    await preSendPromise;
+  } catch (error) {
+    preError = error;
+  }
+  await preDisposePromise;
+  assert.equal((preError as { code?: unknown } | null)?.code, 'peer_unreachable');
+  assert.equal((preError as { beforeSend?: unknown } | null)?.beforeSend, true);
+
+  // Part C: real dealerd child receiving SIGTERM while blocked on a hung outbox connection exits
+  // cleanly in <3s with code 0 and preserves the outbox item as queued.
+  const childEnv = isolatedState();
+  t.after(async () => {
+    await stopDaemonIfRunning(childEnv.stateDir, { force: true }).catch(() => {});
+    rmSync(childEnv.root, { recursive: true, force: true });
+  });
+  let holdChildSilent = false;
+  let childGotBytes = false;
+  const childSilent = createTcpServer(socket => {
+    silentSockets.add(socket);
+    socket.once('close', () => silentSockets.delete(socket));
+    if (!holdChildSilent) {
+      socket.destroy();
+      return;
+    }
+    socket.on('data', () => { childGotBytes = true; });
+  });
+  childSilent.listen(0, '127.0.0.1');
+  await once(childSilent, 'listening');
+  t.after(() => new Promise<void>(resolve => childSilent.close(() => resolve())));
+  const childSilentPort = (childSilent.address() as { port: number }).port;
+  const childSilentEndpoint = `127.0.0.1:${childSilentPort}`;
+  const childDaemon = await bootDirectDaemon(childEnv.stateDir);
+  t.after(() => stopDaemonChild(childDaemon));
+  await dealer(['network', 'mount', networkId, '--passphrase', passphrase, '--seed', childSilentEndpoint], childEnv.stateDir);
+  holdChildSilent = true;
+  const childKey = JSON.parse(readFileSync(join(childEnv.stateDir, 'identity.json'), 'utf8'));
+  const childEnvelope = signEnvelope({
+    id: 'sigterm-hung-outbox-msg',
+    traceId: 'sigterm-hung-outbox-msg',
+    networkId,
+    from: { nodeId: childKey.nodeId, member: 'test-node', nodeName: 'test-node' },
+    routing: { mode: 'unicast', targets: [peerKey.nodeId] },
+    kind: 'collab.request.v1',
+    priority: 'normal',
+    subject: 'sigterm hung outbox',
+    body: 'should exit fast on SIGTERM',
+    payload: {},
+    attachments: [],
+    createdAt: new Date().toISOString(),
+  }, childKey.privateKeyPem);
+  new OutboxStore(join(childEnv.stateDir, 'outbox.json'), join(childEnv.stateDir, 'outbox-blobs')).enqueue({
+    envelope: childEnvelope,
+    explicitTargets: [peerKey.nodeId],
+    pendingNodeIds: [peerKey.nodeId],
+  });
+  const childFlush = rpc(join(childEnv.stateDir, 'control.sock'), ['outbox', 'flush', '--force', '--json']).catch(() => undefined);
+  await until(() => childGotBytes, 'child dealerd outbox flush to hit silent relay seed');
+  const sigtermAt = Date.now();
+  childDaemon.child.kill('SIGTERM');
+  const exit = await childDaemon.exited;
+  await childFlush;
+  assert.equal(exit.code, 0, exit.stderr);
+  assert.ok(Date.now() - sigtermAt < 3_000, `expected dealerd SIGTERM exit in <3s, took ${Date.now() - sigtermAt}ms`);
+  const childPersisted = new OutboxStore(join(childEnv.stateDir, 'outbox.json'), join(childEnv.stateDir, 'outbox-blobs')).get(childEnvelope.id);
+  assert.ok(childPersisted);
+  assert.equal(childPersisted.status, 'queued');
+  assert.deepEqual(childPersisted.failedNodeIds, []);
+  assert.equal(childPersisted.activeAttempt, undefined);
+});
+
+test('restartDaemon --force escalates a SIGTERM-ignoring daemon to SIGKILL and never falls through on unstopped owners', { timeout: 60_000 }, async t => {
+  const { root, stateDir } = isolatedState();
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  t.after(async () => {
+    await stopDaemonIfRunning(stateDir, { force: true }).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // Spawn a stubborn daemon that holds runtime.lock, ignores SIGTERM, and answers deferred on node down.
+  const stubbornScript = `
+    import { pathToFileURL } from 'node:url';
+    import { join } from 'node:path';
+    const cli = await import(pathToFileURL(join(process.argv[1], 'packages/cli/index.ts')).href);
+    const lock = await import(pathToFileURL(join(process.argv[1], 'packages/process-lock/index.ts')).href);
+    process.on('SIGTERM', () => {});
+    const runtime = new cli.DealerNodeRuntime({ stateDir: process.argv[2], profile: 'headless-relay', member: 'stubborn' });
+    await runtime.start();
+    const instanceId = lock.processOwnerRecord().instanceId;
+    await runtime.serveControl(async argv => {
+      if (argv[0] === 'node' && argv[1] === 'down') {
+        return {
+          code: 0,
+          stdout: [JSON.stringify({ ok: false, stopping: false, deferred: true, pid: process.pid, instanceId })],
+          stderr: [],
+        };
+      }
+      return { code: 0, stdout: [JSON.stringify(runtime.status())], stderr: [] };
+    });
+    process.stdout.write('ready ' + process.pid + ' ' + instanceId + '\\n');
+    setInterval(() => {}, 60_000);
+  `;
+  const stubborn = spawn(
+    process.execPath,
+    ['--no-warnings', '--experimental-strip-types', '--input-type=module', '-e', stubbornScript, repoRoot, stateDir],
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, DEALER_STATE_DIR: stateDir, DEALER_AUTO_UPDATE: '0' } },
+  );
+  let out = '';
+  let err = '';
+  stubborn.stdout!.setEncoding('utf8');
+  stubborn.stderr!.setEncoding('utf8');
+  stubborn.stdout!.on('data', chunk => { out += chunk; });
+  stubborn.stderr!.on('data', chunk => { err += chunk; });
+  const stubbornExited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+    stubborn.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  t.after(async () => {
+    if (stubborn.exitCode === null && stubborn.signalCode === null) {
+      stubborn.kill('SIGKILL');
+      await stubbornExited;
+    }
+  });
+
+  await until(() => out.includes('\n'), `stubborn daemon to become ready (${err})`);
+  const match = /^ready (\d+) (\S+)$/.exec(out.trim());
+  assert.ok(match, `unexpected stubborn ready line: ${out}`);
+  const oldPid = Number(match[1]);
+  const oldInstanceId = match[2];
+  assert.equal(liveDaemonOwner(stateDir)?.instanceId, oldInstanceId);
+
+  const restarted = await restartDaemon(stateDir, { force: true }) as { running?: boolean };
+  const exit = await stubbornExited;
+  assert.equal(exit.signal, 'SIGKILL', 'expected --force to escalate ignored SIGTERM to SIGKILL');
+  assert.equal(restarted.running, true);
+  const replacementOwner = liveDaemonOwner(stateDir);
+  assert.ok(replacementOwner);
+  assert.notEqual(replacementOwner.pid, oldPid);
+  assert.notEqual(replacementOwner.instanceId, oldInstanceId);
+  const status = await dealer(['node', 'status'], stateDir);
+  assert.equal(status.running, true);
+
+  // When a live control socket has no verifiable runtime.lock owner, --force must refuse to
+  // kill by guessed PID and restartDaemon must throw instead of falling through to launchDaemon.
+  const unverified = isolatedState();
+  const fakeServer = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    res.end(`${JSON.stringify({
+      type: 'result',
+      result: {
+        code: 0,
+        stdout: [JSON.stringify({ ok: false, stopping: false, deferred: true, pid: process.pid })],
+        stderr: [],
+      },
+    })}\n`);
+  });
+  fakeServer.listen(join(unverified.stateDir, 'control.sock'));
+  await once(fakeServer, 'listening');
+  t.after(async () => {
+    await new Promise<void>(resolve => fakeServer.close(() => resolve()));
+    rmSync(unverified.root, { recursive: true, force: true });
+  });
+  await assert.rejects(
+    () => restartDaemon(unverified.stateDir, { force: true }),
+    /Forced daemon shutdown failed; daemon is still running/,
+  );
+});
+
+test('self-update persists restart_deferred and node down reports busy counts when drain defers', { timeout: 60_000 }, async t => {
+  const { root, stateDir, checkout } = updateCheckoutFixture(t);
+  mkdirSync(join(checkout, 'bin'), { recursive: true });
+  writeFileSync(join(checkout, 'bin', 'dealerd.js'), '// test checkout entrypoint\n');
+  git(checkout, ['add', 'bin/dealerd.js']);
+  git(checkout, ['commit', '-m', 'add dealerd entrypoint']);
+  git(checkout, ['push', 'origin', 'main']);
+  const runtime = new DealerNodeRuntime({
+    stateDir,
+    profile: 'headless-relay',
+    member: 'busy-node',
+    name: 'busy-node',
+  });
+  let releaseDispatch!: () => void;
+  const dispatchGate = new Promise<void>(resolve => {
+    releaseDispatch = resolve;
+  });
+  t.after(async () => {
+    releaseDispatch();
+    await runtime.stop().catch(() => {});
+  });
+
+  await runtime.start();
+  await runtime.serveControl(async (argv, context) => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runDealerCli(argv, {
+      runtime,
+      stdout: line => stdout.push(line),
+      stderr: line => stderr.push(line),
+      signal: context.signal,
+      expectedInstance: context.expectedInstance,
+    });
+    return { code, stdout, stderr };
+  }, { isReadOnlyArgv: isReadOnlyControlCommand });
+
+  const dispatcher = (runtime.kernel.ctx.services as any).dispatcher;
+  dispatcher.registerExecutor({
+    name: 'busy-defer-test',
+    async execute() {
+      await dispatchGate;
+      return { executor: 'busy-defer-test', executionId: 'busy-defer-test:1' };
+    },
+  }, {});
+  const dispatchPromise = dispatcher.dispatch({
+    id: 'busy-defer-dispatch',
+    networkId: 'busy-net',
+    traceId: 'busy-defer-dispatch',
+    from: { nodeId: `ed25519:${'b'.repeat(64)}`, member: 'tester', nodeName: 'test-node' },
+    routing: { mode: 'unicast' },
+    kind: 'collab.request.v1',
+    priority: 'normal',
+    subject: 'busy dispatch',
+    body: 'hold drain open',
+    payload: { executor: 'busy-defer-test' },
+    attachments: [],
+    createdAt: new Date().toISOString(),
+    signature: '',
+  });
+  await until(() => dispatcher.activeCount() === 1, 'busy dispatch to become active');
+
+  // Both callers join the same single-flight 15s drain decision so we verify both node down's
+  // busy blocker counts and self-update's honest restart_deferred persistence in one drain window.
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const [downResult, updateCode] = await Promise.all([
+    stopDaemonIfRunning(stateDir),
+    runDealerCli(['self-update', '--checkout-dir', checkout, '--home-dir', root, '--json'], {
+      stateDir,
+      stdout: line => stdout.push(line),
+      stderr: line => stderr.push(line),
+    }),
+  ]);
+
+  assert.equal(downResult.running, true);
+  assert.equal(downResult.stopped, false);
+  assert.equal(downResult.deferred, true);
+  assert.equal(downResult.busy?.dispatches, 1);
+  assert.equal(downResult.busy?.wakeups, 0);
+  assert.ok((downResult.busy?.controlRequests ?? 0) >= 1);
+
+  assert.equal(updateCode, 0, stderr.join('\n'));
+  const report = JSON.parse(stdout.join('')) as SelfUpdateReport;
+  assert.equal(report.status, 'restart_deferred');
+  assert.equal(report.restartedDaemon, false);
+  const persisted = JSON.parse(readFileSync(join(stateDir, 'auto-update.json'), 'utf8')) as SelfUpdateReport;
+  assert.deepEqual(persisted, report);
+  const logLines = readFileSync(join(stateDir, 'auto-update.log'), 'utf8').trim().split('\n');
+  assert.deepEqual(JSON.parse(logLines.at(-1)!), report);
+
+  releaseDispatch();
+  const receipt = await dispatchPromise;
+  assert.equal(receipt.stage, 'dispatched');
+});
+
+test('read-only control commands do not block isIdleForRestart or drainForStop while mutating commands still do', { timeout: 30_000 }, async t => {
+  for (const readOnlyArgv of [
+    ['node', 'status', '--json'],
+    ['node', 'card', '--json'],
+    ['queue', 'status', '--json'],
+    ['inbox', '--json'],
+    ['inbox', 'list', '--json'],
+    ['inbox', 'check', '--peek', '--json'],
+    ['thread', 'list', '--json'],
+    ['thread', 'show', 'thread-1', '--json'],
+    ['peers', 'list', '--json'],
+    ['peers', 'resolve', 'member:alice', '--json'],
+    ['outbox', 'list', '--json'],
+    ['gate', 'list', '--json'],
+    ['gate', 'trusted', '--json'],
+    ['project', 'list', '--json'],
+    ['project', 'status', '--json'],
+    ['plugin', 'list', '--json'],
+    ['network', 'list', '--json'],
+    ['network', 'default', 'team-net', '--json'],
+    ['source', 'list', '--json'],
+    ['service', 'status', '--json'],
+    ['setup', 'probe', '--json'],
+    ['setup', 'binding-preset', '--host', 'codex', '--json'],
+  ]) {
+    assert.equal(isReadOnlyControlCommand(readOnlyArgv), true, `expected read-only: ${readOnlyArgv.join(' ')}`);
+  }
+  for (const mutatingArgv of [
+    ['node', 'down', '--json'],
+    ['inbox', 'check', '--json'],
+    ['inbox', 'check', '--peek', '--wait', '--json'],
+    ['inbox', 'check', '--peek', '--ack', 'lease-1', '--json'],
+    ['inbox', 'ack', 'lease-1', '--json'],
+    ['network', 'default', 'team-net', 'on', '--json'],
+    ['network', 'default', 'team-net', 'off', '--json'],
+    ['outbox', 'flush', '--json'],
+    ['gate', 'drain', '--json'],
+    ['queue', 'unfence', '--all', '--json'],
+    ['send', '--network', 'net', '--topic', 't', '--to', 'member:a', '--body', 'hi'],
+    ['--not-a-valid-flag'],
+  ]) {
+    assert.equal(isReadOnlyControlCommand(mutatingArgv), false, `expected mutating: ${mutatingArgv.join(' ')}`);
+  }
+
+  const { root, stateDir } = isolatedState();
+  const runtime = new DealerNodeRuntime({
+    stateDir,
+    profile: 'headless-relay',
+    member: 'readonly-node',
+    name: 'readonly-node',
+  });
+  let releaseReadOnly!: () => void;
+  const readOnlyGate = new Promise<void>(resolve => { releaseReadOnly = resolve; });
+  let releaseMutating!: () => void;
+  const mutatingGate = new Promise<void>(resolve => { releaseMutating = resolve; });
+  let activeReadOnly = 0;
+  let activeMutating = 0;
+
+  t.after(async () => {
+    releaseReadOnly();
+    releaseMutating();
+    await runtime.stop().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await runtime.start();
+  await runtime.serveControl(async argv => {
+    if (isReadOnlyControlCommand(argv)) {
+      activeReadOnly += 1;
+      await readOnlyGate;
+      activeReadOnly -= 1;
+      return { code: 0, stdout: [JSON.stringify({ ok: true, readOnly: true })], stderr: [] };
+    }
+    activeMutating += 1;
+    await mutatingGate;
+    activeMutating -= 1;
+    return { code: 0, stdout: [JSON.stringify({ ok: true, readOnly: false })], stderr: [] };
+  }, { isReadOnlyArgv: isReadOnlyControlCommand });
+
+  // Malformed JSON bodies on /cli and /cli-stream must return 400 without leaking controlRequests.
+  for (const path of ['/cli', '/cli-stream']) {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({ socketPath: runtime.socketPath, path, method: 'POST' }, res => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', reject);
+      req.end('{not-json');
+    });
+    assert.equal(status, 400);
+  }
+  assert.deepEqual(runtime.drainBlockers(), { dispatches: 0, wakeups: 0, controlRequests: 0 });
+
+  // Launch concurrent read-only control requests and verify they do NOT block idle or drain.
+  const readOnlyCalls = [
+    rpc(runtime.socketPath, ['node', 'status', '--json']),
+    rpc(runtime.socketPath, ['queue', 'status', '--json']),
+    rpc(runtime.socketPath, ['inbox', 'list', '--json']),
+    rpc(runtime.socketPath, ['inbox', 'check', '--peek', '--json']),
+    rpc(runtime.socketPath, ['network', 'default', 'team-net', '--json']),
+  ];
+  await until(() => activeReadOnly === readOnlyCalls.length, 'all read-only requests to be in flight');
+  assert.deepEqual(runtime.drainBlockers(), { dispatches: 0, wakeups: 0, controlRequests: 0 });
+  assert.equal(runtime.isIdleForRestart(), true);
+
+  // A concurrent mutating request MUST still block isIdleForRestart() and drainForStop().
+  const mutatingCall = rpc(runtime.socketPath, ['inbox', 'check', '--json']);
+  await until(() => activeMutating === 1, 'mutating request to be in flight');
+  assert.deepEqual(runtime.drainBlockers(), { dispatches: 0, wakeups: 0, controlRequests: 1 });
+  assert.equal(runtime.isIdleForRestart(), false);
+  assert.equal(await runtime.drainForStop({ drainTimeoutMs: 60 }), false);
+
+  // Once the mutating request finishes, drainForStop() succeeds even while read-only requests remain active.
+  releaseMutating();
+  await mutatingCall;
+  assert.deepEqual(runtime.drainBlockers(), { dispatches: 0, wakeups: 0, controlRequests: 0 });
+  assert.equal(runtime.isIdleForRestart(), true);
+  assert.equal(activeReadOnly, readOnlyCalls.length);
+  assert.equal(await runtime.drainForStop({ drainTimeoutMs: 500 }), true);
+
+  releaseReadOnly();
+  const responses = await Promise.all(readOnlyCalls);
+  assert.equal(responses.every(r => r.code === 0), true);
+  await runtime.stop();
 });

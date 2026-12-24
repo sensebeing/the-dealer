@@ -135,6 +135,58 @@ function parse(argv: string[]) {
   });
 }
 
+/**
+ * Single source of truth for pure read-only control commands that never mutate daemon state
+ * and therefore must not block `isIdleForRestart()` or `drainForStop()`.
+ */
+export function isReadOnlyControlCommand(argv: readonly string[]): boolean {
+  let parsed: ReturnType<typeof parse>;
+  try {
+    parsed = parse([...argv]);
+  } catch {
+    return false;
+  }
+  const { values: v, positionals: p } = parsed;
+  const [group, action] = p;
+  if (v.help === true || group === 'help') {
+    return true;
+  }
+  switch (group) {
+    case 'node':
+      return action === 'status' || action === 'card';
+    case 'queue':
+      return action === 'status';
+    case 'inbox':
+      return (
+        action === undefined ||
+        action === 'list' ||
+        (action === 'check' && v.peek === true && v.wait !== true && v.ack === undefined)
+      );
+    case 'thread':
+      return action === 'list' || action === 'show';
+    case 'peers':
+      return action === 'list' || action === 'resolve';
+    case 'outbox':
+      return action === 'list';
+    case 'gate':
+      return action === 'list' || action === 'trusted';
+    case 'project':
+      return action === 'list' || action === 'status';
+    case 'plugin':
+      return action === 'list';
+    case 'network':
+      return action === 'list' || (action === 'default' && p[2] !== undefined && p[3] === undefined);
+    case 'source':
+      return action === 'list';
+    case 'service':
+      return action === undefined || action === 'status';
+    case 'setup':
+      return action === 'probe' || action === 'binding-preset';
+    default:
+      return false;
+  }
+}
+
 function required(value: unknown, name: string): string {
   if (typeof value !== 'string' || !value) {
     throw new Error(`Required: ${name}`);
@@ -603,7 +655,17 @@ async function waitForDaemonStopped(
 export async function stopDaemonIfRunning(
   stateDir: string,
   options: { force?: boolean; hold?: boolean } = {},
-): Promise<{ running: boolean; stopped: boolean; pid?: number; respawned?: boolean; deferred?: boolean; supervised?: boolean; held?: boolean }> {
+): Promise<{
+  running: boolean;
+  stopped: boolean;
+  pid?: number;
+  respawned?: boolean;
+  deferred?: boolean;
+  supervised?: boolean;
+  held?: boolean;
+  drainCommitted?: boolean;
+  busy?: { dispatches: number; wakeups: number; controlRequests: number };
+}> {
   const probe = await probeDaemonState(stateDir);
   if (probe === 'absent') {
     return { running: false, stopped: false };
@@ -622,7 +684,9 @@ export async function stopDaemonIfRunning(
   let supervised = targetRecord?.supervised === true;
   let targetAlreadyStopped = false;
   let drainDeferred = false;
+  let drainCommitted = false;
   let held = false;
+  let busy: { dispatches: number; wakeups: number; controlRequests: number } | undefined;
   try {
     // The daemon answers only after its own drain decision, which can take several seconds;
     // /cli-stream keepalives reset this inactivity window while it drains.
@@ -641,8 +705,14 @@ export async function stopDaemonIfRunning(
       if (typeof parsed.supervised === 'boolean') {
         supervised = parsed.supervised;
       }
+      if (parsed.stopping === true) {
+        drainCommitted = true;
+      }
       if (parsed.deferred === true) {
         drainDeferred = true;
+        if (parsed.busy && typeof parsed.busy === 'object') {
+          busy = parsed.busy as { dispatches: number; wakeups: number; controlRequests: number };
+        }
       }
       if (parsed.held === true) {
         held = true;
@@ -651,11 +721,23 @@ export async function stopDaemonIfRunning(
         pid = parsed.pid;
       }
     }
-  } catch { /* the daemon may remove the socket while responding */ }
+  } catch (error) {
+    // A 503 ("Daemon is draining") proves the target incarnation already committed to draining;
+    // socket disconnects or RPC timeouts leave drainCommitted false.
+    if ((error as { statusCode?: number } | null)?.statusCode === 503) {
+      drainCommitted = true;
+    }
+  }
   if (drainDeferred && !options.force) {
     // The daemon reported that its drain could not quiesce and it is still serving. Waiting
     // for a shutdown it never committed to only fabricates a deferral.
-    return { running: true, stopped: false, ...(pid ? { pid } : {}), deferred: true };
+    return {
+      running: true,
+      stopped: false,
+      ...(pid ? { pid } : {}),
+      deferred: true,
+      ...(busy ? { busy } : {}),
+    };
   }
   // A deferred drain under --force never committed to a graceful stop: skip that wait and
   // escalate immediately against the verified incarnation.
@@ -674,7 +756,20 @@ export async function stopDaemonIfRunning(
       try {
         process.kill(owner.pid, 'SIGTERM');
       } catch { /* exited */ }
-      stopped = await waitForDaemonStopped(stateDir, targetOwner.instanceId, pid, 5_000);
+      stopped = await waitForDaemonStopped(stateDir, targetOwner.instanceId, owner.pid, 5_000);
+      if (!stopped) {
+        // Re-verify the lock owner still matches the exact incarnation before escalating to
+        // SIGKILL so a supervisor-respawned replacement or recycled PID can never be killed.
+        const stillOwner = liveDaemonOwner(stateDir);
+        if (stillOwner && stillOwner.instanceId === targetOwner.instanceId) {
+          try {
+            process.kill(stillOwner.pid, 'SIGKILL');
+          } catch { /* exited */ }
+          stopped = await waitForDaemonStopped(stateDir, targetOwner.instanceId, stillOwner.pid, 5_000);
+        } else if (stillOwner !== undefined || (await probeDaemonState(stateDir)) !== 'live') {
+          stopped = true;
+        }
+      }
     }
   }
   const stillRunning = stopped ? (await probeDaemonState(stateDir)) === 'live' : true;
@@ -685,6 +780,7 @@ export async function stopDaemonIfRunning(
     ...(stopped && stillRunning ? { respawned: true } : {}),
     ...(supervised ? { supervised: true } : {}),
     ...(held && stopped && !stillRunning ? { held: true } : {}),
+    ...(drainCommitted ? { drainCommitted: true } : {}),
   };
 }
 
@@ -933,11 +1029,13 @@ export async function restartDaemon(
     if (stopped.deferred === true) {
       return { ...stopped, restarted: false, deferred: true };
     }
-    // A drain that completed but never exited is a real shutdown failure, not a deferral.
-    // --force already escalated against the verified incarnation; confirm what still serves.
-    if (!options.force) {
+    if (options.force) {
+      throw new Error('Forced daemon shutdown failed; daemon is still running');
+    }
+    if (stopped.drainCommitted) {
       throw new Error('Daemon shutdown timed out after drain completed');
     }
+    throw new Error('Daemon shutdown failed before drain completed');
   }
   // A supervisor that already started a replacement counts as a completed stop, so confirm
   // that live instance instead of reporting a false deferral for the incarnation that exited.
@@ -1802,14 +1900,14 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
       const report = await selfUpdate(
         { stateDir, checkoutDir: v['checkout-dir'], homeDir: v['home-dir'], geminiDir: v['gemini-dir'] },
         async (runtimeFingerprint, checkoutDir) => {
-          if (!existsSync(join(stateDir, 'control.sock')) && !liveDaemonOwner(stateDir)) return false;
+          if (!existsSync(join(stateDir, 'control.sock')) && !liveDaemonOwner(stateDir)) return 'unchanged';
           // Custody of the incarnation this reconciliation may have to wait on, proven by its
           // own fingerprint record. Capture it before the drain can release the lock.
           const supervised = liveDaemonFingerprint(stateDir)?.supervised === true;
           let probe = await probeMatchingDaemonStatus(stateDir, runtimeFingerprint);
           if (probe.state === 'not-ready' && liveDaemonOwner(stateDir)) {
             const ready = await waitForOwnedDaemonReady(stateDir, runtimeFingerprint, options.daemonStartupTimeoutMs);
-            if (ready) return false;
+            if (ready) return 'unchanged';
             probe = await probeMatchingDaemonStatus(stateDir, runtimeFingerprint);
             if (probe.state === 'not-ready' && liveDaemonOwner(stateDir)) {
               throw new Error(`Timed out waiting for daemon in ${stateDir} to become ready`);
@@ -1824,17 +1922,17 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
               runtimeFingerprint,
               options.daemonSupervisorWaitMs ?? SUPERVISOR_RESPAWN_TIMEOUT_MS,
             );
-            if (adopted !== undefined) return false;
+            if (adopted !== undefined) return 'unchanged';
             const replacement = await waitForOwnedDaemonReady(stateDir, runtimeFingerprint, options.daemonStartupTimeoutMs);
-            if (replacement) return false;
+            if (replacement) return 'unchanged';
             probe = await probeMatchingDaemonStatus(stateDir, runtimeFingerprint);
             if (probe.state === 'not-ready') {
               throw new Error(`Timed out waiting for a supervisor replacement in ${stateDir}`);
             }
           }
-          if (probe.state !== 'mismatch') return false;
+          if (probe.state !== 'mismatch') return 'unchanged';
           const restarted = await restartDaemon(stateDir, { checkoutDir });
-          return !(restarted as { deferred?: boolean } | null)?.deferred;
+          return (restarted as { deferred?: boolean } | null)?.deferred === true ? 'deferred' : 'restarted';
         },
       );
       stdout(JSON.stringify(report, null, v.json ? undefined : 2));
@@ -1907,7 +2005,14 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
           // to stopping. A deferred drain answers while the daemon keeps serving.
           const drained = await runtime.drainForStop({ callerControlRequests: 1 });
           if (!drained) {
-            result = { ok: false, stopping: false, deferred: true, pid: process.pid, instanceId };
+            result = {
+              ok: false,
+              stopping: false,
+              deferred: true,
+              pid: process.pid,
+              instanceId,
+              busy: runtime.drainBlockers(),
+            };
           } else if (v.hold === true) {
             // Quiesce completely while staying alive until the supervisor unloads this process
             // via SIGTERM, preventing a KeepAlive respawn between drain and launchctl bootout.
@@ -1925,6 +2030,7 @@ export async function runDealerCli(argv: string[], options: DealerCliOptions = {
             setImmediate(() => {
               void runtime.stop().then(() => process.exit(0)).catch(error => {
                 runtime.lastError = String(error);
+                process.exit(1);
               });
             });
           }
@@ -2335,7 +2441,7 @@ export async function runDealerDaemon(argv: string[]): Promise<DealerNodeRuntime
         expectedInstance: context.expectedInstance,
       });
       return { code, stdout, stderr };
-    });
+    }, { isReadOnlyArgv: isReadOnlyControlCommand });
   } catch (error) {
     await runtime.stop();
     throw error;

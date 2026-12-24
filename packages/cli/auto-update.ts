@@ -417,16 +417,17 @@ function persistUpdateReport(stateDir: string, report: SelfUpdateReport): void {
   appendFileDurably(join(stateDir, 'auto-update.log'), `${JSON.stringify(report)}\n`);
 }
 
-type ReconcileDaemon = (runtimeFingerprint: string, checkoutDir: string) => Promise<boolean>;
+export type ReconcileDaemonResult = 'unchanged' | 'restarted' | 'deferred' | boolean;
+type ReconcileDaemon = (runtimeFingerprint: string, checkoutDir: string) => Promise<ReconcileDaemonResult>;
 
 async function reconcileUpdateReport(
   stateDir: string,
   report: SelfUpdateReport,
-  reconcile: () => Promise<boolean>,
+  reconcile: () => Promise<ReconcileDaemonResult>,
 ): Promise<SelfUpdateReport> {
-  let restarted: boolean;
+  let outcome: ReconcileDaemonResult;
   try {
-    restarted = await reconcile();
+    outcome = await reconcile();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     report.status = 'failed';
@@ -434,9 +435,13 @@ async function reconcileUpdateReport(
     persistUpdateReport(stateDir, report);
     throw error;
   }
-  if (restarted) {
+  if (outcome === 'restarted' || outcome === true) {
     report.restartedDaemon = true;
     report.lastUpdatedAt = new Date().toISOString();
+    persistUpdateReport(stateDir, report);
+  } else if (outcome === 'deferred') {
+    report.status = 'restart_deferred';
+    report.restartedDaemon = false;
     persistUpdateReport(stateDir, report);
   }
   return report;

@@ -1520,7 +1520,11 @@ export class OutboxRedriveService {
     };
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Fence new background outbox redrive scheduling (timer, peer event subscriptions, and new
+   * items in an active flush) without waiting for an in-flight delivery attempt to finish.
+   */
+  quiesce(): void {
     this.stopped = true;
     if (this.timer !== undefined) {
       clearInterval(this.timer);
@@ -1530,6 +1534,10 @@ export class OutboxRedriveService {
       subscription.dispose();
     }
     this.subscriptions = [];
+  }
+
+  async stop(): Promise<void> {
+    this.quiesce();
     await this.queue.catch(() => {});
   }
 }
