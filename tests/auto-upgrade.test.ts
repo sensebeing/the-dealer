@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { computeRuntimeFingerprint, isSupervisedDaemonEnv, liveDaemonOwner, readDaemonFingerprint, selfUpdate, maybeTriggerBackgroundAutoUpdate } from '../packages/cli/auto-update.ts';
 import type { SelfUpdateReport } from '../packages/cli/auto-update.ts';
 import { DealerNodeRuntime, ensureDaemonRunning, isReadOnlyControlCommand, restartDaemon, rpc, runDealerCli, runDealerDaemon, stopDaemonIfRunning } from '../packages/cli/index.ts';
-import { deriveNetworkKeys, generateNodeKeyPair, sealNetworkFrame, signEnvelope } from '../packages/core-types/index.ts';
+import { LocalDeliveryError, deriveNetworkKeys, generateNodeKeyPair, sealNetworkFrame, signEnvelope } from '../packages/core-types/index.ts';
 import { withOwnedLock } from '../packages/fs-atomic/index.ts';
 import { OutboxStore } from '../packages/mailbox/index.ts';
 import { holdOwnedDirectory, processOwnerRecord, releaseOwnedDirectory } from '../packages/process-lock/index.ts';
@@ -2447,6 +2447,68 @@ test('stop() and SIGTERM interrupt hung outboxRedrive sockets quickly while pres
   await preDisposePromise;
   assert.equal((preError as { code?: unknown } | null)?.code, 'peer_unreachable');
   assert.equal((preError as { beforeSend?: unknown } | null)?.beforeSend, true);
+
+  // Part B2: shutdown overlapping an in-flight readSpoolBlobs() attachment integrity failure
+  // must preserve LocalDeliveryError instead of masking it as PeerUnreachableError('Transport closed').
+  const integrityEnv = isolatedState();
+  const integritySeed = createTcpServer(socket => socket.destroy());
+  integritySeed.listen(0, '127.0.0.1');
+  await once(integritySeed, 'listening');
+  const integritySeedPort = (integritySeed.address() as { port: number }).port;
+  const integrityRuntime = new DealerNodeRuntime({
+    stateDir: integrityEnv.stateDir,
+    profile: 'headless-relay',
+    member: 'integrity-node',
+    name: 'integrity-node',
+    transport: {
+      discoveryDir: join(integrityEnv.root, 'discovery'),
+      multicast: false,
+      listenHost: '127.0.0.1',
+      advertisedHost: '127.0.0.1',
+      socketTimeoutMs: 30_000,
+      tailscalePeers: () => [],
+    },
+  });
+  t.after(async () => {
+    await integrityRuntime.stop().catch(() => {});
+    await new Promise<void>(resolve => integritySeed.close(() => resolve()));
+    rmSync(integrityEnv.root, { recursive: true, force: true });
+  });
+  await integrityRuntime.start();
+  await integrityRuntime.mountNetwork({
+    networkId,
+    passphrase,
+    bootstrapPeers: [`127.0.0.1:${integritySeedPort}`],
+  });
+  const blobPath = join(integrityEnv.root, 'attachment.bin');
+  writeFileSync(blobPath, 'original attachment payload');
+  const sharedBlob = await integrityRuntime.transport.shareFile(blobPath);
+  writeFileSync(blobPath, 'tampered attachment payload');
+  // Start sendUnicast() (enters readSpoolBlobs -> async readFile) and synchronously dispose()
+  // in the same turn so this.closed is already true when the BLAKE3 hash mismatch is caught.
+  const integritySend = integrityRuntime.transport.sendUnicast(
+    networkId,
+    peerKey.nodeId,
+    Buffer.from('hello'),
+    {
+      spoolIfOffline: true,
+      spoolKey: 'integrity-shutdown-key',
+      spoolBlobHashes: [sharedBlob.blake3Hash],
+    },
+  );
+  const integrityDispose = integrityRuntime.transport.dispose();
+  let integrityError: unknown;
+  try {
+    await integritySend;
+  } catch (error) {
+    integrityError = error;
+  }
+  await integrityDispose;
+  assert.ok(
+    integrityError instanceof LocalDeliveryError,
+    `expected LocalDeliveryError for attachment integrity mismatch during shutdown, got ${String(integrityError)}`,
+  );
+  assert.match(integrityError.message, /Attachment content changed before relay spooling/);
 
   // Part C: real dealerd child receiving SIGTERM while blocked on a hung outbox connection exits
   // cleanly in <3s with code 0 and preserves the outbox item as queued.

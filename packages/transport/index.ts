@@ -2332,9 +2332,6 @@ export class P2PTransportService implements TransportService {
           onTargetWrite,
         );
       } catch (error) {
-        if (this.closed) {
-          throw closedUnreachable();
-        }
         lastError = asError(error);
         if (isDeliveryTimeoutFailure(lastError)) {
           targetDeliveryTimeout ??= lastError;
@@ -2344,6 +2341,9 @@ export class P2PTransportService implements TransportService {
         // errors are equally deterministic until proven connection-class.
         if (lastError instanceof LocalDeliveryError || !isConnectionFailure(lastError)) {
           throw lastError;
+        }
+        if (this.closed) {
+          throw closedUnreachable();
         }
         if (!fallbacks.length) {
           throw this.unreachable(target, lastError);
@@ -2419,6 +2419,9 @@ export class P2PTransportService implements TransportService {
               );
             })
           : { blobs: {}, complete: true };
+        if (this.closed) {
+          throw closedUnreachable();
+        }
         const remainingAttemptMs = Math.min(attemptDeadline, deadline) - Date.now();
         if (remainingAttemptMs <= 0) {
           lastError = Object.assign(new Error('Relay transport timeout'), { code: 'ETIMEDOUT' });
@@ -2447,9 +2450,6 @@ export class P2PTransportService implements TransportService {
           onAnyWrite,
         );
       } catch (error) {
-        if (this.closed) {
-          throw closedUnreachable();
-        }
         // A confirmed spool is a successful handoff to durable relay storage: never try a
         // second seed, which would duplicate entries and extend the caller's latency.
         // Defense in depth: never let OfflinePeerSpooledError mask an earlier in-doubt
@@ -2471,6 +2471,9 @@ export class P2PTransportService implements TransportService {
         // proven at runtime is exactly such a hop failure: keep trying real seeds.
         if (!(error instanceof PeerUnreachableError) && !isConnectionFailure(error)) {
           throw error;
+        }
+        if (this.closed) {
+          throw closedUnreachable();
         }
         lastError = asError(error);
         if (isDeliveryTimeoutFailure(lastError)) {
