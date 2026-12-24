@@ -151,6 +151,8 @@ export const EXPECTED_INSTANCE_HEADER = 'x-dealer-expected-instance';
 export interface ControlServerOptions {
   /** NDJSON keepalive cadence for POST /cli-stream; defaults to 15000ms. */
   keepaliveMs?: number;
+  /** Pure read-only commands that must not block `isIdleForRestart()` or `drainForStop()`. */
+  isReadOnlyArgv?: (argv: readonly string[]) => boolean;
 }
 
 const CONTROL_BODY_LIMIT = 1_048_576;
@@ -1623,6 +1625,7 @@ export class DealerNodeRuntime {
 
   /** Deterministic flush of pending durable wakeups (primary test/inspection hook). */
   async flushWakeups(): Promise<void> {
+    await this.wakeups.waitUntilIdle();
     await this.wakeups.flushWakeups();
   }
 
@@ -1887,15 +1890,22 @@ export class DealerNodeRuntime {
     };
   }
 
+  drainBlockers(): { dispatches: number; wakeups: number; controlRequests: number } {
+    return {
+      dispatches: this.kernel.hasService('dispatcher')
+        ? this.kernel.ctx.services.dispatcher.activeCount()
+        : 0,
+      wakeups: this.wakeups?.activeCount() ?? 0,
+      controlRequests: this.activeMutatingControlRequests,
+    };
+  }
+
   isIdleForRestart(): boolean {
     if (!this.started || this.isStoppingOrDraining() || !this.kernel.hasService('dispatcher')) {
       return false;
     }
-    return (
-      this.kernel.ctx.services.dispatcher.activeCount() === 0 &&
-      (this.wakeups?.activeCount() ?? 0) === 0 &&
-      this.activeMutatingControlRequests === 0
-    );
+    const { dispatches, wakeups, controlRequests } = this.drainBlockers();
+    return dispatches === 0 && wakeups === 0 && controlRequests === 0;
   }
 
   /**
@@ -1928,9 +1938,10 @@ export class DealerNodeRuntime {
             this.activeMutatingControlRequests <= this.shutdownControlSlots,
           () => {
             // Node.js runs this turn to completion before a new request or timer can be admitted,
-            // so the control and wakeup scheduling fences open atomically at the commit point,
-            // never during a drain that may defer.
+            // so the control, outbox, and wakeup scheduling fences open atomically at the commit
+            // point, never during a drain that may defer.
             this.draining = true;
+            this.outboxRedrive?.quiesce();
             this.wakeups?.quiesce();
             this.fireStoppingListeners();
           },
@@ -2060,9 +2071,19 @@ export class DealerNodeRuntime {
         expectedInstance: typeof expectedInstance === 'string' ? expectedInstance : undefined,
       };
       if (request.url === '/cli') {
-        this.activeMutatingControlRequests++;
+        let mutatingCounted = false;
         try {
           const argv = parseControlArgv(await readControlBody(request));
+          if (this.draining) {
+            if (!response.destroyed && !response.writableEnded) {
+              response.writeHead(503).end(JSON.stringify({ error: 'Daemon is draining' }));
+            }
+            return;
+          }
+          if (options.isReadOnlyArgv?.(argv) !== true) {
+            this.activeMutatingControlRequests++;
+            mutatingCounted = true;
+          }
           const result = await handler(argv, { ...controlContext, signal: new AbortController().signal });
           response
             .writeHead(200, { 'content-type': 'application/json' })
@@ -2071,15 +2092,17 @@ export class DealerNodeRuntime {
           if (!response.destroyed && !response.writableEnded) {
             response.writeHead(400).end(JSON.stringify({ error: String(error) }));
           }
-        }
-        finally {
-          this.controlRequestSettled();
+        } finally {
+          if (mutatingCounted) {
+            this.controlRequestSettled();
+          }
         }
         return;
       }
       const controller = new AbortController();
       let completed = false;
       let started = false;
+      let mutatingCounted = false;
       let keepalive: ReturnType<typeof setInterval> | undefined;
       const clearKeepalive = () => {
         if (keepalive) {
@@ -2103,8 +2126,17 @@ export class DealerNodeRuntime {
       response.on('close', abortIfActive);
       response.on('error', abortIfActive);
       try {
-        this.activeMutatingControlRequests++;
         const argv = parseControlArgv(await readControlBody(request));
+        if (this.draining) {
+          if (!response.destroyed && !response.writableEnded) {
+            response.writeHead(503).end(JSON.stringify({ error: 'Daemon is draining' }));
+          }
+          return;
+        }
+        if (options.isReadOnlyArgv?.(argv) !== true) {
+          this.activeMutatingControlRequests++;
+          mutatingCounted = true;
+        }
         if (!response.destroyed && !response.writableEnded) {
           response.writeHead(200, { 'content-type': 'application/x-ndjson' });
           started = true;
@@ -2141,7 +2173,9 @@ export class DealerNodeRuntime {
           }
         }
       } finally {
-        this.controlRequestSettled();
+        if (mutatingCounted) {
+          this.controlRequestSettled();
+        }
         completed = true;
         clearKeepalive();
       }
@@ -2167,64 +2201,74 @@ export class DealerNodeRuntime {
   }
 
   private async finishStop(): Promise<void> {
-    // Fence new background wake launches before awaiting outbox teardown so a direct stop()
-    // cannot start a fresh wake turn while outboxRedrive.stop() is draining.
+    // Synchronously fence new control requests, outbox redrives, and background wake launches
+    // so a direct SIGTERM/stop() immediately answers 503 on control.sock and blocks new work.
+    this.draining = true;
+    this.outboxRedrive?.quiesce();
     this.wakeups?.quiesce();
     // A direct stop() skips drainForStop(), so this is the only place its listeners can learn
     // that the services they call are about to disappear.
     this.fireStoppingListeners();
     const hadServer = this.server !== undefined;
     try {
-      // Stop redrive first: it must not start new sends while transport and kernel unwind.
-      try {
-        await this.outboxRedrive?.stop();
-      } finally {
-        await this.wakeups?.stop();
-      }
+      await this.wakeups?.stop();
     } finally {
       try {
-        await this.kernel.stop();
+        // Dispose transport before kernel.stop() so hung outbound sockets in both
+        // PeerDirectoryService heartbeats and OutboxRedriveService unblock immediately
+        // instead of stalling node.dispose() for 4s per mounted network.
+        if (this.kernel.hasService('transport')) {
+          await this.transport.dispose();
+        }
       } finally {
         try {
-          // Only the instance that created the control server may remove its socket.
-          if (this.ownsLock && hadServer) {
-            this.server?.closeAllConnections?.();
-            if (this.server?.listening) {
-              await new Promise<void>((resolve, reject) => {
-                this.server!.close(error => (error ? reject(error) : resolve()));
-              });
-            }
-            this.server = undefined;
-            rmSync(this.socketPath, { force: true });
-          }
+          await this.kernel.stop();
         } finally {
           try {
-            // Capture the authoritative continuation snapshot only after outbox redrive, wakeups,
-            // and the kernel (transport, sources, dispatcher, gate) have all stopped, before
-            // closing the mailbox ledger and releasing runtime.lock.
-            try {
-              this.pendingWakeupsCheckError = undefined;
-              this.pendingWakeupsOnStop = Boolean(
-                this.mailbox
-                  ?.listPendingWakeTargets(Number.MAX_SAFE_INTEGER)
-                  .some(target => target.driver !== 'passive'),
-              );
-            } catch (error) {
-              this.pendingWakeupsOnStop = false;
-              this.pendingWakeupsCheckError = error;
-            } finally {
-              this.mailbox?.close();
-            }
+            await this.outboxRedrive?.stop();
           } finally {
-            if (this.ownsLock) {
-              this.releaseLock(join(this.stateDir, 'runtime.lock'));
-              if (this.daemonInstanceId) removeDaemonFingerprint(this.stateDir, this.daemonInstanceId);
-              this.ownsLock = false;
-              releaseOwnedDirectory(this.stateDir);
+            try {
+              // Only the instance that created the control server may remove its socket.
+              if (this.ownsLock && hadServer) {
+                this.server?.closeAllConnections?.();
+                if (this.server?.listening) {
+                  await new Promise<void>((resolve, reject) => {
+                    this.server!.close(error => (error ? reject(error) : resolve()));
+                  });
+                }
+                this.server = undefined;
+                rmSync(this.socketPath, { force: true });
+              }
+            } finally {
+              try {
+                // Capture the authoritative continuation snapshot only after wakeups, the kernel
+                // (transport, sources, dispatcher, gate), and outbox redrive have all stopped,
+                // before closing the mailbox ledger and releasing runtime.lock.
+                try {
+                  this.pendingWakeupsCheckError = undefined;
+                  this.pendingWakeupsOnStop = Boolean(
+                    this.mailbox
+                      ?.listPendingWakeTargets(Number.MAX_SAFE_INTEGER)
+                      .some(target => target.driver !== 'passive'),
+                  );
+                } catch (error) {
+                  this.pendingWakeupsOnStop = false;
+                  this.pendingWakeupsCheckError = error;
+                } finally {
+                  this.mailbox?.close();
+                }
+              } finally {
+                if (this.ownsLock) {
+                  this.releaseLock(join(this.stateDir, 'runtime.lock'));
+                  if (this.daemonInstanceId) removeDaemonFingerprint(this.stateDir, this.daemonInstanceId);
+                  this.ownsLock = false;
+                  releaseOwnedDirectory(this.stateDir);
+                }
+                this.started = false;
+                // Only once the control socket is gone may a stopped in-process runtime admit work again.
+                this.draining = false;
+              }
             }
-            this.started = false;
-            // Only once the control socket is gone may a stopped in-process runtime admit work again.
-            this.draining = false;
           }
         }
       }

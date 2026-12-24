@@ -17,9 +17,14 @@ try {
       return;
     }
     stopping = true;
-    await runtime.stop();
-    // Residue from external plugins must not keep a stopping daemon alive.
-    process.exit(0);
+    try {
+      await runtime.stop();
+      // Residue from external plugins must not keep a stopping daemon alive.
+      process.exit(0);
+    } catch (error) {
+      console.error(String(error));
+      process.exit(1);
+    }
   };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
