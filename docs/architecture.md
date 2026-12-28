@@ -160,7 +160,7 @@ export interface Services {
 | 模块 | 唯一职责 | 非职责边界 |
 | :--- | :--- | :--- |
 | [`packages/subprocess/index.ts`](../packages/subprocess/index.ts) | 零内部依赖的 `CommandRequest` / `CommandRunner`、`CommandNotStartedError`、`runCommand`、`checkedCommand`、`findExecutable` 与 `singleLine` | 仅提供通用 OS 子进程、PATH 查找与单行文本工具；不依赖其他内部包，不决定业务执行策略 |
-| [`packages/plugins-orca/index.ts`](../packages/plugins-orca/index.ts) | Orca 工作区/TUI 检查、草稿保护、会话/Pane 绑定转换与退休来源、fresh/continuation 命令验证及受控投递 | 使用 `subprocess` 执行命令，不重新导出通用进程工具；非 Orca 调用方直接依赖 `subprocess` |
+| [`packages/plugins-orca/index.ts`](../packages/plugins-orca/index.ts) | Orca 工作区/TUI 检查、原生 Chat（`chat.ts`）与 Orca Bot（`bot.ts`：`targetBot` 权威解析、动态 Home Chat、`wave` 子 Chat 命名/自动关闭与延迟 `chat:<id>` 重开）、草稿保护、会话/Pane 绑定转换与退休来源、fresh/continuation 命令验证及受控投递 | 使用 `subprocess` 执行命令，不重新导出通用进程工具；非 Orca 调用方直接依赖 `subprocess`；`targetBot` 仅来自接收端配置，绝不读取远端 `payload.targetBot` |
 
 `runCommand` 始终使用 `shell: false` 参数数组；确认进程未启动时抛出 `CommandNotStartedError`，非零退出仍拒绝并携带 `stdout`、`stderr`、`exitCode`。守护进程代码指纹递归覆盖 `packages/`，因此自动包含 `subprocess`。
 

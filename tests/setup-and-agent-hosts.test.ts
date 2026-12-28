@@ -561,7 +561,11 @@ for (const entry of AGENT_HOST_CATALOG) {
   for (const mode of entry.modes) {
     test(`setup preset ${entry.host} ${mode} is valid through CLI`, async t => {
       const root = directory(t);
-      const result = await cli(['setup', 'binding-preset', '--host', entry.host, '--mode', mode, '--target-bot', 'review', '--workspace-path', root], root);
+      const result = await cli([
+        'setup', 'binding-preset', '--host', entry.host, '--mode', mode,
+        ...(!('managedWorkspace' in entry && entry.managedWorkspace) ? ['--target-bot', 'review'] : []),
+        '--workspace-path', root,
+      ], root);
       validateTopicBindings({ [result.topic]: result.binding }, [result.binding.executor]);
       assert.equal(result.binding.mode, mode);
       if (mode === 'inbox-only') assert.equal(result.binding.executor, 'inbox');
@@ -5841,4 +5845,77 @@ test('setup binding-preset and apply-preset support --surface chat|terminal for 
     const code = await runDealerCli(badArgs, { stateDir, stdout: () => {}, stderr: line => badErr.push(line) });
     assert.equal(code, 1, `Expected failure for ${badArgs.join(' ')}`);
   }
+});
+
+test('Matrix 6: setup binding-preset and apply-preset support --host orca --target-bot in fixed and wave modes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dealer-orca-bot-preset-'));
+  const stateDir = join(root, 'state');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const fixedPreset = buildAgentBindingPreset({ host: 'orca', targetBot: 'dealer-inbox', mode: 'fixed' });
+  assert.equal(fixedPreset.topic, '*');
+  assert.equal(fixedPreset.binding.executor, 'orca');
+  assert.equal(fixedPreset.binding.mode, 'fixed');
+  assert.equal(fixedPreset.binding.surface, 'chat');
+  assert.equal(fixedPreset.binding.targetBot, 'dealer-inbox');
+  assert.equal(fixedPreset.binding.mailboxId, 'stream:inbox');
+  assert.equal(fixedPreset.binding.autoCreateWorkspace, undefined);
+  assert.equal(fixedPreset.binding.rotateAfterWaves, undefined);
+  assert.equal(fixedPreset.binding.agent, undefined);
+  validateTopicBindings({ [fixedPreset.topic]: fixedPreset.binding }, ['orca']);
+
+  const wavePreset = buildAgentBindingPreset({
+    host: 'orca', targetBot: 'dealer-inbox', mode: 'wave', maxConcurrency: 10, agent: 'antigravity',
+  });
+  assert.equal(wavePreset.binding.executor, 'orca');
+  assert.equal(wavePreset.binding.mode, 'wave');
+  assert.equal(wavePreset.binding.surface, 'chat');
+  assert.equal(wavePreset.binding.targetBot, 'dealer-inbox');
+  assert.equal(wavePreset.binding.agent, 'antigravity');
+  assert.equal(wavePreset.binding.autoCreateWorkspace, undefined);
+  assert.equal(wavePreset.binding.rotateAfterWaves, 1);
+  assert.equal(wavePreset.binding.maxConcurrency, 10);
+  validateTopicBindings({ [wavePreset.topic]: wavePreset.binding }, ['orca']);
+
+  for (const bad of [
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'fixed' as const, surface: 'terminal' as const },
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'spawn' as const },
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'fixed' as const, workspacePath: join(root, 'ws') },
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'fixed' as const, projectId: 'proj' },
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'fixed' as const, sessionId: 's1' },
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'fixed' as const, rotateAfterWaves: 2 },
+    { host: 'orca' as const, targetBot: 'dealer-inbox', mode: 'fixed' as const, maxConcurrency: 2 },
+  ]) {
+    assert.throws(() => buildAgentBindingPreset(bad), /requires|Invalid topic binding/);
+  }
+
+  const cliWave = await cli(
+    ['setup', 'binding-preset', '--host', 'orca', '--target-bot', 'dealer-inbox', '--mode', 'wave', '--max-concurrency', '4'],
+    stateDir,
+  );
+  assert.equal(cliWave.binding.targetBot, 'dealer-inbox');
+  assert.equal(cliWave.binding.surface, 'chat');
+  assert.equal(cliWave.binding.autoCreateWorkspace, undefined);
+  assert.equal(cliWave.binding.rotateAfterWaves, 1);
+  assert.equal(cliWave.binding.maxConcurrency, 4);
+
+  const runtime = new DealerNodeRuntime({ stateDir, transport: { discoveryDir: join(root, 'discovery') } });
+  await runtime.start();
+  t.after(() => runtime.stop());
+
+  const out: string[] = [];
+  const err: string[] = [];
+  assert.equal(
+    await runDealerCli(
+      ['setup', 'apply-preset', '--host', 'orca', '--target-bot', 'dealer-inbox', '--mode', 'wave', '--max-concurrency', '4', '--json'],
+      { runtime, stdout: line => out.push(line), stderr: line => err.push(line) },
+    ),
+    0,
+    err.join('\n'),
+  );
+  assert.equal(runtime.config.topicBindings?.['*']?.targetBot, 'dealer-inbox');
+  assert.equal(runtime.config.topicBindings?.['*']?.surface, 'chat');
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox')?.driverConfig?.targetBot, 'dealer-inbox');
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox')?.driverConfig?.surface, 'chat');
+  assert.equal(runtime.mailbox.getWakeTarget('stream:inbox')?.rotateAfterWaves, 1);
 });

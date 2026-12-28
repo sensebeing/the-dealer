@@ -177,6 +177,20 @@ export function readOrcaWorktreePs(runner: CommandRunner, command: string, cwd?:
   }, 1_500, undefined, advisory);
 }
 
+export function readOrcaBotList(runner: CommandRunner, command: string, cwd?: string, signal?: AbortSignal, advisory = false): Promise<string> {
+  return readInventory(runner, { command, args: ['bot', 'list', '--json'], cwd, signal }, 1_000, undefined, advisory, 'bot:list');
+}
+
+export function readOrcaBotChats(
+  runner: CommandRunner, command: string, botName: string,
+  options?: { all?: boolean; cwd?: string; signal?: AbortSignal; advisory?: boolean },
+): Promise<string> {
+  const all = options?.all === true;
+  return readInventory(runner, {
+    command, args: ['bot', 'chats', '--bot', botName, ...(all ? ['--all'] : []), '--json'], cwd: options?.cwd, signal: options?.signal,
+  }, 1_000, undefined, options?.advisory ?? false, all ? `bot:chats:all:${botName}` : `bot:chats:${botName}`);
+}
+
 export function readOrcaTerminalList(
   runner: CommandRunner,
   command: string,

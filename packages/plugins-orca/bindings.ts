@@ -10,15 +10,51 @@ function hasNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** Single owner of receiver-local Orca targetBot resolution across validation, sync, and enqueue. */
+export function resolveEffectiveOrcaTargetBot(
+  binding?: Pick<OrcaTopicBinding, 'targetBot'>,
+  executorConfig?: Record<string, unknown>,
+  optionsTargetBot?: string,
+): string | undefined {
+  for (const candidate of [binding?.targetBot, executorConfig?.targetBot, optionsTargetBot]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
+}
+
 export function validateOrcaBinding(
   binding: OrcaTopicBinding,
   kind?: string,
   executorConfig?: Record<string, unknown>,
 ): void {
   if (binding.agent !== undefined) orcaAgent(binding.agent);
+  const targetBot = resolveEffectiveOrcaTargetBot(binding, executorConfig);
   const bindingSurface = parseOrcaSurface(binding.surface);
   const configSurface = parseOrcaSurface(executorConfig?.surface);
-  const effectiveSurface = bindingSurface ?? configSurface ?? 'terminal';
+  if (targetBot && (bindingSurface === 'terminal' || (bindingSurface === undefined && configSurface === 'terminal'))) {
+    throw new Error('Orca targetBot requires chat surface');
+  }
+  const effectiveSurface = bindingSurface ?? configSurface ?? (targetBot ? 'chat' : 'terminal');
+  const explicitMode = normalizeConversationModeInput(binding) ?? normalizeConversationModeInput(executorConfig);
+  const effectiveMode = orcaMailboxBinding(binding, explicitMode).mode;
+  if (targetBot) {
+    if (binding.executor === 'orca-spawn' || effectiveMode === 'spawn') {
+      throw new Error('Orca targetBot cannot be combined with orca-spawn or spawn mode');
+    }
+    if (
+      hasNonEmptyString(binding.workspacePath) ||
+      hasNonEmptyString(binding.worktreeId) ||
+      hasNonEmptyString(binding.projectId) ||
+      binding.autoCreateWorkspace === true ||
+      hasNonEmptyString(binding.sessionId) ||
+      (!hasNonEmptyString(binding.targetBot) && (hasNonEmptyString(executorConfig?.cwd) || hasNonEmptyString(executorConfig?.worktreeId)))
+    ) {
+      throw new Error('Orca targetBot cannot be combined with workspacePath, worktreeId, projectId, autoCreateWorkspace, or sessionId');
+    }
+    if (effectiveMode === 'fixed' && binding.rotateAfterWaves !== undefined) {
+      throw new Error('Orca targetBot in fixed mode cannot set rotateAfterWaves');
+    }
+  }
   if (effectiveSurface === 'chat') {
     if (hasNonEmptyString(binding.terminalHandle ?? executorConfig?.terminalHandle)) {
       throw new Error('Orca chat surface cannot be combined with terminalHandle');
@@ -40,9 +76,7 @@ export function validateOrcaBinding(
     }
   }
   if (binding.maxConcurrency !== undefined && binding.maxConcurrency > 1) {
-    const explicitMode = normalizeConversationModeInput(binding) ?? normalizeConversationModeInput(executorConfig);
-    const mode = orcaMailboxBinding(binding, explicitMode).mode;
-    if (binding.executor === 'orca-spawn' || mode !== 'wave') {
+    if (binding.executor === 'orca-spawn' || effectiveMode !== 'wave') {
       throw new Error('Orca maxConcurrency > 1 requires wave mode');
     }
     if (
@@ -74,32 +108,35 @@ export function validateOrcaBinding(
 
 export function orcaMailboxBinding(binding: OrcaTopicBinding, explicit?: MailboxTopicBinding['mode']): MailboxTopicBinding {
   const mode = explicit ?? (binding.executor === 'orca-wave' ||
-    (binding.executor === 'orca' && (binding.rotateAfterWaves !== undefined || binding.streamKey !== undefined || binding.workspacePath !== undefined || binding.runId !== undefined || binding.terminalHandle !== undefined)) ? 'wave' : 'spawn');
+    (binding.executor === 'orca' && (binding.rotateAfterWaves !== undefined || binding.streamKey !== undefined || binding.workspacePath !== undefined || binding.targetBot !== undefined || binding.runId !== undefined || binding.terminalHandle !== undefined)) ? 'wave' : 'spawn');
   return { mailboxId: binding.mailboxId, streamKey: binding.streamKey, mode,
     ...(binding.executor === 'orca-wave' || (binding.executor === 'orca' && (mode === 'wave' || mode === 'fixed')) ? { stream: true } : {}) };
 }
 
 export function syncOrcaTopicWakeTarget(ctx: {
-  binding: OrcaTopicBinding; mailboxId: string; projectRoot?: string; store: MailboxStore;
+  binding: OrcaTopicBinding; mailboxId: string; projectRoot?: string; executorConfig?: Record<string, unknown>; store: MailboxStore;
   wave?: { rotateAfterWaves?: number }; addressing?: MailboxTopicBinding;
 }): void {
-  const { binding, mailboxId, projectRoot, store } = ctx;
+  const { binding, mailboxId, projectRoot, executorConfig, store } = ctx;
   const effectiveMode = ctx.addressing?.mode ?? orcaMailboxBinding(binding, normalizeConversationModeInput(binding)).mode;
-  if (!((binding.executor === 'orca-wave' || (binding.executor === 'orca' && effectiveMode !== 'spawn')) && (binding.workspacePath || binding.runId || binding.terminalHandle))) return;
+  const targetBot = resolveEffectiveOrcaTargetBot(binding, executorConfig);
+  if (!((binding.executor === 'orca-wave' || (binding.executor === 'orca' && effectiveMode !== 'spawn')) && (binding.workspacePath || targetBot || binding.runId || binding.terminalHandle))) return;
   const { workspacePath, worktreeId, runId, terminalHandle, autoCreateWorkspace, workspaceComment, wakeupPrefix, coalesceMs, rotateAfterWaves, interactiveCommand } = binding;
   const current = store.getWakeTarget(mailboxId);
   const resolvedRotateAfterWaves = resolveOrcaWaveRotateAfterWaves({
     mode: effectiveMode, bindingRotateAfterWaves: rotateAfterWaves,
-    waveRotateAfterWaves: ctx.wave?.rotateAfterWaves, managesWorkspace: Boolean(workspacePath), runId, pinnedTerminalHandle: terminalHandle,
+    waveRotateAfterWaves: ctx.wave?.rotateAfterWaves, managesWorkspace: Boolean(workspacePath || targetBot), runId, pinnedTerminalHandle: terminalHandle, targetBot,
   });
   const resolvedAutoCreateWorkspace = resolveOrcaManagedAutoCreateWorkspace({
     explicitAutoCreate: autoCreateWorkspace, managesWorkspace: Boolean(workspacePath), hasRepoRoot: Boolean(projectRoot),
-    runId, pinnedTerminalHandle: terminalHandle,
+    runId, pinnedTerminalHandle: terminalHandle, targetBot,
   });
+  const configuredAgentInput = binding.agent ?? executorConfig?.agent;
+  const configuredSurface = binding.surface ?? parseOrcaSurface(executorConfig?.surface) ?? (targetBot ? 'chat' : undefined);
   const identityPatch = resolveConfiguredOrcaWakeTargetPatch(current, {
-    mailboxId, runId, workspacePath, worktreeId, configuredTerminalHandle: terminalHandle,
-    configuredAgent: binding.agent ? orcaAgent(binding.agent) : undefined,
-    configuredSurface: binding.surface,
+    mailboxId, runId, workspacePath, worktreeId, targetBot, configuredTerminalHandle: terminalHandle,
+    configuredAgent: configuredAgentInput !== undefined ? orcaAgent(configuredAgentInput) : undefined,
+    configuredSurface,
     configuredSessionId: binding.sessionId, configuredInteractiveCommand: interactiveCommand,
     configuredResumeCommand: binding.resumeCommand, hasTopicBinding: true, authoritativeConfig: true,
   });
@@ -109,7 +146,8 @@ export function syncOrcaTopicWakeTarget(ctx: {
     rotateAfterWaves: resolvedRotateAfterWaves,
     driverConfig: {
       ...identityPatch.driverConfig,
-      workspacePath, runId, repoRoot: projectRoot,
+      ...(targetBot ? { targetBot } : { workspacePath }),
+      runId, repoRoot: targetBot ? undefined : projectRoot,
       autoCreateWorkspace: resolvedAutoCreateWorkspace, workspaceComment,
     },
   });

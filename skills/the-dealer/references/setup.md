@@ -227,6 +227,8 @@ or `dealer gate mode approval_required` when approval is required. `orca`, `clau
 ```sh
 dealer node up --profile codex-dev --json
 dealer setup apply-preset --host orca --mode fixed --surface chat --agent antigravity --workspace-path <repo> --json
+dealer setup apply-preset --host orca --mode fixed --target-bot dealer-inbox --json
+dealer setup apply-preset --host orca --mode wave --target-bot dealer-inbox --max-concurrency 10 --json
 dealer setup apply-preset --host codex --mode fixed --session-id <thread> --set-default --json
 dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <repo> --rotate-after-waves 10 --rotate-after-ms 86400000 --json
 ```
@@ -236,7 +238,7 @@ dealer setup apply-preset --host antigravity-app --mode fixed --workspace-path <
 executor settings. It works offline or through the running daemon, taking effect
 without a restart. Omit `--set-default` to preserve the node's current default.
 `--mode inbox-only` selects durable manual intake. Supported selectors include
-`--project`, `--workspace-path`, `--agent`, `--surface` (Orca `fixed`/`wave`/`spawn` only: `terminal` | `chat`), `--agent-profile`, `--target-bot`,
+`--project`, `--workspace-path`, `--agent`, `--surface` (Orca `fixed`/`wave`/`spawn` only: `terminal` | `chat`), `--agent-profile`, `--target-bot` (Grok Bot, ChatGPT Dot, or Orca Bot in `fixed`/`wave` mode where `surface: "chat"` is inferred and `autoCreateWorkspace` is omitted),
 `--session-id`, `--rotate-after-waves`, `--rotate-after-ms`, and `--max-concurrency`; `--notify-lark` enables
 mailbox eligibility and node notifications, but does not configure Lark credentials.
 For `--host antigravity-app` (any mode other than `inbox-only`), no external `antigravity-app`
