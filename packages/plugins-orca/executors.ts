@@ -30,6 +30,7 @@ import {
   defaultAgentCommandArgs,
 } from '../plugins-agent-host/hosts.ts';
 import {
+  applyOrcaWorkspaceMetadata,
   hasPinnedOrcaTarget,
   readOrcaDriverConfig,
   resolveOrcaManagedAutoCreateWorkspace,
@@ -393,27 +394,24 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
             return { ...enqueued, executor: receipt.executor, executionId: receipt.executionId,
               ...await flushOrcaMailboxes(wakeup, enqueued.mailboxIds) };
           }
-          const applyWorkspaceMetadata = async (): Promise<string | undefined> => {
-            if (!workspaceComment && !workspaceDisplayName) return undefined;
-            const expectedRevision = store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
-            try {
-              await setOrcaWorkspaceMetadata(
+          const applyWorkspaceMetadata = async (): Promise<string | undefined> =>
+            (
+              await applyOrcaWorkspaceMetadata(
+                store,
                 runner,
-                command,
-                path,
-                { comment: workspaceComment, displayName: workspaceDisplayName },
-                { cwd: path, worktreeId, signal: context.signal },
-              );
-              if (workspaceDisplayName) {
-                store.updateWakeDriverConfigIfCurrent(mailboxId, expectedRevision, {
-                  workspaceDisplayName: undefined,
-                });
-              }
-              return undefined;
-            } catch (error) {
-              return String(error);
-            }
-          };
+                mailboxId,
+                store.getWakeTarget(mailboxId)?.bindingRevision ?? 0,
+                {
+                  command,
+                  workspacePath: path,
+                  worktreeId,
+                  comment: workspaceComment,
+                  displayName: workspaceDisplayName,
+                  cwd: path,
+                  signal: context.signal,
+                },
+              )
+            ).warning;
           let terminal;
           try {
             const launched = await launchFencedOrcaWorkspaceTerminal(store, runner, mailboxId, {

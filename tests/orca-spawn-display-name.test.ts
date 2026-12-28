@@ -286,6 +286,10 @@ test('transient initial worktree set failure retains workspaceDisplayName and re
   const firstRedrive = await redrive.flushMailbox('task:fb-retry', { force: true });
   assert.equal(firstRedrive.woke, true);
 
+  const retrySetIndex = calls.findIndex(c => c.args[0] === 'worktree' && c.args[1] === 'set');
+  const retrySendIndex = calls.findIndex(c => c.args[0] === 'terminal' && c.args[1] === 'send');
+  assert.ok(retrySetIndex >= 0, 'recovery redrive must call worktree set');
+  assert.ok(retrySendIndex > retrySetIndex, 'recovery redrive must apply --display-name before terminal send');
   const retrySets = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
   assert.equal(retrySets.length, 1);
   assert.equal(flagValue(retrySets[0].args, '--display-name'), '[dev] 排查下这个回复中提到的错误');
@@ -368,4 +372,311 @@ test('non-interactive orca-spawn applies normalized workspaceDisplayName before 
     calls.map(c => `${c.args[0]} ${c.args[1]}`),
     ['worktree create', 'worktree set', 'terminal create'],
   );
+});
+
+test('chat surface orca-spawn recovery applies pending --display-name before agent send and clears it', async t => {
+  const root = tempDir(t);
+  const spawnPath = join(root, 'spawned-chat-retry');
+  mkdirSync(spawnPath, { recursive: true });
+  const store = new MailboxStore(join(root, 'mailbox.json'));
+  t.after(() => store.close());
+
+  const calls: CommandRequest[] = [];
+  let launchReady = false;
+  let failNextWorktreeSet = true;
+  const runner: CommandRunner = async request => {
+    calls.push(request);
+    const op = `${request.args[0]} ${request.args[1]}`;
+    if (op === 'worktree create') {
+      return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: 'wt-chat-1' } } }) };
+    }
+    if (op === 'worktree set') {
+      if (failNextWorktreeSet) {
+        failNextWorktreeSet = false;
+        throw new Error('transient chat worktree set failure');
+      }
+      return { stdout: JSON.stringify({ ok: true }) };
+    }
+    if (op === 'agent launch') {
+      if (!launchReady) {
+        return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code: 'runtime_error', message: 'chat not ready' } }) };
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: {
+              kind: 'structured',
+              sessionId: 'sess-chat-1',
+              handle: 'structured-agent-session-sess-chat-1',
+            },
+          },
+        }),
+      };
+    }
+    if (op === 'worktree ps') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            truncated: false,
+            worktrees: [{ path: spawnPath, worktreeId: 'wt-chat-1', unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }],
+          },
+        }),
+      };
+    }
+    if (op === 'terminal list') {
+      return { stdout: JSON.stringify({ ok: true, result: { truncated: false, terminals: [] } }) };
+    }
+    if (op === 'agent list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            truncated: false,
+            agents: launchReady
+              ? [{
+                  orcaSessionId: 'sess-chat-1',
+                  kind: 'chat',
+                  agent: 'antigravity',
+                  state: 'done',
+                  worktreeId: 'wt-chat-1',
+                  paneKey: 'structured-agent-session-sess-chat-1:leaf',
+                }]
+              : [],
+          },
+        }),
+      };
+    }
+    if (op === 'agent show') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            orcaSessionId: 'sess-chat-1',
+            kind: 'chat',
+            places: [{
+              orcaSessionId: 'sess-chat-1',
+              kind: 'chat',
+              agent: 'antigravity',
+              state: 'done',
+              worktreeId: 'wt-chat-1',
+              paneKey: 'structured-agent-session-sess-chat-1:leaf',
+            }],
+          },
+        }),
+      };
+    }
+    if (op === 'agent send') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            status: 'accepted',
+            receipt: { v: 1, kind: 'chat', orcaSessionId: 'sess-chat-1', requestId: 'req-chat-1', delivery: 'admitted_submitted' },
+          },
+        }),
+      };
+    }
+    return { stdout: JSON.stringify({ ok: true }) };
+  };
+
+  const executor = createOrcaSpawnExecutorPlugin({
+    commandRunner: runner,
+    store,
+    cwd: root,
+    noParent: true,
+    interactive: true,
+    surface: 'chat',
+  });
+  const env = makeEnvelope('fb-chat-retry', {
+    workspaceDisplayName: '[prod] Chat 恢复前命名',
+    workspaceComment: 'Chat feedback comment',
+  });
+  const receipt = await executor.execute([env], { networkId: 'team', localNodeId: 'receiver' } as ExecutionContext, {});
+  assert.equal(receipt.woke, false);
+  assert.equal(store.getWakeTarget('task:fb-chat-retry')?.driverConfig?.workspaceDisplayName, '[prod] Chat 恢复前命名');
+
+  launchReady = true;
+  calls.length = 0;
+  const redrive = new WakeupRedriveService({
+    store,
+    flushIntervalMs: 100_000,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: runner, enableReadinessSubscription: false })],
+  });
+  t.after(() => redrive.stop());
+  const recovered = await redrive.flushMailbox('task:fb-chat-retry', { force: true });
+  assert.equal(recovered.woke, true);
+
+  const setIndex = calls.findIndex(c => c.args[0] === 'worktree' && c.args[1] === 'set');
+  const sendIndex = calls.findIndex(c => c.args[0] === 'agent' && c.args[1] === 'send');
+  assert.ok(setIndex >= 0, 'chat recovery must call worktree set');
+  assert.ok(sendIndex > setIndex, 'chat recovery must apply --display-name before agent send');
+  const setCalls = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
+  assert.equal(setCalls.length, 1);
+  assert.equal(flagValue(setCalls[0].args, '--display-name'), '[prod] Chat 恢复前命名');
+  assert.equal(flagValue(setCalls[0].args, '--comment'), 'Chat feedback comment');
+  assert.equal(store.getWakeTarget('task:fb-chat-retry')?.driverConfig?.workspaceDisplayName, undefined);
+
+  const leased = store.check({ mailboxId: 'task:fb-chat-retry' });
+  assert.ok(leased.deliveryId);
+  store.ack(leased.deliveryId, 'task:fb-chat-retry');
+  store.enqueue([makeEnvelope('fb-chat-retry-2')], { mailboxId: 'task:fb-chat-retry' });
+  calls.length = 0;
+  const followUp = await redrive.flushMailbox('task:fb-chat-retry', { force: true });
+  assert.equal(followUp.woke, true);
+  const laterSets = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
+  assert.equal(laterSets.length, 1);
+  assert.equal(laterSets[0].args.includes('--display-name'), false);
+  assert.equal(flagValue(laterSets[0].args, '--comment'), 'Chat feedback comment');
+});
+
+test('initial metadata failure followed by successful launch and delivery retires workspaceDisplayName so later wakes preserve renames', async t => {
+  for (const surface of ['terminal', 'chat'] as const) {
+    const root = tempDir(t);
+    const spawnPath = join(root, `spawned-${surface}-fail-meta`);
+    mkdirSync(spawnPath, { recursive: true });
+    const store = new MailboxStore(join(root, 'mailbox.json'));
+    t.after(() => store.close());
+
+    const calls: CommandRequest[] = [];
+    let failFirstWorktreeSet = true;
+    const runner: CommandRunner = async request => {
+      calls.push(request);
+      const op = `${request.args[0]} ${request.args[1]}`;
+      if (op === 'worktree create') {
+        return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `wt-${surface}` } } }) };
+      }
+      if (op === 'worktree set') {
+        if (failFirstWorktreeSet) {
+          failFirstWorktreeSet = false;
+          throw new Error('metadata temporarily unavailable');
+        }
+        return { stdout: JSON.stringify({ ok: true }) };
+      }
+      if (op === 'agent launch') {
+        return surface === 'chat'
+          ? {
+              stdout: JSON.stringify({
+                ok: true,
+                result: { outcome: { kind: 'structured', sessionId: 'sess-ok', handle: 'structured-agent-session-sess-ok' } },
+              }),
+            }
+          : { stdout: JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle: 'term-ok' } } }) };
+      }
+      if (op === 'worktree ps') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              truncated: false,
+              worktrees: [{ path: spawnPath, worktreeId: `wt-${surface}`, unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }],
+            },
+          }),
+        };
+      }
+      if (op === 'terminal list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              truncated: false,
+              terminals: surface === 'terminal'
+                ? [{ handle: 'term-ok', connected: true, writable: true, preview: '> ', agentIdentity: 'antigravity' }]
+                : [],
+            },
+          }),
+        };
+      }
+      if (op === 'agent list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              truncated: false,
+              agents: [{
+                orcaSessionId: 'sess-ok',
+                kind: 'chat',
+                agent: 'antigravity',
+                state: 'done',
+                worktreeId: `wt-${surface}`,
+                paneKey: 'structured-agent-session-sess-ok:leaf',
+              }],
+            },
+          }),
+        };
+      }
+      if (op === 'agent show') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              orcaSessionId: 'sess-ok',
+              kind: 'chat',
+              places: [{
+                orcaSessionId: 'sess-ok',
+                kind: 'chat',
+                agent: 'antigravity',
+                state: 'done',
+                worktreeId: `wt-${surface}`,
+                paneKey: 'structured-agent-session-sess-ok:leaf',
+              }],
+            },
+          }),
+        };
+      }
+      if (op === 'agent send') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              status: 'accepted',
+              receipt: { v: 1, kind: 'chat', orcaSessionId: 'sess-ok', requestId: 'req-ok', delivery: 'admitted_submitted' },
+            },
+          }),
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true }) };
+    };
+
+    const executor = createOrcaSpawnExecutorPlugin({
+      commandRunner: runner,
+      store,
+      cwd: root,
+      noParent: true,
+      interactive: true,
+      surface,
+    });
+    const mailboxId = `task:fb-meta-fail-${surface}`;
+    const env = makeEnvelope(`fb-meta-fail-${surface}`, {
+      workspaceDisplayName: '[prod] 初始名字',
+      workspaceComment: 'Keep comment',
+    });
+    const receipt = await executor.execute([env], { networkId: 'team', localNodeId: 'receiver' } as ExecutionContext, {});
+    assert.equal(receipt.woke, true, `${surface}: pointer delivery still succeeds when metadata fails`);
+    assert.match(String(receipt.warning), /metadata temporarily unavailable/);
+    assert.equal(
+      store.getWakeTarget(mailboxId)?.driverConfig?.workspaceDisplayName,
+      undefined,
+      `${surface}: delivered initial pointer must retire workspaceDisplayName so later wakes cannot overwrite user/agent renames`,
+    );
+
+    const leased = store.check({ mailboxId });
+    assert.ok(leased.deliveryId);
+    store.ack(leased.deliveryId, mailboxId);
+    store.enqueue([makeEnvelope(`fb-meta-fail-${surface}-2`)], { mailboxId });
+    calls.length = 0;
+    const redrive = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: [createOrcaTerminalWakeupDriver({ commandRunner: runner, enableReadinessSubscription: false })],
+    });
+    t.after(() => redrive.stop());
+    const second = await redrive.flushMailbox(mailboxId, { force: true });
+    assert.equal(second.woke, true);
+    const laterSets = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
+    assert.equal(laterSets.length, 1);
+    assert.equal(laterSets[0].args.includes('--display-name'), false, `${surface}: later wake must never overwrite manual/agent rename`);
+    assert.equal(flagValue(laterSets[0].args, '--comment'), 'Keep comment');
+  }
 });

@@ -908,6 +908,44 @@ export async function launchFencedOrcaWorkspaceTerminal(
 }
 
 /**
+ * Single pre-pointer owner for worktree metadata (`--display-name` and/or `--comment`) and
+ * CAS-clearing one-shot `workspaceDisplayName` before the first pointer reaches the agent.
+ */
+export async function applyOrcaWorkspaceMetadata(
+  store: MailboxStore,
+  runner: CommandRunner,
+  mailboxId: string,
+  expectedRevision: number,
+  options: {
+    command: string;
+    workspacePath?: string;
+    worktreeId?: string;
+    comment?: string;
+    displayName?: string;
+    cwd?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ superseded: boolean; revision: number; target?: WakeTargetState; warning?: string; error?: unknown }> {
+  const displayName = normalizeOrcaWorkspaceDisplayName(options.displayName);
+  const comment = options.comment;
+  if (!displayName && !comment) return { superseded: false, revision: expectedRevision };
+  try {
+    await setOrcaWorkspaceMetadata(
+      runner,
+      options.command,
+      options.workspacePath,
+      { comment, displayName },
+      { cwd: options.cwd ?? options.workspacePath, worktreeId: options.worktreeId, signal: options.signal },
+    );
+  } catch (error) {
+    return { superseded: false, revision: expectedRevision, warning: String(error), error };
+  }
+  if (!displayName) return { superseded: false, revision: expectedRevision };
+  const updated = store.updateWakeDriverConfigIfCurrent(mailboxId, expectedRevision, { workspaceDisplayName: undefined });
+  return { superseded: updated.superseded, revision: updated.target.bindingRevision ?? expectedRevision, target: updated.target };
+}
+
+/**
  * Single owner for the spawned session's initial wake. A busy or unverifiable session is never
  * injected; it keeps `pendingWake` and the persisted handle/sessionId so the redrive service resumes it.
  * Only the send crosses the external boundary and can create an unknown-outcome fence.
@@ -958,6 +996,7 @@ export async function deliverSpawnedOrcaTerminalWakeup(
       const patchDriverConfig: Partial<OrcaTerminalDriverConfig> = {
         ...(sent.requestId ? { lastSendRequestId: sent.requestId } : {}),
         ...(idle.paneKey && idle.paneKey !== target.paneKey ? { paneKey: idle.paneKey } : {}),
+        ...(target.workspaceDisplayName !== undefined ? { workspaceDisplayName: undefined } : {}),
       };
       const completed = store.completeWakeDelivery(
         mailboxId,
@@ -994,7 +1033,13 @@ export async function deliverSpawnedOrcaTerminalWakeup(
       waitSubmit: DEFAULT_ORCA_WAIT_SUBMIT_SECONDS,
       expectedAgent: target.agent,
     });
-    const completed = store.completeWakeDelivery(mailboxId, deliveredSequence, {}, pinnedSession, expectedRevision);
+    const completed = store.completeWakeDelivery(
+      mailboxId,
+      deliveredSequence,
+      target.workspaceDisplayName !== undefined ? { driverConfig: { workspaceDisplayName: undefined } } : {},
+      pinnedSession,
+      expectedRevision,
+    );
     if (completed.superseded) return { pointer, terminalHandle: target.terminalHandle, sent: false };
     return { pointer, terminalHandle: target.terminalHandle, sent: true };
   } catch (error) {
@@ -1983,22 +2028,15 @@ class OrcaWakeDelivery {
       !worktreeSynced && Boolean(workspacePath) && target.driver === 'orca-terminal' &&
       !target.targetBot && !target.worktreeId?.startsWith('folder:') &&
       target.rotateAfterWaves !== undefined && !this.idleCheck;
-    let displayNameApplied = false;
-    const updateWorkspaceMetadata = async (): Promise<void> => {
-      const displayName = normalizeOrcaWorkspaceDisplayName(target.workspaceDisplayName);
-      const comment =
-        target.workspaceComment ??
-        (!target.targetBot && mailboxId.startsWith('stream:') ? `Dealer: ${mailboxId} pending` : undefined);
-      if (comment === undefined && displayName === undefined) return;
+    const resolvedComment =
+      target.workspaceComment ??
+      (!target.targetBot && mailboxId.startsWith('stream:') ? `Dealer: ${mailboxId} pending` : undefined);
+    const updateWorkspaceComment = async (): Promise<void> => {
+      if (resolvedComment === undefined) return;
       try {
-        await setOrcaWorkspaceMetadata(
-          this.runner,
-          command,
-          target.workspacePath,
-          { comment, displayName },
-          { worktreeId: target.worktreeId },
-        );
-        if (displayName !== undefined) displayNameApplied = true;
+        await setOrcaWorkspaceMetadata(this.runner, command, target.workspacePath, { comment: resolvedComment }, {
+          worktreeId: target.worktreeId,
+        });
       } catch (error) {
         // The pointer is already delivered; retrying it would duplicate a wakeup.
         appendWarning(String(error));
@@ -2367,6 +2405,28 @@ class OrcaWakeDelivery {
       activeRevision = updated.target.bindingRevision ?? 0;
       setActiveRevision(activeRevision);
     }
+    let metadataInitializedBeforePointer = false;
+    const pendingDisplayName = normalizeOrcaWorkspaceDisplayName(target.workspaceDisplayName);
+    if (pendingDisplayName !== undefined) {
+      const init = await applyOrcaWorkspaceMetadata(this.store, this.runner, mailboxId, activeRevision, {
+        command,
+        workspacePath: target.workspacePath,
+        worktreeId: target.worktreeId,
+        comment: resolvedComment,
+        displayName: pendingDisplayName,
+        cwd: target.workspacePath,
+        signal: options.signal,
+      });
+      if (init.superseded) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+      if (init.warning !== undefined) {
+        appendWarning(init.warning);
+        this.report(init.error ?? new Error(init.warning));
+      }
+      if (init.target) target = this.applyBotWorkspace(readOrcaWakeTarget(init.target), resolvedBot);
+      activeRevision = init.revision;
+      setActiveRevision(activeRevision);
+      metadataInitializedBeforePointer = true;
+    }
     // The pointer is the only external effect left; fence it so a crash or an unconfirmed send
     // stays parked instead of being replayed by the next tick or restart.
     const deliveredSequence = maxPreviewSequence(preview);
@@ -2412,7 +2472,7 @@ class OrcaWakeDelivery {
       });
     }
 
-    await updateWorkspaceMetadata();
+    if (!metadataInitializedBeforePointer) await updateWorkspaceComment();
 
     const completionDriverPatch: Partial<OrcaTerminalDriverConfig> = {
       ...(isChat
@@ -2421,7 +2481,7 @@ class OrcaWakeDelivery {
             ...(observedPaneKey && observedPaneKey !== target.paneKey ? { paneKey: observedPaneKey } : {}),
           }
         : {}),
-      ...(displayNameApplied ? { workspaceDisplayName: undefined } : {}),
+      ...(target.workspaceDisplayName !== undefined ? { workspaceDisplayName: undefined } : {}),
     };
     const completed = this.store.completeWakeDelivery(
       mailboxId,
