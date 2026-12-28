@@ -11,6 +11,7 @@ import {
   canUseNativeOrcaAgentLaunch,
   launchNativeOrcaAgentTerminal,
   matchesOrcaAgentIdentity,
+  normalizeOrcaWorkspaceDisplayName,
   normalizeOrcaWorktreeId,
   readOrcaTerminal,
   sameCanonicalOrcaWorkspacePath,
@@ -23,7 +24,7 @@ import {
   planOrcaWorkspaceTerminal,
   probeOrcaTerminalIdle,
   sendOrcaTerminalText,
-  setOrcaWorkspaceComment,
+  setOrcaWorkspaceMetadata,
   spawnOrcaWorkspaceTerminal,
   waitOrcaTerminalIdle,
   findOrcaWorktreeByName,
@@ -89,6 +90,7 @@ export interface OrcaTerminalDriverConfig {
   repoRoot?: string;
   autoCreateWorkspace?: boolean;
   workspaceComment?: string;
+  workspaceDisplayName?: string;
 }
 export interface OrcaRunDriverConfig extends OrcaTerminalDriverConfig {
   runId?: string;
@@ -128,6 +130,7 @@ export function readOrcaDriverConfig(target: Pick<WakeTargetState, 'driverConfig
     'terminalHandle',
     'repoRoot',
     'workspaceComment',
+    'workspaceDisplayName',
     'runId',
   ]) {
     if (config[field] !== undefined && typeof config[field] !== 'string')
@@ -1980,15 +1983,22 @@ class OrcaWakeDelivery {
       !worktreeSynced && Boolean(workspacePath) && target.driver === 'orca-terminal' &&
       !target.targetBot && !target.worktreeId?.startsWith('folder:') &&
       target.rotateAfterWaves !== undefined && !this.idleCheck;
-    const updateWorkspaceComment = async (): Promise<void> => {
+    let displayNameApplied = false;
+    const updateWorkspaceMetadata = async (): Promise<void> => {
+      const displayName = normalizeOrcaWorkspaceDisplayName(target.workspaceDisplayName);
       const comment =
         target.workspaceComment ??
         (!target.targetBot && mailboxId.startsWith('stream:') ? `Dealer: ${mailboxId} pending` : undefined);
-      if (comment === undefined) return;
+      if (comment === undefined && displayName === undefined) return;
       try {
-        await setOrcaWorkspaceComment(this.runner, command, target.workspacePath, comment, {
-          worktreeId: target.worktreeId,
-        });
+        await setOrcaWorkspaceMetadata(
+          this.runner,
+          command,
+          target.workspacePath,
+          { comment, displayName },
+          { worktreeId: target.worktreeId },
+        );
+        if (displayName !== undefined) displayNameApplied = true;
       } catch (error) {
         // The pointer is already delivered; retrying it would duplicate a wakeup.
         appendWarning(String(error));
@@ -2402,14 +2412,17 @@ class OrcaWakeDelivery {
       });
     }
 
-    await updateWorkspaceComment();
+    await updateWorkspaceMetadata();
 
-    const completionDriverPatch: Partial<OrcaTerminalDriverConfig> = isChat
-      ? {
-          ...(sentRequestId ? { lastSendRequestId: sentRequestId } : {}),
-          ...(observedPaneKey && observedPaneKey !== target.paneKey ? { paneKey: observedPaneKey } : {}),
-        }
-      : {};
+    const completionDriverPatch: Partial<OrcaTerminalDriverConfig> = {
+      ...(isChat
+        ? {
+            ...(sentRequestId ? { lastSendRequestId: sentRequestId } : {}),
+            ...(observedPaneKey && observedPaneKey !== target.paneKey ? { paneKey: observedPaneKey } : {}),
+          }
+        : {}),
+      ...(displayNameApplied ? { workspaceDisplayName: undefined } : {}),
+    };
     const completed = this.store.completeWakeDelivery(
       mailboxId,
       deliveredSequence,

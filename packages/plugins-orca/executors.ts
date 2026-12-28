@@ -21,7 +21,7 @@ import {
 import type { MailboxStore, MailboxEnqueueResult, MailboxTopicBinding, WakeTargetState, WakeupRedriveService } from '../mailbox/index.ts';
 import { normalizeOrcaSessionId, parseOrcaSurface } from './chat.ts';
 import type { OrcaSurface } from './chat.ts';
-import { setOrcaWorkspaceComment, orcaAgent, pickSeaCreatureName } from './workspace.ts';
+import { normalizeOrcaWorkspaceDisplayName, setOrcaWorkspaceMetadata, orcaAgent, pickSeaCreatureName } from './workspace.ts';
 import type { SupportedOrcaAgent } from './workspace.ts';
 import { buildOrcaWorktreeSelector, normalizeOrcaWorktreeId, orcaMutationRunner } from './inventories.ts';
 import {
@@ -323,6 +323,11 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
         ? normalizeOrcaWorktreeId(worktreeIdCandidate)
         : undefined;
       issuedNames.add(basename(path).trim().toLowerCase());
+      const workspaceComment =
+        typeof payload.workspaceComment === 'string' && payload.workspaceComment.trim()
+          ? payload.workspaceComment
+          : undefined;
+      const workspaceDisplayName = normalizeOrcaWorkspaceDisplayName(payload.workspaceDisplayName);
       if (interactive && store) {
         const explicitSettingsPath =
           typeof config.agySettingsPath === 'string' && config.agySettingsPath
@@ -360,10 +365,6 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
         const resumeCommand = effectiveSurface === 'chat'
           ? undefined
           : (binding?.resumeCommand ?? config.resumeCommand ?? options.resumeCommand);
-        const workspaceComment =
-          typeof payload.workspaceComment === 'string' && payload.workspaceComment.trim()
-            ? payload.workspaceComment
-            : undefined;
         const claim = wakeup?.claim(mailboxId);
         let enqueued: MailboxEnqueueResult | undefined;
         const receipt = { executor: 'orca-spawn', executionId: randomUUID(), mailboxId, worktreePath: path };
@@ -383,6 +384,7 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
                 ...(worktreeId ? { worktreeId } : {}),
                 dedicatedSpawn: true,
                 ...(workspaceComment ? { workspaceComment } : {}),
+                ...(workspaceDisplayName ? { workspaceDisplayName } : {}),
               },
             },
           });
@@ -391,14 +393,22 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
             return { ...enqueued, executor: receipt.executor, executionId: receipt.executionId,
               ...await flushOrcaMailboxes(wakeup, enqueued.mailboxIds) };
           }
-          const applyWorkspaceComment = async (): Promise<string | undefined> => {
-            if (!workspaceComment) return undefined;
+          const applyWorkspaceMetadata = async (): Promise<string | undefined> => {
+            if (!workspaceComment && !workspaceDisplayName) return undefined;
+            const expectedRevision = store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
             try {
-              await setOrcaWorkspaceComment(runner, command, path, workspaceComment, {
-                cwd: path,
-                worktreeId,
-                signal: context.signal,
-              });
+              await setOrcaWorkspaceMetadata(
+                runner,
+                command,
+                path,
+                { comment: workspaceComment, displayName: workspaceDisplayName },
+                { cwd: path, worktreeId, signal: context.signal },
+              );
+              if (workspaceDisplayName) {
+                store.updateWakeDriverConfigIfCurrent(mailboxId, expectedRevision, {
+                  workspaceDisplayName: undefined,
+                });
+              }
               return undefined;
             } catch (error) {
               return String(error);
@@ -418,15 +428,15 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
             if (!launched.committed) return { ...receipt, ...enqueued, woke: false, reason: 'Wake launch superseded by a newer binding' };
             terminal = launched.raw;
           } catch (launchError) {
-            // The durable target retains the comment for a later reconciled wake.
-            await applyWorkspaceComment();
+            // The durable target retains metadata for a later reconciled wake.
+            await applyWorkspaceMetadata();
             return {
               ...receipt, ...enqueued,
               woke: false,
               reason: String(launchError),
             };
           }
-          const warning = await applyWorkspaceComment();
+          const warning = await applyWorkspaceMetadata();
           const launchReceipt = {
             ...receipt, ...enqueued, terminal,
             ...(warning !== undefined ? { warning } : {}),
@@ -450,6 +460,20 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
         } finally {
           claim?.dispose();
           wakeup?.notifyMailbox(mailboxId);
+        }
+      }
+      let warning: string | undefined;
+      if (workspaceComment || workspaceDisplayName) {
+        try {
+          await setOrcaWorkspaceMetadata(
+            runner,
+            command,
+            path,
+            { comment: workspaceComment, displayName: workspaceDisplayName },
+            { cwd: path, worktreeId, signal: context.signal },
+          );
+        } catch (error) {
+          warning = String(error);
         }
       }
       const agent = options.command ?? 'codex';
@@ -476,6 +500,7 @@ function createOrcaSpawnPreparation(options: OrcaSpawnOptions) {
         executionId: randomUUID(),
         worktreePath: path,
         terminal,
+        ...(warning !== undefined ? { warning } : {}),
       };
     };
   };
