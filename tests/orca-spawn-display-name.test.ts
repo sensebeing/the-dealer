@@ -680,3 +680,112 @@ test('initial metadata failure followed by successful launch and delivery retire
     assert.equal(flagValue(laterSets[0].args, '--comment'), 'Keep comment');
   }
 });
+
+test('consumer-confirmed delivery followed by send error retires pending workspaceDisplayName on both initial spawn and redrive', async t => {
+  for (const mode of ['initial-spawn', 'redrive'] as const) {
+    const root = tempDir(t);
+    const spawnPath = join(root, `spawned-${mode}-consumer-confirm`);
+    mkdirSync(spawnPath, { recursive: true });
+    const store = new MailboxStore(join(root, 'mailbox.json'));
+    t.after(() => store.close());
+
+    const mailboxId = `task:fb-confirm-${mode}`;
+    const calls: CommandRequest[] = [];
+    let launchReady = mode === 'initial-spawn';
+    let failWorktreeSet = true;
+    let simulateConsumerConfirmOnSend = true;
+
+    const runner: CommandRunner = async request => {
+      calls.push(request);
+      const op = `${request.args[0]} ${request.args[1]}`;
+      if (op === 'worktree create') {
+        return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `wt-${mode}` } } }) };
+      }
+      if (op === 'worktree set') {
+        if (failWorktreeSet) throw new Error('metadata unavailable during initial wake');
+        return { stdout: JSON.stringify({ ok: true }) };
+      }
+      if (op === 'agent launch') {
+        if (!launchReady) {
+          return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code: 'runtime_error', message: 'not ready yet' } }) };
+        }
+        return { stdout: JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle: 'term-confirm' } } }) };
+      }
+      if (op === 'worktree ps') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { worktrees: [{ path: spawnPath, worktreeId: `wt-${mode}`, unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }] },
+          }),
+        };
+      }
+      if (op === 'terminal list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              terminals: launchReady
+                ? [{ handle: 'term-confirm', connected: true, writable: true, preview: '> ', agentIdentity: 'antigravity' }]
+                : [],
+            },
+          }),
+        };
+      }
+      if (op === 'terminal send' && simulateConsumerConfirmOnSend) {
+        simulateConsumerConfirmOnSend = false;
+        // Agent receives the pointer and checks/acks the mailbox before the send CLI command errors.
+        const leased = store.check({ mailboxId });
+        assert.ok(leased.deliveryId);
+        store.ack(leased.deliveryId, mailboxId);
+        throw new Error('terminal send dropped after agent received pointer');
+      }
+      return { stdout: JSON.stringify({ ok: true }) };
+    };
+
+    const executor = createOrcaSpawnExecutorPlugin({
+      commandRunner: runner,
+      store,
+      cwd: root,
+      noParent: true,
+      interactive: true,
+    });
+    const receipt = await executor.execute(
+      [makeEnvelope(`fb-confirm-${mode}`, { workspaceDisplayName: '[prod] 原初始名', workspaceComment: 'Followup comment' })],
+      { networkId: 'team', localNodeId: 'receiver' } as ExecutionContext,
+      {},
+    );
+
+    const redrive = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: [createOrcaTerminalWakeupDriver({ commandRunner: runner, enableReadinessSubscription: false })],
+    });
+    t.after(() => redrive.stop());
+
+    if (mode === 'initial-spawn') {
+      assert.equal(receipt.woke, true, 'consumer confirmation counts initial delivery as sent');
+    } else {
+      assert.equal(receipt.woke, false);
+      assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.workspaceDisplayName, '[prod] 原初始名');
+      launchReady = true;
+      await redrive.flushMailbox(mailboxId, { force: true });
+    }
+
+    assert.equal(
+      store.getWakeTarget(mailboxId)?.driverConfig?.workspaceDisplayName,
+      undefined,
+      `${mode}: consumer-confirmed delivery must retire workspaceDisplayName even when send throws`,
+    );
+
+    // Later wake (with metadata CLI healthy again) must NOT re-apply the original display name.
+    failWorktreeSet = false;
+    calls.length = 0;
+    store.enqueue([makeEnvelope(`fb-confirm-${mode}-2`)], { mailboxId });
+    const next = await redrive.flushMailbox(mailboxId, { force: true });
+    assert.equal(next.woke, true);
+    const laterSets = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
+    assert.equal(laterSets.length, 1);
+    assert.equal(laterSets[0].args.includes('--display-name'), false, `${mode}: subsequent wake must preserve later rename`);
+    assert.equal(flagValue(laterSets[0].args, '--comment'), 'Followup comment');
+  }
+});

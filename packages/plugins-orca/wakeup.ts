@@ -907,6 +907,19 @@ export async function launchFencedOrcaWorkspaceTerminal(
   }
 }
 
+function retirePendingOrcaDisplayName(
+  store: MailboxStore,
+  mailboxId: string,
+  current: WakeTargetState | undefined,
+  expectedDisplayName: string | undefined,
+): void {
+  if (!current || expectedDisplayName === undefined || current.driver !== 'orca-terminal') return;
+  if (readOrcaDriverConfig(current).workspaceDisplayName !== expectedDisplayName) return;
+  store.updateWakeDriverConfigIfCurrent(mailboxId, current.bindingRevision ?? 0, {
+    workspaceDisplayName: undefined,
+  });
+}
+
 /**
  * Single pre-pointer owner for worktree metadata (`--display-name` and/or `--comment`) and
  * CAS-clearing one-shot `workspaceDisplayName` before the first pointer reaches the agent.
@@ -961,10 +974,12 @@ export async function deliverSpawnedOrcaTerminalWakeup(
   let expectedRevision = 0;
   let terminalHandle: string | undefined;
   let orcaSessionId: string | undefined;
+  let pendingDisplayName: string | undefined;
   try {
     const state = store.getWakeTarget(mailboxId);
     expectedRevision = state?.bindingRevision ?? 0;
     const target = state ? readOrcaWakeTarget(state) : undefined;
+    pendingDisplayName = target?.workspaceDisplayName;
     const isChat = effectiveOrcaSurface(target) === 'chat';
     if (isChat) {
       orcaSessionId = normalizeOrcaSessionId(target?.orcaSessionId);
@@ -1049,10 +1064,12 @@ export async function deliverSpawnedOrcaTerminalWakeup(
       const sameTarget = orcaSessionId
         ? normalizeOrcaSessionId(currentCfg?.orcaSessionId) === orcaSessionId
         : currentCfg?.terminalHandle === terminalHandle;
+      const confirmed = current?.bindingRevision === expectedRevision || sameTarget;
+      if (confirmed) retirePendingOrcaDisplayName(store, mailboxId, current, pendingDisplayName);
       return {
         ...(terminalHandle ? { terminalHandle } : {}),
         ...(orcaSessionId ? { orcaSessionId } : {}),
-        sent: current?.bindingRevision === expectedRevision || sameTarget,
+        sent: confirmed,
       };
     }
     if (deliveryBegun) {
@@ -1447,6 +1464,8 @@ class OrcaWakeDelivery {
     const { mailboxId, preview } = context;
     let activeRevision = context.target.bindingRevision ?? 0;
     let deliveryBegun = false;
+    let deliveredPendingDisplayName: string | undefined;
+    let deliveredTarget: { terminalHandle?: string; orcaSessionId?: string } | undefined;
     try {
       let { target, excludedHandles, excludedChatSessionIds, dedicatedTab } = this.scopeWakeTarget(
         mailboxId, readOrcaWakeTarget(context.target), preview,
@@ -1507,7 +1526,11 @@ class OrcaWakeDelivery {
       }
       return await this.deliver(mailboxId, target, preview, {
         plan: idle.plan, dedicatedTab, excludedHandles, excludedChatSessionIds, signal: context.signal, resolvedBot,
-        onDeliveryBegun: () => { deliveryBegun = true; },
+        onDeliveryBegun: (pendingDisplayName, targetRef) => {
+          deliveryBegun = true;
+          deliveredPendingDisplayName = pendingDisplayName;
+          deliveredTarget = targetRef;
+        },
       }, revision => { activeRevision = revision; });
     } catch (error) {
       if (error instanceof SettledWakeLaunchError) throw error;
@@ -1522,6 +1545,13 @@ class OrcaWakeDelivery {
       const current = this.store.getWakeTarget(mailboxId);
       const fenced = current?.deliveryInDoubt === true;
       if (deliveryBegun && !fenced) {
+        const currentCfg = current?.driver === 'orca-terminal' ? readOrcaDriverConfig(current) : undefined;
+        const sameTarget = deliveredTarget?.orcaSessionId
+          ? normalizeOrcaSessionId(currentCfg?.orcaSessionId) === deliveredTarget.orcaSessionId
+          : Boolean(deliveredTarget?.terminalHandle && currentCfg?.terminalHandle === deliveredTarget.terminalHandle);
+        if (current?.bindingRevision === activeRevision || sameTarget) {
+          retirePendingOrcaDisplayName(this.store, mailboxId, current, deliveredPendingDisplayName);
+        }
         return { kind: 'noop', reason: current?.bindingRevision === activeRevision
           ? 'Wake delivery already confirmed by consumer' : 'Wake launch superseded by a newer binding' };
       }
@@ -1975,7 +2005,7 @@ class OrcaWakeDelivery {
       excludedChatSessionIds: ReadonlySet<string>;
       signal?: AbortSignal;
       resolvedBot?: ResolvedOrcaBot;
-      onDeliveryBegun: () => void;
+      onDeliveryBegun: (pendingDisplayName?: string, targetRef?: { terminalHandle?: string; orcaSessionId?: string }) => void;
     },
     setActiveRevision: (revision: number) => void,
   ): Promise<WakeupDriverOutcome> {
@@ -2406,7 +2436,9 @@ class OrcaWakeDelivery {
       setActiveRevision(activeRevision);
     }
     let metadataInitializedBeforePointer = false;
-    const pendingDisplayName = normalizeOrcaWorkspaceDisplayName(target.workspaceDisplayName);
+    const pendingDisplayName = target.completedWaves === 0 && !preview.deliveryId
+      ? normalizeOrcaWorkspaceDisplayName(target.workspaceDisplayName)
+      : undefined;
     if (pendingDisplayName !== undefined) {
       const init = await applyOrcaWorkspaceMetadata(this.store, this.runner, mailboxId, activeRevision, {
         command,
@@ -2433,7 +2465,7 @@ class OrcaWakeDelivery {
     const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle, orcaSessionId);
     const fenced = this.store.beginWakeDelivery(mailboxId, activeRevision, { deliveredSequence, pinnedSession });
     if (!fenced) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
-    options.onDeliveryBegun();
+    options.onDeliveryBegun(target.workspaceDisplayName, { terminalHandle, orcaSessionId });
     let sentRequestId: string | undefined;
     if (target.driver === 'orca-run') {
       const output = await orcaMutationRunner(this.runner)({
