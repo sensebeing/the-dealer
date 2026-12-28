@@ -83,6 +83,12 @@ sub-chats via `orca bot chats close`, and reopens closed pinned `chat:<id>`
 threads via `orca bot chats open` when delayed replies arrive.
 `payload.executor` can select any enabled executor, so
 expose only executors permitted for admitted peers.
+`orca-spawn` also accepts optional `payload.workspaceDisplayName` (normalized to
+a single line of at most 80 characters) to lock the spawned worktree's Orca
+sidebar `--display-name` once (combined with `payload.workspaceComment` in a
+single `orca worktree set` call before the first wakeup pointer) and then clears
+it from durable wake state so subsequent wakeups never overwrite later manual or
+agent renames.
 
 ## Dependency-free YAML subset
 

@@ -1798,30 +1798,43 @@ export async function closeOrcaWorkspaceTerminal(
   throw closeError;
 }
 
-/** Set the visible worktree card comment; `current` is used when no workspace path is known. */
-export async function setOrcaWorkspaceComment(
+const MAX_ORCA_WORKSPACE_DISPLAY_NAME_LENGTH = 80;
+
+/** Normalize an optional Orca worktree sidebar display name to one line (<= 80 chars). */
+export function normalizeOrcaWorkspaceDisplayName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = singleLine(value).slice(0, MAX_ORCA_WORKSPACE_DISPLAY_NAME_LENGTH).trim();
+  return cleaned || undefined;
+}
+
+/** Set visible worktree card metadata (`--display-name` and/or `--comment`); `current` is used when no workspace path is known. */
+export async function setOrcaWorkspaceMetadata(
   runner: CommandRunner,
   command: string,
   workspacePath: string | undefined,
-  comment: string,
+  metadata: { comment?: string; displayName?: string },
   options: { cwd?: string; signal?: AbortSignal; worktreeId?: string } = {},
 ): Promise<void> {
+  const cleanDisplayName = normalizeOrcaWorkspaceDisplayName(metadata.displayName);
+  const cleanComment = typeof metadata.comment === 'string' ? singleLine(metadata.comment) || undefined : undefined;
+  if (!cleanDisplayName && !cleanComment) return;
   const selector = workspacePath || normalizeOrcaWorktreeId(options.worktreeId)
     ? buildOrcaWorktreeSelector(workspacePath ?? '', options.worktreeId)
     : 'current';
+  const args = [
+    'worktree',
+    'set',
+    '--worktree',
+    selector,
+    ...(cleanDisplayName ? ['--display-name', cleanDisplayName] : []),
+    ...(cleanComment ? ['--comment', cleanComment] : []),
+    '--json',
+  ];
   let output;
   try {
     output = await checkedCommand(orcaMutationRunner(runner, workspacePath, options.worktreeId), {
       command,
-      args: [
-        'worktree',
-        'set',
-        '--worktree',
-        selector,
-        '--comment',
-        singleLine(comment),
-        '--json',
-      ],
+      args,
       cwd: options.cwd ?? workspacePath,
       signal: options.signal,
     });
@@ -1831,8 +1844,19 @@ export async function setOrcaWorkspaceComment(
   const ambiguous = parseOrcaSelectorAmbiguousError(output.stdout, selector);
   if (ambiguous) throw ambiguous;
   if (JSON.parse(output.stdout).ok === false) {
-    throw new Error('Orca workspace comment update failed');
+    throw new Error('Orca workspace metadata update failed');
   }
+}
+
+/** Set the visible worktree card comment; `current` is used when no workspace path is known. */
+export async function setOrcaWorkspaceComment(
+  runner: CommandRunner,
+  command: string,
+  workspacePath: string | undefined,
+  comment: string,
+  options: { cwd?: string; signal?: AbortSignal; worktreeId?: string } = {},
+): Promise<void> {
+  return setOrcaWorkspaceMetadata(runner, command, workspacePath, { comment }, options);
 }
 
 export async function listOrcaWorkspaces(
