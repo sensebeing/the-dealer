@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CommandRequest, CommandRunner, MessageEnvelope } from '../packages/index.ts';
 import {
+  DealerNodeRuntime,
   MailboxStore,
   OrcaBotNotFoundError,
   WakeupRedriveService,
@@ -76,6 +77,15 @@ interface FakeBotChat {
 function createFakeOrcaBotHarness(initial: {
   bots: FakeBot[];
   chats: FakeBotChat[];
+  childWorktrees?: Record<string, Array<{
+    worktreeId: string;
+    path: string;
+    unverifiableTerminalCount?: number;
+    liveTerminalCount?: number;
+    agents?: Array<Record<string, unknown>>;
+    terminals?: Array<Record<string, unknown>>;
+  }>>;
+  onOpen?: (bot: string, chatId: string, chat: FakeBotChat) => void;
   onClose?: (bot: string, chatId: string) => { status: 'closed' | 'already-closed' | 'refused'; reason?: string } | undefined;
   onRename?: (sessionId: string, name: string) => { stdout: string; exitCode?: number } | undefined;
   worktreePsTruncated?: boolean;
@@ -84,6 +94,14 @@ function createFakeOrcaBotHarness(initial: {
   const state = {
     bots: initial.bots.map(b => ({ ...b })),
     chats: initial.chats.map(c => ({ ...c })),
+    childWorktrees: initial.childWorktrees ? structuredClone(initial.childWorktrees) : {} as Record<string, Array<{
+      worktreeId: string;
+      path: string;
+      unverifiableTerminalCount?: number;
+      liveTerminalCount?: number;
+      agents?: Array<Record<string, unknown>>;
+      terminals?: Array<Record<string, unknown>>;
+    }>>,
     calls: [] as CommandRequest[],
     sentMessages: [] as Array<{ sessionId: string; text: string }>,
     renamedChats: [] as Array<{ sessionId: string; name: string }>,
@@ -171,8 +189,12 @@ function createFakeOrcaBotHarness(initial: {
       if (!chat) {
         return { stdout: JSON.stringify({ ok: false, error: { code: 'not_found', message: `Chat ${chatId} not found` } }), exitCode: 1 };
       }
-      chat.closed = false;
-      chat.mounted = true;
+      if (initial.onOpen) {
+        initial.onOpen(botName, chatId, chat);
+      } else {
+        chat.closed = false;
+        chat.mounted = true;
+      }
       return {
         stdout: JSON.stringify({
           ok: true,
@@ -215,34 +237,62 @@ function createFakeOrcaBotHarness(initial: {
     }
 
     if (args[0] === 'worktree' && args[1] === 'ps') {
+      const worktrees: Array<Record<string, unknown>> = [];
+      for (const b of state.bots) {
+        const children = state.childWorktrees[b.name] ?? [];
+        worktrees.push({
+          worktreeId: b.worktreeId,
+          path: b.path,
+          displayName: b.path.split('/').at(-1),
+          bot: b.name,
+          botHome: true,
+          childWorktreeIds: children.map(c => c.worktreeId),
+          liveTerminalCount: 0,
+          unverifiableTerminalCount: 0,
+          terminalVerdict: 'none',
+          agents: state.extraAgents[b.name] ?? state.chats
+            .filter(c => c.bot === b.name && c.mounted)
+            .map(c => ({
+              paneKey: c.paneKey ?? `structured-agent-session-${c.id}:leaf`,
+              address: `orca_session_id:${c.id}`,
+              orcaSessionId: c.id,
+              state: c.state,
+              agentType: c.agent,
+              updatedAt: c.updatedAt ?? 1000,
+            })),
+        });
+        for (const child of children) {
+          worktrees.push({
+            worktreeId: child.worktreeId,
+            path: child.path,
+            displayName: child.path.split('/').at(-1),
+            childWorktreeIds: [],
+            liveTerminalCount: child.liveTerminalCount ?? (child.terminals?.length ?? 0),
+            unverifiableTerminalCount: child.unverifiableTerminalCount ?? 0,
+            terminalVerdict: (child.terminals?.length ?? 0) > 0 ? 'live' : 'none',
+            agents: child.agents ?? [],
+          });
+        }
+      }
       return {
         stdout: JSON.stringify({
           ok: true,
           result: {
             truncated: state.worktreePsTruncated,
-            worktrees: state.bots.map(b => ({
-              worktreeId: b.worktreeId,
-              path: b.path,
-              displayName: b.path.split('/').at(-1),
-              bot: b.name,
-              botHome: true,
-              childWorktreeIds: [],
-              liveTerminalCount: 0,
-              unverifiableTerminalCount: 0,
-              terminalVerdict: 'none',
-              agents: state.extraAgents[b.name] ?? state.chats
-                .filter(c => c.bot === b.name && c.mounted)
-                .map(c => ({
-                  paneKey: c.paneKey ?? `structured-agent-session-${c.id}:leaf`,
-                  address: `orca_session_id:${c.id}`,
-                  orcaSessionId: c.id,
-                  state: c.state,
-                  agentType: c.agent,
-                  updatedAt: c.updatedAt ?? 1000,
-                })),
-            })),
+            worktrees,
           },
         }),
+        exitCode: 0,
+      };
+    }
+
+    if (args[0] === 'terminal' && args[1] === 'list') {
+      const wtSelector = args[args.indexOf('--worktree') + 1];
+      const canonical = wtSelector.startsWith('id:') ? wtSelector.slice(3) : wtSelector.startsWith('path:') ? wtSelector.slice(5) : wtSelector;
+      const allChildren = Object.values(state.childWorktrees).flat();
+      const child = allChildren.find(c => c.worktreeId === canonical || c.path === canonical);
+      return {
+        stdout: JSON.stringify({ ok: true, result: { truncated: false, terminals: child?.terminals ?? [] } }),
         exitCode: 0,
       };
     }
@@ -745,4 +795,232 @@ test('Matrix 5: paused bot defers and recovers, missing bot disarms, malformed/t
   await assert.rejects(() => openOrcaBotChat(badRunner, 'orca', 'paused-bot', 'c1'), /mismatched chat ID/);
   const okRenameRunner: CommandRunner = async () => ({ stdout: JSON.stringify({ ok: true, result: { name: 'Title', applied: true } }), exitCode: 0 });
   assert.deepEqual(await renameOrcaChat(okRenameRunner, 'orca', 'c1', 'Title\nLine2'), { name: 'Title', applied: true });
+});
+
+test('Regression: unmounted and reopened Bot chats enforce descendant quiescence and fail closed on empty places', async t => {
+  const dir = makeDir(t);
+  const store = new MailboxStore(join(dir, 'mailbox.sqlite'));
+  t.after(() => store.close());
+
+  let keepEmptyPlacesOnOpen = false;
+  let spawnBusyChildOnOpen = false;
+
+  const harness = createFakeOrcaBotHarness({
+    bots: [
+      { id: 'bot-q', name: 'quiesce-bot', agent: 'antigravity', worktreeId: 'folder:q1', path: '/bots/quiesce-bot' },
+    ],
+    chats: [
+      { id: 'home-q', bot: 'quiesce-bot', title: 'Home', agent: 'antigravity', state: 'done', home: true, homeOf: 'owner', mounted: false },
+      { id: 'sub-closed', bot: 'quiesce-bot', title: 'Sub', agent: 'antigravity', state: 'done', home: false, closed: true, mounted: false },
+    ],
+    childWorktrees: {
+      'quiesce-bot': [
+        {
+          worktreeId: 'repo::/bots/quiesce-bot-child',
+          path: '/bots/quiesce-bot-child',
+          unverifiableTerminalCount: 0,
+          agents: [{ address: 'orca_session_id:child-agent', state: 'working', agentType: 'antigravity' }],
+          terminals: [{ handle: 'term-child', connected: true, writable: true }],
+        },
+      ],
+    },
+    onOpen: (_bot, _chatId, chat) => {
+      chat.closed = false;
+      chat.mounted = !keepEmptyPlacesOnOpen;
+      if (spawnBusyChildOnOpen) {
+        harness.state.childWorktrees['quiesce-bot'] = [{
+          worktreeId: 'repo::/bots/quiesce-bot-child-late',
+          path: '/bots/quiesce-bot-child-late',
+          unverifiableTerminalCount: 0,
+          agents: [{ address: 'orca_session_id:late-child', state: 'working', agentType: 'antigravity' }],
+          terminals: [{ handle: 'term-late', connected: true, writable: true }],
+        }];
+      }
+    },
+  });
+
+  let clock = Date.now() + 5_000;
+  const wakeup = new WakeupRedriveService({
+    store,
+    now: () => clock,
+    drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+  });
+  const exec = createOrcaExecutorPlugin({
+    store,
+    wakeup,
+    commandRunner: harness.runner,
+    resolveTopicBinding: () => ({ executor: 'orca', mode: 'fixed', targetBot: 'quiesce-bot', mailboxId: 'stream:home' }),
+  });
+
+  syncOrcaTopicWakeTarget({
+    binding: { executor: 'orca', mode: 'fixed', targetBot: 'quiesce-bot', mailboxId: 'stream:home' },
+    mailboxId: 'stream:home',
+    store,
+  });
+
+  // 1a. Busy child worktree blocks unmounted Home Chat probe & delivery without calling `bot chats open`
+  const busyProbe = await wakeup.probeSlot('stream:home');
+  assert.equal(busyProbe.busy, true);
+  assert.equal(busyProbe.ready, false);
+  assert.equal(harness.state.openedChats.length, 0);
+
+  const busyRes = await exec.execute([makeMessage('m-desc-1')], context, {});
+  assert.equal(busyRes.woke, false);
+  assert.equal(harness.state.openedChats.length, 0);
+  assert.equal(harness.state.sentMessages.length, 0);
+
+  // 1b. Unverifiable child worktree also blocks unmounted Home Chat
+  harness.state.childWorktrees['quiesce-bot'] = [{
+    worktreeId: 'repo::/bots/quiesce-bot-unverifiable',
+    path: '/bots/quiesce-bot-unverifiable',
+    unverifiableTerminalCount: 1,
+    agents: [],
+    terminals: [],
+  }];
+  clock += 60_000;
+  const unverifiableFlush = await wakeup.flushMailbox('stream:home');
+  assert.equal(unverifiableFlush.woke, false);
+  assert.match(unverifiableFlush.reason ?? '', /unverifiable/i);
+  assert.equal(harness.state.openedChats.length, 0);
+
+  // 1c. Child worktree becomes busy right after `bot chats open`: pre-send checkOrcaChatWorkspaceIdle catches it!
+  harness.state.childWorktrees['quiesce-bot'] = [];
+  spawnBusyChildOnOpen = true;
+  clock += 60_000;
+  const lateBusyFlush = await wakeup.flushMailbox('stream:home');
+  assert.equal(lateBusyFlush.woke, false);
+  assert.equal(harness.state.openedChats.length, 1);
+  assert.equal(harness.state.sentMessages.length, 0);
+  spawnBusyChildOnOpen = false;
+  harness.state.childWorktrees['quiesce-bot'] = [];
+  harness.state.chats[0].mounted = false;
+
+  // 2a. Reopened Home Chat returning `places: []` must defer (never treat empty places as done)
+  keepEmptyPlacesOnOpen = true;
+  clock += 60_000;
+  const emptyHomeFlush = await wakeup.flushMailbox('stream:home');
+  assert.equal(emptyHomeFlush.woke, false);
+  assert.match(emptyHomeFlush.reason ?? '', /not open/);
+  assert.equal(store.getWakeTarget('stream:home')!.pendingWake, true);
+  assert.equal(harness.state.sentMessages.length, 0);
+
+  // Once Home Chat mounts with state=done, delivery succeeds
+  keepEmptyPlacesOnOpen = false;
+  clock += 60_000;
+  const okHomeFlush = await wakeup.flushMailbox('stream:home');
+  assert.equal(okHomeFlush.woke, true);
+  assert.equal(harness.state.sentMessages.length, 1);
+  assert.equal(harness.state.sentMessages[0].sessionId, 'home-q');
+
+  // 2b. Reopened pinned `chat:sub-closed` returning `places: []` also fails closed and defers until mounted done
+  store.enqueue([makeMessage('m-pinned-reopen')], {
+    mailboxId: 'chat:sub-closed',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      driverConfig: { surface: 'chat', targetBot: 'quiesce-bot', orcaSessionId: 'sub-closed' },
+    },
+  });
+  keepEmptyPlacesOnOpen = true;
+  clock += 60_000;
+  const emptyPinnedFlush = await wakeup.flushMailbox('chat:sub-closed');
+  assert.equal(emptyPinnedFlush.woke, false);
+  assert.match(emptyPinnedFlush.reason ?? '', /not open/);
+  assert.equal(store.getWakeTarget('chat:sub-closed')!.pendingWake, true);
+  assert.equal(harness.state.sentMessages.length, 1);
+
+  keepEmptyPlacesOnOpen = false;
+  clock += 60_000;
+  const okPinnedFlush = await wakeup.flushMailbox('chat:sub-closed');
+  assert.equal(okPinnedFlush.woke, true);
+  assert.equal(harness.state.sentMessages.length, 2);
+  assert.equal(harness.state.sentMessages[1].sessionId, 'sub-closed');
+});
+
+test('Regression: executorConfig.targetBot refresh updates base and inherited slots before pending redrive resumes', async t => {
+  const root = makeDir(t);
+  const stateDir = join(root, 'state');
+
+  const harness = createFakeOrcaBotHarness({
+    bots: [
+      { id: 'bot-a', name: 'bot-a', agent: 'antigravity', paused: true, worktreeId: 'folder:a', path: '/bots/bot-a' },
+      { id: 'bot-b', name: 'bot-b', agent: 'antigravity', paused: false, worktreeId: 'folder:b', path: '/bots/bot-b' },
+    ],
+    chats: [
+      { id: 'home-a', bot: 'bot-a', title: 'Home A', agent: 'antigravity', state: 'done', home: true, homeOf: 'owner', mounted: true },
+      { id: 'home-b', bot: 'bot-b', title: 'Home B', agent: 'antigravity', state: 'done', home: true, homeOf: 'owner', mounted: true },
+    ],
+  });
+
+  // Start runtime with targetBot configured via executorConfig.orca = { targetBot: 'bot-a' } (paused so mail stays pending)
+  const runtime1 = new DealerNodeRuntime({
+    stateDir,
+    profile: 'orca-dev',
+    commandRunner: harness.runner,
+    transport: { discoveryDir: join(root, 'discovery') },
+    patch: {
+      executorConfig: { orca: { targetBot: 'bot-a' } },
+      topicBindings: {
+        '*': { executor: 'orca', mode: 'wave', mailboxId: 'stream:inbox', maxConcurrency: 2 },
+      },
+    },
+  });
+  await runtime1.start();
+  // Seed pending work on both base slot (stream:inbox) and inherited slot (stream:inbox:2) bound to bot-a
+  runtime1.mailbox.enqueue([makeMessage('m-ec-1')], {
+    mailboxId: 'stream:inbox',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      rotateAfterWaves: 1,
+      driverConfig: { surface: 'chat', targetBot: 'bot-a', worktreeId: 'folder:a', workspacePath: '/bots/bot-a', orcaSessionId: 'stale-a1' },
+    },
+  });
+  runtime1.mailbox.enqueue([makeMessage('m-ec-2')], {
+    mailboxId: 'stream:inbox:2',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      rotateAfterWaves: 1,
+      driverConfig: { surface: 'chat', targetBot: 'bot-a', worktreeId: 'folder:a', workspacePath: '/bots/bot-a', orcaSessionId: 'stale-a2' },
+    },
+  });
+  const baseRevBefore = runtime1.mailbox.getWakeTarget('stream:inbox')!.bindingRevision ?? 0;
+  const slot2RevBefore = runtime1.mailbox.getWakeTarget('stream:inbox:2')!.bindingRevision ?? 0;
+  await runtime1.stop();
+
+  // Restart with executorConfig.orca.targetBot switched from bot-a to bot-b
+  const runtime2 = new DealerNodeRuntime({
+    stateDir,
+    profile: 'orca-dev',
+    commandRunner: harness.runner,
+    transport: { discoveryDir: join(root, 'discovery') },
+    patch: {
+      executorConfig: { orca: { targetBot: 'bot-b' } },
+      topicBindings: {
+        '*': { executor: 'orca', mode: 'wave', mailboxId: 'stream:inbox', maxConcurrency: 2 },
+      },
+    },
+  });
+  await runtime2.start();
+  t.after(() => runtime2.stop());
+
+  // Both base and inherited slot targets must be updated to bot-b with bumped revision and cleared stale bot-a fields
+  const refreshedBase = runtime2.mailbox.getWakeTarget('stream:inbox')!;
+  const refreshedSlot2 = runtime2.mailbox.getWakeTarget('stream:inbox:2')!;
+  assert.equal(refreshedBase.driverConfig?.targetBot, 'bot-b');
+  assert.equal(refreshedSlot2.driverConfig?.targetBot, 'bot-b');
+  assert.ok((refreshedBase.bindingRevision ?? 0) > baseRevBefore);
+  assert.ok((refreshedSlot2.bindingRevision ?? 0) > slot2RevBefore);
+  assert.notEqual(refreshedBase.driverConfig?.orcaSessionId, 'stale-a1');
+  assert.notEqual(refreshedSlot2.driverConfig?.orcaSessionId, 'stale-a2');
+
+  // Pending redrive delivers onto bot-b, never stale bot-a
+  await runtime2.wakeups.flushMailbox('stream:inbox', { force: true });
+  await runtime2.wakeups.flushMailbox('stream:inbox:2', { force: true });
+  assert.equal(harness.state.sentMessages.length, 2);
+  for (const sent of harness.state.sentMessages) {
+    const chat = harness.state.chats.find(c => c.id === sent.sessionId);
+    assert.equal(chat?.bot, 'bot-b');
+  }
 });

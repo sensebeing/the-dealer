@@ -9,12 +9,10 @@ import {
   assertOrcaWorktreeBindingMatches,
   buildOrcaWorktreeSelector,
   canUseNativeOrcaAgentLaunch,
-  classifyOrcaAgentActivity,
   launchNativeOrcaAgentTerminal,
   matchesOrcaAgentIdentity,
   normalizeOrcaWorktreeId,
   readOrcaTerminal,
-  readOrcaWorkspaceSnapshot,
   sameCanonicalOrcaWorkspacePath,
   sameOrcaWorktreeId,
   checkOrcaWorkspaceIdle,
@@ -33,7 +31,6 @@ import {
 } from './workspace.ts';
 import {
   checkOrcaChatWorkspaceIdle,
-  extractOrcaSessionIdFromPaneKey,
   launchNativeOrcaAgentChat,
   listOrcaWorkspaceChats,
   normalizeOrcaSessionId,
@@ -1129,22 +1126,15 @@ class OrcaWakeDelivery {
   }
 
   private async checkUnmountedBotChatIdle(
-    bot: ResolvedOrcaBot, command: string, chatId: string,
-    options: { fixedHome: boolean; excludedChatSessionIds: ReadonlySet<string>; advisory: boolean; signal?: AbortSignal },
+    target: OrcaWakeTarget, bot: ResolvedOrcaBot, command: string, chatId: string,
+    excludedHandles: ReadonlySet<string>, excludedChatSessionIds: ReadonlySet<string>, advisory: boolean,
   ): Promise<OrcaIdleResult> {
-    if (options.excludedChatSessionIds.has(chatId)) return { idle: false, reason: `Chat session ${chatId} is claimed by another mailbox` };
-    const snapshot = await readOrcaWorkspaceSnapshot(this.runner, command, bot.workspacePath, options.signal, {
-      worktreeId: bot.worktreeId, advisory: options.advisory, throwOnProbeError: options.advisory,
+    if (excludedChatSessionIds.has(chatId)) return { idle: false, reason: `Chat session ${chatId} is claimed by another mailbox` };
+    return checkOrcaChatWorkspaceIdle(this.runner, command, bot.workspacePath, undefined, {
+      worktreeId: bot.worktreeId, targetSessionId: null, retiringSessionId: chatId,
+      retiringPaneKey: chatId === normalizeOrcaSessionId(target.orcaSessionId) ? target.paneKey : undefined,
+      agent: target.agent, excludedSessionIds: excludedChatSessionIds, excludedHandles, advisory, throwOnProbeError: advisory,
     });
-    if (!snapshot.ok) return snapshot.idle;
-    if (!Array.isArray(snapshot.root.agents)) return { idle: false, reason: 'Incomplete Orca agent inventory' };
-    const relevant = options.fixedHome
-      ? snapshot.root.agents
-      : snapshot.root.agents.filter(row =>
-          (typeof row.address === 'string' && normalizeOrcaSessionId(row.address) === chatId) ||
-          (typeof row.paneKey === 'string' && extractOrcaSessionIdFromPaneKey(row.paneKey) === chatId));
-    const busy = relevant.map(classifyOrcaAgentActivity).find(activity => activity.busy);
-    return busy && busy.busy ? { idle: false, reason: busy.reason } : { idle: true };
   }
 
   async probe(context: WakeupProbeContext): Promise<SlotProbeResult> {
@@ -1609,7 +1599,7 @@ class OrcaWakeDelivery {
             return { idle: false, reason, plan: { kind: 'defer', reason } };
           }
         }
-        const unmounted = await this.checkUnmountedBotChatIdle(resolvedBot, command, botChatId, { fixedHome: fixedBot, excludedChatSessionIds, advisory });
+        const unmounted = await this.checkUnmountedBotChatIdle(target, resolvedBot, command, botChatId, excludedHandles, excludedChatSessionIds, advisory);
         return { ...unmounted, plan: { kind: 'reuse', ...(unmounted.idle ? { needsOpen: true } : {}) } };
       }
     }
@@ -1644,9 +1634,7 @@ class OrcaWakeDelivery {
     if (resolvedBot && isChat && plan.kind === 'reuse' && plan.needsOpen) {
       const boundChatId = normalizeOrcaSessionId(target.orcaSessionId);
       if (boundChatId) {
-        return withPlan(await this.checkUnmountedBotChatIdle(resolvedBot, command, boundChatId, {
-          fixedHome: false, excludedChatSessionIds, advisory,
-        }));
+        return withPlan(await this.checkUnmountedBotChatIdle(target, resolvedBot, command, boundChatId, excludedHandles, excludedChatSessionIds, advisory));
       }
     }
     if (target.driver === 'orca-run') {
@@ -2140,10 +2128,11 @@ class OrcaWakeDelivery {
       }
     } else if (isChat && resolvedBot && options.plan.needsOpen && orcaSessionId) {
       await openOrcaBotChat(this.runner, command, resolvedBot.name, orcaSessionId, { cwd: resolvedBot.workspacePath, worktreeId: resolvedBot.worktreeId, signal: options.signal });
-      const ready = await probeOrcaChatIdle(this.runner, command, orcaSessionId, resolvedBot.workspacePath, options.signal, { allowEmptyFreshLaunch: true });
+      const ready = await probeOrcaChatIdle(this.runner, command, orcaSessionId, resolvedBot.workspacePath, options.signal);
       if (!ready.idle) return this.defer(mailboxId, target, ready.reason ?? 'Bot chat opened; waiting for chat readiness before wakeup');
       if (ready.paneKey && ready.paneKey !== observedPaneKey) { observedPaneKey = ready.paneKey; rebound = true; }
-      checkedTerminal = true;
+      // Leave checkedTerminal=false so the shared pre-send checkOrcaChatWorkspaceIdle verifies
+      // live chat state, root agents, and descendant worktree quiescence before sending.
     } else if (isChat && resolvedBot && (fixedBot || pinnedChat)) {
       // Authoritative Bot Home Chat or pinned Bot chat is already selected; pre-send idle check runs below.
     } else if (isChat && ((!orcaSessionId && !target.paneKey) || !this.idleCheck) && target.workspacePath) {

@@ -1,4 +1,5 @@
 import { resolveConfiguredOrcaWakeTargetPatch } from './wakeup.ts';
+import { resolveEffectiveOrcaTargetBot } from './bindings.ts';
 import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -708,10 +709,7 @@ async function prepareOrcaWaveBatch(
     const payload = envelope.payload ?? {};
     const bindingTargetBot = optionalString(binding?.targetBot?.trim());
     // Security boundary: targetBot is strictly receiver-local config; never read payload.targetBot.
-    const targetBot =
-      bindingTargetBot ??
-      optionalString(config.targetBot?.trim()) ??
-      optionalString(options.targetBot?.trim());
+    const targetBot = resolveEffectiveOrcaTargetBot(binding, config as Record<string, unknown>, options.targetBot);
     const receiverCwd = binding?.workspacePath ?? (bindingTargetBot ? undefined : (config.cwd ?? options.cwd));
     const receiverRunId = binding?.runId ?? (bindingTargetBot ? undefined : (config.runId ?? options.runId));
     const receiverTerminalHandle =
