@@ -176,27 +176,39 @@ export function buildAgentBindingPreset(options: {
     assertValidCodexOptions({ agentProfile: options.agentProfile });
   }
   const managed = entry.managedWorkspace;
-  const surface = parseOrcaSurface(options.surface);
-  if (surface !== undefined && (!managed || mode === 'inbox-only')) {
+  const targetBot = options.targetBot?.trim() || undefined;
+  const orcaBotTarget = managed && Boolean(targetBot);
+  if (orcaBotTarget && mode !== 'fixed' && mode !== 'wave' && mode !== 'inbox-only') {
+    throw new Error('Orca --target-bot requires fixed or wave mode');
+  }
+  const rawSurface = parseOrcaSurface(options.surface);
+  if (rawSurface !== undefined && (!managed || mode === 'inbox-only')) {
     throw new Error('Orca --surface is only supported for --host orca in fixed, wave, or spawn mode');
   }
+  if (orcaBotTarget && mode !== 'inbox-only' && rawSurface === 'terminal') {
+    throw new Error('Orca --target-bot requires chat surface');
+  }
+  const surface = orcaBotTarget && mode !== 'inbox-only' ? 'chat' : rawSurface;
   const topic = options.topic ?? DEFAULT_TOPIC_BINDING_KEY;
   const defaultStreamName = topic === DEFAULT_TOPIC_BINDING_KEY ? 'inbox' : topic;
   const executor = mode === 'inbox-only' ? 'inbox' : resolveHostExecutor(host);
   const autoCreateWorkspace = resolveOrcaManagedAutoCreateWorkspace({
     explicitAutoCreate: undefined,
-    managesWorkspace: Boolean(managed && (mode === 'fixed' || mode === 'wave')),
+    managesWorkspace: Boolean(managed && !orcaBotTarget && (mode === 'fixed' || mode === 'wave')),
     hasRepoRoot: true,
+    targetBot: orcaBotTarget ? targetBot : undefined,
   });
   const binding: TopicBindingConfig = {
     executor, mode,
-    agent: entry.acceptsBindingAgent ? options.agent ?? entry.defaultBindingAgent : entry.defaultBindingAgent,
+    ...(orcaBotTarget && mode !== 'inbox-only'
+      ? (options.agent ? { agent: options.agent } : {})
+      : { agent: entry.acceptsBindingAgent ? options.agent ?? entry.defaultBindingAgent : entry.defaultBindingAgent }),
     ...(surface !== undefined ? { surface } : {}),
     ...(mode !== 'spawn' ? { mailboxId: `stream:${defaultStreamName}` } : {}),
     ...(options.projectId ? { projectId: options.projectId } : {}),
     ...(options.workspacePath ? { workspacePath: resolve(options.workspacePath) } : {}),
     ...(options.agentProfile ? { agentProfile: options.agentProfile } : {}),
-    ...(options.targetBot ? { targetBot: options.targetBot } : {}),
+    ...(targetBot ? { targetBot } : {}),
     ...(options.sessionId ? { sessionId: options.sessionId } : {}),
     ...(options.notifyLark !== undefined ? { notifyLark: options.notifyLark } : {}),
     ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
@@ -205,9 +217,10 @@ export function buildAgentBindingPreset(options: {
           ...(autoCreateWorkspace !== undefined ? { autoCreateWorkspace } : {}),
           ...(() => {
             const rotateAfterWaves = resolveOrcaWaveRotateAfterWaves({
-              mode: options.mode === 'fixed' ? 'fixed' : 'wave',
+              mode: orcaBotTarget ? (mode === 'fixed' ? 'fixed' : 'wave') : (options.mode === 'fixed' ? 'fixed' : 'wave'),
               bindingRotateAfterWaves: options.rotateAfterWaves,
               managesWorkspace: true,
+              targetBot: orcaBotTarget ? targetBot : undefined,
             });
             return rotateAfterWaves === undefined ? {} : { rotateAfterWaves };
           })(),

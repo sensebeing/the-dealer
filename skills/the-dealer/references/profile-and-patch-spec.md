@@ -71,6 +71,16 @@ accept optional `surface: "chat"` (default `"terminal"`) to run in Orca's
 native Structured Chat UI; `surface: "chat"` cannot be combined with
 `terminalHandle`, `runId`, `interactiveCommand`, `resumeCommand`, or
 non-interactive `orca-spawn`.
+`orca` and `orca-wave` bindings also accept receiver-local `targetBot: "<botName>"`
+(auto-inferring `surface: "chat"`, rejecting `surface: "terminal"`, `orca-spawn`,
+`workspacePath`, `worktreeId`, `projectId`, `autoCreateWorkspace: true`,
+`terminalHandle`, `runId`, `interactiveCommand`, `resumeCommand`, `sessionId`,
+and `fixed` + `rotateAfterWaves`/`maxConcurrency > 1`; inbound `payload.targetBot`
+is ignored). In `mode: "fixed"`, delivery dynamically tracks the bot's active
+owner Home Chat; in `mode: "wave"`, each wave launches a named sub-chat (never
+hijacking Home Chat), supports `maxConcurrency` (`1..16`), closes retired
+sub-chats via `orca bot chats close`, and reopens closed pinned `chat:<id>`
+threads via `orca bot chats open` when delayed replies arrive.
 `payload.executor` can select any enabled executor, so
 expose only executors permitted for admitted peers.
 
