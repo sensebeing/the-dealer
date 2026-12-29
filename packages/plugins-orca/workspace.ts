@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { defaultAgentLaunchCommand, trustAntigravityWorkspace } from '../plugins-agent-host/hosts.ts';
 import { beforeExternalEffect } from '../plugins-executor/index.ts';
 import { execFileSync } from 'node:child_process';
@@ -883,12 +883,6 @@ export async function readOrcaTerminal(
 
 export type SupportedOrcaAgent = 'antigravity' | 'claude' | 'codex';
 
-/**
- * Create an independent agent terminal tab in an Orca workspace. Session rotation and first-wave
- * delivery both use this so a retained conversation tab is never reset or written into.
- */
-
-
 /** Parse a simple host command, or validate standalone placeholders in an explicit template. */
 function continuationCommandTokens(command: string): string[] {
   const tokens: string[] = [];
@@ -1263,44 +1257,48 @@ export async function sendOrcaTerminalText(
 ): Promise<void> {
   const args = ['terminal', 'send', '--terminal', terminalHandle, '--text', singleLine(text), '--enter', '--json'];
   const mutationRunner = orcaMutationRunner(runner, options.cwd);
-  const parseRefusal = (parsed: unknown): OrcaTerminalSendRefusedError | undefined => {
-    if (!isRecord(parsed)) return undefined;
-    const send = isRecord(parsed.result) ? parsed.result.send : undefined;
+  const classifyFailure = (parsed: unknown, fallbackError: unknown, textDetail: string): boolean => {
+    const send = isRecord(parsed) && isRecord(parsed.result) ? parsed.result.send : undefined;
     if (isRecord(send) && send.accepted === false) {
-      return new OrcaTerminalSendRefusedError(typeof send.refusedReason === 'string' ? send.refusedReason : undefined);
+      const reason = typeof send.refusedReason === 'string' && send.refusedReason.trim() ? send.refusedReason.trim() : undefined;
+      if (reason === 'no_active_sender_terminal') return true;
+      throw new OrcaTerminalSendRefusedError(reason);
     }
-    if (parsed.ok === false && isRecord(parsed.error) && isRecord(parsed.error.data) && parsed.error.data.effectsApplied === false) {
-      return new OrcaTerminalSendRefusedError(typeof parsed.error.code === 'string' && parsed.error.code.trim() ? parsed.error.code.trim() : undefined);
+    const err = isRecord(parsed) && parsed.ok === false && isRecord(parsed.error) ? parsed.error : undefined;
+    const data = isRecord(err?.data) ? err.data : undefined;
+    if (data?.effectsApplied === true) throw fallbackError;
+    const code = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : undefined;
+    if (code === 'no_active_sender_terminal' || (!parsed && !(fallbackError instanceof SyntaxError) && textDetail.includes('no_active_sender_terminal'))) {
+      return true;
     }
-    return undefined;
+    if (data?.effectsApplied === false) throw new OrcaTerminalSendRefusedError(code);
+    throw fallbackError;
   };
-  const sendOnce = async (request: CommandRequest): Promise<void> => {
-    let output;
+  const sendOnce = async (request: CommandRequest): Promise<boolean> => {
+    let output: Awaited<ReturnType<CommandRunner>>;
     try {
-      output = await checkedCommand(mutationRunner, request);
+      output = await mutationRunner(request);
     } catch (error) {
       const failed = error as { stdout?: unknown; exitCode?: unknown } | null;
-      const refusal = typeof failed?.exitCode === 'number' && failed.exitCode !== 0 && typeof failed.stdout === 'string'
-        ? parseRefusal(tryParseOrcaJson(failed.stdout)) : undefined;
-      if (refusal) throw refusal;
-      throw error;
+      const parsed = typeof failed?.stdout === 'string' && failed.exitCode !== null ? tryParseOrcaJson(failed.stdout) : undefined;
+      return classifyFailure(parsed, error, String(error));
     }
-    const parsed = JSON.parse(output.stdout);
-    const refusal = parseRefusal(parsed);
-    if (refusal) throw refusal;
-    if (parsed?.ok === false) throw new Error('Orca terminal send failed');
+    const parsed = tryParseOrcaJson(output.stdout);
+    const failed = (output.exitCode !== undefined && output.exitCode !== 0)
+      || !isRecord(parsed) || parsed.ok === false
+      || (isRecord(parsed.result) && isRecord(parsed.result.send) && parsed.result.send.accepted === false);
+    if (!failed) return false;
+    const fallback = output.exitCode !== undefined && output.exitCode !== 0
+      ? new Error(`${command} exited ${output.exitCode}: ${(output.stderr || output.stdout).trim()}`)
+      : !isRecord(parsed) ? new SyntaxError('Orca terminal send returned invalid JSON') : new Error('Orca terminal send failed');
+    return classifyFailure(parsed, fallback, `${output.stderr ?? ''}\n${output.stdout}`);
   };
-  try {
-    await sendOnce({ command, args, cwd: options.cwd, signal: options.signal });
-  } catch (error) {
-    const canUseSelf = error instanceof OrcaTerminalSendRefusedError
-      ? error.refusedReason === 'no_active_sender_terminal'
-      : !(error instanceof SyntaxError) && String(error).includes('no_active_sender_terminal');
-    if (!canUseSelf) throw error;
-    await sendOnce({
-      command, args: [...args, '--allow-self'], cwd: options.cwd, signal: options.signal,
-      env: { ...process.env, ORCA_TERMINAL_ID: terminalHandle },
-    });
+  if (!(await sendOnce({ command, args, cwd: options.cwd, signal: options.signal }))) return;
+  if (await sendOnce({
+    command, args: [...args, '--allow-self'], cwd: options.cwd, signal: options.signal,
+    env: { ...process.env, ORCA_TERMINAL_ID: terminalHandle },
+  })) {
+    throw new OrcaTerminalSendRefusedError('no_active_sender_terminal');
   }
 }
 
@@ -1308,6 +1306,7 @@ export async function sendOrcaTerminalText(
 export async function runRetryableOrcaJsonCommand<TClassification extends {
   refusal?: Error;
   replayProvenPreEffect?: boolean;
+  effectsAppliedTrue?: boolean;
   retryId?: string;
   requestId?: string;
 }>(options: {
@@ -1368,22 +1367,23 @@ export async function runRetryableOrcaJsonCommand<TClassification extends {
 
   let attempt = await runOnce();
   if (!attempt.ok) {
-    if (attempt.refusal) throw attempt.refusal;
-    if (!attempt.retryId) {
-      throw new Error(
-        attempt.requestId
-          ? `${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${attempt.requestId}): ${attempt.detail}`
-          : `${options.label} failed: ${attempt.detail}`,
-        attempt.cause !== undefined ? { cause: attempt.cause } : undefined,
-      );
+    if (!attempt.effectsAppliedTrue && attempt.refusal) throw attempt.refusal;
+    if (attempt.effectsAppliedTrue || !attempt.retryId) {
+      const tag = attempt.requestId
+        ? ` outcome is uncertain (${options.retryFlag ?? 'requestId'}=${attempt.requestId})`
+        : attempt.effectsAppliedTrue ? ' outcome is uncertain' : ' failed';
+      throw new Error(`${options.label}${tag}: ${attempt.detail}`, attempt.cause !== undefined ? { cause: attempt.cause } : undefined);
     }
     const firstId = attempt.retryId;
     const retry = await runOnce(firstId).catch(retryError => {
       throw new Error(`${options.label} retry failed (${options.retryFlag ?? 'requestId'}=${firstId}): ${retryError instanceof Error ? retryError.message : String(retryError)}`, { cause: retryError });
     });
     if (!retry.ok) {
-      // Only surface a pre-effect refusal from replay when Orca authoritatively proved the original request had effectsApplied:false.
-      if (retry.refusal && retry.replayProvenPreEffect === true) throw retry.refusal;
+      // Only surface a pre-effect refusal from replay when attempt 1 did not report effectsApplied:true,
+      // replay proved effectsApplied:false, and any returned requestId matches firstId.
+      if (retry.refusal && retry.replayProvenPreEffect === true && !retry.effectsAppliedTrue && (!retry.requestId || retry.requestId === firstId)) {
+        throw retry.refusal;
+      }
       throw new Error(`${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${retry.requestId ?? firstId}): ${retry.detail}`, retry.cause !== undefined ? { cause: retry.cause } : undefined);
     }
     attempt = retry;
@@ -1422,14 +1422,15 @@ export async function sendOrcaOrchestrationWakeup(
       if (!isRecord(payload) || payload.ok !== false || !isRecord(payload.error)) return {};
       const code = typeof payload.error.code === 'string' && payload.error.code.trim() ? payload.error.code.trim() : undefined;
       const data = isRecord(payload.error.data) ? payload.error.data : undefined;
-      if (data?.effectsApplied === false && code !== 'retry_not_replayable') {
-        return { refusal: new OrcaTerminalSendRefusedError(code), replayProvenPreEffect: true };
-      }
-      if (data?.effectsApplied !== true && code && PRE_EFFECT_ORCHESTRATION_SEND_CODES.has(code)) {
-        return { refusal: new OrcaTerminalSendRefusedError(code) };
-      }
       const requestId = typeof data?.orchestrationRequestId === 'string' && data.orchestrationRequestId.trim()
         ? data.orchestrationRequestId.trim() : undefined;
+      if (data?.effectsApplied === true) return { requestId, effectsAppliedTrue: true };
+      if (data?.effectsApplied === false && code !== 'retry_not_replayable') {
+        return { requestId, refusal: new OrcaTerminalSendRefusedError(code), replayProvenPreEffect: true };
+      }
+      if (code && PRE_EFFECT_ORCHESTRATION_SEND_CODES.has(code)) {
+        return { requestId, refusal: new OrcaTerminalSendRefusedError(code) };
+      }
       return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
     },
   });
@@ -1664,6 +1665,7 @@ export async function ensureOrcaWorkspace(
   const rows = await readOrcaWorkspaceList(runner, command, cwd, options.signal);
   const targetCanonical = canonicalOrcaWorkspacePath(options.workspacePath);
   const expectedId = normalizeOrcaWorktreeId(options.worktreeId);
+  const liveDir = (rowPath: string) => runner !== runCommand || existsSync(rowPath);
   if (expectedId) {
     const byId = rows.find(row => sameOrcaWorktreeId(extractOrcaWorktreeId(row), expectedId));
     if (byId) {
@@ -1674,13 +1676,15 @@ export async function ensureOrcaWorkspace(
           typeof byId.path === 'string' ? byId.path : undefined,
         );
       }
-      const worktreeId = extractOrcaWorktreeId(byId);
-      return { workspacePath: byId.path, ...(worktreeId ? { worktreeId } : {}), created: false };
+      if (liveDir(byId.path)) {
+        const worktreeId = extractOrcaWorktreeId(byId);
+        return { workspacePath: byId.path, ...(worktreeId ? { worktreeId } : {}), created: false };
+      }
     }
   }
   const matching = rows.filter(
     (row): row is OrcaListedWorktree & { path: string } =>
-      typeof row?.path === 'string' && canonicalOrcaWorkspacePath(row.path) === targetCanonical,
+      typeof row?.path === 'string' && canonicalOrcaWorkspacePath(row.path) === targetCanonical && liveDir(row.path),
   );
   if (matching.length > 1) {
     throw new OrcaWorktreeSelectorAmbiguousError(buildOrcaWorktreeSelector(options.workspacePath));

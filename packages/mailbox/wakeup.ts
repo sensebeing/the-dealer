@@ -208,8 +208,9 @@ export function recordWakeFailure(
   error: unknown,
   now = Date.now(),
   patch: Partial<WakeTargetState> = {},
+  deliveryToken?: string,
 ): void {
-  store.deferWakeAttempt(mailboxId, undefined, error, now, patch);
+  store.deferWakeAttempt(mailboxId, undefined, error, now, patch, undefined, deliveryToken);
 }
 
 /** This attempt already settled its launch fence; the redrive loop must not settle it twice. */
@@ -222,13 +223,16 @@ export function settleWakeDeliveryFailure(
   error: unknown,
   now = Date.now(),
   expectedRevision?: number,
+  deliveryToken?: string,
 ): boolean {
   if (error instanceof CommandNotStartedError) {
-    if (expectedRevision !== undefined) return store.deferWakeAttempt(mailboxId, expectedRevision, error, now).superseded;
-    else recordWakeFailure(store, mailboxId, error, now);
+    if (expectedRevision !== undefined) {
+      return store.deferWakeAttempt(mailboxId, expectedRevision, error, now, {}, undefined, deliveryToken).superseded;
+    }
+    recordWakeFailure(store, mailboxId, error, now, {}, deliveryToken);
     return false;
   }
-  store.parkWakeDelivery(mailboxId, error);
+  store.parkWakeDelivery(mailboxId, error, deliveryToken);
   return false;
 }
 
@@ -690,7 +694,9 @@ export class WakeupRedriveService {
         // settle against the authoritative store state.
         const current = this.store.getWakeTarget(mailboxId);
         if (current?.deliveryInDoubt) {
-          const superseded = settleWakeDeliveryFailure(this.store, mailboxId, error, this.now(), initialRevision);
+          const superseded = settleWakeDeliveryFailure(
+            this.store, mailboxId, error, this.now(), initialRevision, current.pendingDelivery?.deliveryToken,
+          );
           if (superseded) return noWake(mailboxId, target.driver, 'Wake launch superseded by a newer binding');
           return noWake(mailboxId, target.driver, String(error));
         }

@@ -293,6 +293,7 @@ export async function deliverAgentHostWakeTarget(
 ): Promise<{ pointer: string; stdout: string; stderr?: string; rotated?: boolean }> {
   const now = options.now ?? Date.now();
   let deliveryBegun = false;
+  let deliveryToken: string | undefined;
   let expectedRevision = 0;
   try {
     const state = store.getWakeTarget(mailboxId);
@@ -353,6 +354,7 @@ export async function deliverAgentHostWakeTarget(
       throw new Error(`Cannot rotate session while delivery lease ${fence.leaseId} is outstanding`);
     }
     deliveryBegun = true;
+    deliveryToken = fence.deliveryToken;
     const resumeConversation =
       effectiveMode === 'fixed'
         ? Boolean(effectiveSessionId)
@@ -489,7 +491,7 @@ export async function deliverAgentHostWakeTarget(
     if (fenced) {
       // A pre-existing fence refuses the attempt before the boundary; it keeps the original
       // unknown-outcome reason. Only this attempt's own post-boundary failure may settle it.
-      if (deliveryBegun && settleWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision)) {
+      if (deliveryBegun && settleWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision, deliveryToken)) {
         throw new SettledWakeLaunchError('Wake launch superseded by a newer binding');
       }
     } else {

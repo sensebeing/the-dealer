@@ -534,7 +534,6 @@ export async function checkOrcaChatWorkspaceIdle(
 
 export type OrcaWorkspaceChatPlan =
   | { kind: 'existing'; orcaSessionId: string; paneKey?: string }
-  | { kind: 'absent-pinned'; orcaSessionId: string; reason: string }
   | { kind: 'create' };
 
 /**
@@ -549,22 +548,12 @@ export async function planOrcaWorkspaceChat(
   options?: {
     worktreeId?: string;
     agent?: SupportedOrcaAgent;
-    configuredSessionId?: string;
     excludedSessionIds?: ReadonlySet<string>;
   },
 ): Promise<OrcaWorkspaceChatPlan> {
   const chats = await listOrcaWorkspaceChats(runner, command, cwd, cwd, signal, false, options?.worktreeId);
-  const eligible = chats.filter(chat => !options?.excludedSessionIds?.has(chat.orcaSessionId));
-  const configuredSessionId = normalizeOrcaSessionId(options?.configuredSessionId);
-  if (configuredSessionId) {
-    const pinned = eligible.find(chat => chat.orcaSessionId === configuredSessionId);
-    if (!pinned) {
-      return { kind: 'absent-pinned', orcaSessionId: configuredSessionId, reason: `Pinned Orca chat session ${configuredSessionId} is not open` };
-    }
-    return { kind: 'existing', orcaSessionId: pinned.orcaSessionId, ...(pinned.paneKey ? { paneKey: pinned.paneKey } : {}) };
-  }
-  const candidates = eligible
-    .filter(chat => !options?.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, options.agent))
+  const candidates = chats
+    .filter(chat => !options?.excludedSessionIds?.has(chat.orcaSessionId) && (!options?.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, options.agent)))
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   return candidates[0]
     ? { kind: 'existing', orcaSessionId: candidates[0].orcaSessionId, ...(candidates[0].paneKey ? { paneKey: candidates[0].paneKey } : {}) }
@@ -603,35 +592,36 @@ function extractChatSendRequestId(parsed: unknown): string | undefined {
   return undefined;
 }
 
-function classifyChatSendRefusal(parsed: unknown): OrcaTerminalSendRefusedError | undefined {
-  if (!isRecord(parsed)) return undefined;
+function classifyChatSendError(parsed: unknown): {
+  refusal?: OrcaTerminalSendRefusedError;
+  replayProvenPreEffect?: boolean;
+  effectsAppliedTrue?: boolean;
+  requestId?: string;
+  retryId?: string;
+} {
+  if (!isRecord(parsed)) return {};
+  const requestId = extractChatSendRequestId(parsed);
   const result = isRecord(parsed.result) ? parsed.result : undefined;
   const send = isRecord(result?.send) ? result.send : undefined;
   if (result?.accepted === false || result?.status === 'refused') {
-    const reason =
-      (typeof result.refusedReason === 'string' && result.refusedReason.trim()) ||
-      (typeof result.reason === 'string' && result.reason.trim()) ||
-      undefined;
-    return new OrcaTerminalSendRefusedError(reason);
+    const reason = (typeof result.refusedReason === 'string' && result.refusedReason.trim())
+      || (typeof result.reason === 'string' && result.reason.trim()) || undefined;
+    return { requestId, refusal: new OrcaTerminalSendRefusedError(reason) };
   }
   if (send?.accepted === false) {
-    return new OrcaTerminalSendRefusedError(
-      typeof send.refusedReason === 'string' ? send.refusedReason : undefined,
-    );
+    return { requestId, refusal: new OrcaTerminalSendRefusedError(typeof send.refusedReason === 'string' ? send.refusedReason : undefined) };
   }
   if (parsed.ok === false && isRecord(parsed.error)) {
-    const code = typeof parsed.error.code === 'string' && parsed.error.code.trim()
-      ? parsed.error.code.trim()
-      : undefined;
+    const code = typeof parsed.error.code === 'string' && parsed.error.code.trim() ? parsed.error.code.trim() : undefined;
     const data = isRecord(parsed.error.data) ? parsed.error.data : undefined;
-    if (data?.effectsApplied === false) {
-      return new OrcaTerminalSendRefusedError(code);
+    if (data?.effectsApplied === true) return { requestId, effectsAppliedTrue: true };
+    if (code !== 'retry_not_replayable') {
+      if (data?.effectsApplied === false) return { requestId, refusal: new OrcaTerminalSendRefusedError(code), replayProvenPreEffect: true };
+      if (code && PRE_EFFECT_CHAT_SEND_CODES.has(code) && !requestId) return { requestId, refusal: new OrcaTerminalSendRefusedError(code) };
     }
-    if (data?.effectsApplied !== true && code && PRE_EFFECT_CHAT_SEND_CODES.has(code) && !extractChatSendRequestId(parsed)) {
-      return new OrcaTerminalSendRefusedError(code);
-    }
+    return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
   }
-  return undefined;
+  return { requestId };
 }
 
 /**
@@ -652,16 +642,7 @@ export async function sendOrcaChatMessage(
     runner, command, cwd: options.cwd, worktreeId: options.worktreeId, signal: options.signal,
     label: 'Orca agent send',
     buildArgs: retryId => ['agent', 'send', address, line, ...(retryId ? ['--retry-request', retryId] : []), '--json'],
-    classifyError: payload => {
-      const code = isRecord(payload) && isRecord(payload.error) && typeof payload.error.code === 'string'
-        ? payload.error.code : undefined;
-      const refusal = code === 'retry_not_replayable' ? undefined : classifyChatSendRefusal(payload);
-      const replayProvenPreEffect = code !== 'retry_not_replayable' && isRecord(payload) && payload.ok === false
-        && isRecord(payload.error) && isRecord(payload.error.data) && payload.error.data.effectsApplied === false;
-      if (refusal) return { refusal, replayProvenPreEffect };
-      const requestId = extractChatSendRequestId(payload);
-      return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
-    },
+    classifyError: classifyChatSendError,
   });
 
   const result = isRecord(parsed.result) ? parsed.result : undefined;

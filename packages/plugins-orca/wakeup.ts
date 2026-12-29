@@ -408,16 +408,16 @@ function claimedOrcaTerminals(
 }
 
 function settleOrcaWakeDeliveryFailure(
-  store: MailboxStore, mailboxId: string, error: unknown, now: number, expectedRevision: number,
+  store: MailboxStore, mailboxId: string, error: unknown, now: number, expectedRevision: number, deliveryToken?: string,
 ): boolean {
   if (
     error instanceof OrcaTerminalSendRefusedError ||
     error instanceof OrcaTerminalLaunchRejectedError ||
     error instanceof OrcaWorktreeSelectorAmbiguousError
   ) {
-    return store.deferWakeAttempt(mailboxId, expectedRevision, error, now).superseded;
+    return store.deferWakeAttempt(mailboxId, expectedRevision, error, now, {}, undefined, deliveryToken).superseded;
   }
-  return settleWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision);
+  return settleWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision, deliveryToken);
 }
 
 function callerOwnsExplicitOrcaWakeTarget(
@@ -740,6 +740,7 @@ export async function launchFencedOrcaWorkspaceTerminal(
   const resumeSessionId = options.resetCompletedWaves ? undefined : options.sessionId;
   const expectedRevision = options.expectedRevision ?? store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
   let launchFenced = false;
+  let deliveryToken: string | undefined;
   try {
     const useNativeLaunch = !isChat && !options.shellTerminalHandle && canUseNativeOrcaAgentLaunch({
       agent: options.agent, interactiveCommand: options.interactiveCommand, resumeCommand: options.resumeCommand, sessionId: resumeSessionId,
@@ -747,13 +748,15 @@ export async function launchFencedOrcaWorkspaceTerminal(
     const launchCommand = isChat || useNativeLaunch
       ? undefined
       : buildOrcaAgentLaunchCommand({ ...options, sessionId: resumeSessionId });
-    const fenced = store.beginWakeDelivery(mailboxId, expectedRevision);
-    if (!fenced) {
+    const fence = store.tryBeginWakeDelivery(mailboxId, expectedRevision);
+    if (fence.kind !== 'fenced') {
       return {
         committed: false as const, handle: '', orcaSessionId: undefined as string | undefined,
         paneKey: undefined as string | undefined, raw: undefined, target: readOrcaWakeTarget(store.getWakeTarget(mailboxId)!),
       };
     }
+    const fenced = fence.target;
+    deliveryToken = fence.deliveryToken;
     launchFenced = true;
     const retiredCompletedWaves = fenced.completedWaves;
     let handle = '';
@@ -802,7 +805,7 @@ export async function launchFencedOrcaWorkspaceTerminal(
       }
     }
     if (error instanceof OrcaWorktreeSelectorAmbiguousError) {
-      const deferred = store.deferWakeAttempt(mailboxId, expectedRevision, error, options.now);
+      const deferred = store.deferWakeAttempt(mailboxId, expectedRevision, error, options.now, {}, undefined, deliveryToken);
       if (deferred.superseded) throw new SettledWakeLaunchError('Wake launch superseded by a newer binding');
       throw error;
     }
@@ -811,10 +814,10 @@ export async function launchFencedOrcaWorkspaceTerminal(
       error instanceof OrcaTerminalLaunchRejectedError ||
       error instanceof OrcaTerminalSendRefusedError
     ) {
-      const deferred = store.deferWakeAttempt(mailboxId, expectedRevision, error, options.now);
+      const deferred = store.deferWakeAttempt(mailboxId, expectedRevision, error, options.now, {}, undefined, deliveryToken);
       if (deferred.superseded) throw new SettledWakeLaunchError('Wake launch superseded by a newer binding');
     } else {
-      store.parkWakeDelivery(mailboxId, error);
+      store.parkWakeDelivery(mailboxId, error, deliveryToken);
     }
     throw new SettledWakeLaunchError(String(error), { cause: error });
   }
@@ -884,6 +887,7 @@ export async function deliverSpawnedOrcaTerminalWakeup(
 ): Promise<{ pointer?: string; terminalHandle?: string; orcaSessionId?: string; sent: boolean }> {
   const now = options.now ?? Date.now();
   let deliveryBegun = false;
+  let deliveryToken: string | undefined;
   let expectedRevision = 0;
   let terminalHandle: string | undefined;
   let orcaSessionId: string | undefined;
@@ -911,9 +915,10 @@ export async function deliverSpawnedOrcaTerminalWakeup(
     }
     const deliveredSequence = maxPreviewSequence(preview);
     const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle, orcaSessionId);
-    const fenced = store.beginWakeDelivery(mailboxId, expectedRevision, { deliveredSequence, pinnedSession });
-    if (!fenced) return { ...targetRef, sent: false };
+    const fence = store.tryBeginWakeDelivery(mailboxId, expectedRevision, { deliveredSequence, pinnedSession });
+    if (fence.kind !== 'fenced') return { ...targetRef, sent: false };
     deliveryBegun = true;
+    deliveryToken = fence.deliveryToken;
     let sentRequestId: string | undefined;
     if (isChat) {
       const sent = await sendOrcaChatMessage(runner, command, orcaSessionId!, pointer, {
@@ -953,7 +958,7 @@ export async function deliverSpawnedOrcaTerminalWakeup(
       };
     }
     if (deliveryBegun) {
-      settleOrcaWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision);
+      settleOrcaWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision, deliveryToken);
     } else if (!current?.deliveryInDoubt) {
       store.deferWakeAttempt(mailboxId, expectedRevision, error, now);
     }
@@ -1327,7 +1332,7 @@ class OrcaWakeDelivery {
       const listed = await checkedCommand(this.runner, {
         command,
         args: ['orchestration', 'worker-list', '--run', runId, ...(cursor ? ['--cursor', cursor] : []), '--json'],
-        cwd: workspacePath,
+        cwd: workspacePath && (this.runner !== runCommand || existsSync(workspacePath)) ? workspacePath : undefined,
       });
       const inventory = JSON.parse(listed.stdout);
       if (inventory?.ok !== true || !Array.isArray(inventory.result?.workers)) {
@@ -1575,6 +1580,7 @@ class OrcaWakeDelivery {
     const { mailboxId, preview } = context;
     let activeRevision = context.target.bindingRevision ?? 0;
     let deliveryBegun = false;
+    let deliveryToken: string | undefined;
     let lastDeliveredSequence: number | undefined;
     let deliveredPendingDisplayName: string | undefined;
     let deliveredTarget: { terminalHandle?: string; orcaSessionId?: string } | undefined;
@@ -1656,6 +1662,9 @@ class OrcaWakeDelivery {
 
       const ensureWorkspaceExists = async (): Promise<WakeupDriverOutcome | undefined> => {
         if (this.idleCheck || !target.workspacePath) return undefined;
+        if (this.runner === runCommand && !existsSync(target.workspacePath)) {
+          return provisionMissingWorkspace();
+        }
         const snapshot = await readOrcaWorkspaceSnapshot(this.runner, command, target.workspacePath, context.signal, {
           worktreeId: target.worktreeId,
         });
@@ -1750,9 +1759,10 @@ class OrcaWakeDelivery {
         }
         const deliveredSequence = maxPreviewSequence(preview);
         const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle, orcaSessionId);
-        const fenced = this.store.beginWakeDelivery(mailboxId, activeRevision, { deliveredSequence, pinnedSession });
-        if (!fenced) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
+        const fence = this.store.tryBeginWakeDelivery(mailboxId, activeRevision, { deliveredSequence, pinnedSession });
+        if (fence.kind !== 'fenced') return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
         deliveryBegun = true;
+        deliveryToken = fence.deliveryToken;
         lastDeliveredSequence = deliveredSequence;
         deliveredPendingDisplayName = target.workspaceDisplayName;
         deliveredTarget = { terminalHandle, orcaSessionId };
@@ -1764,8 +1774,11 @@ class OrcaWakeDelivery {
           sentRequestId = sent.requestId;
         } else {
           const recipient = target.driver === 'orca-run' ? `run:${target.runId}` : terminalHandle!;
+          const sendCwd = target.driver === 'orca-run' && this.runner === runCommand && target.workspacePath && !existsSync(target.workspacePath)
+            ? undefined
+            : target.workspacePath;
           await sendOrcaOrchestrationWakeup(this.runner, command, recipient, `Dealer wakeup (${mailboxId})`, pointer, {
-            cwd: target.workspacePath, worktreeId: target.worktreeId, signal: context.signal,
+            cwd: sendCwd, worktreeId: target.worktreeId, signal: context.signal,
           });
         }
         if (!metadataInitializedBeforePointer && resolvedComment !== undefined) {
@@ -1852,12 +1865,14 @@ class OrcaWakeDelivery {
       };
 
       const releaseRejectedFence = (): WakeupDriverOutcome | undefined => {
-        if (lastDeliveredSequence === undefined) {
+        if (lastDeliveredSequence === undefined || !deliveryToken) {
           deliveryBegun = false;
+          deliveryToken = undefined;
           return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
         }
-        const released = this.store.releaseRejectedWakeDelivery(mailboxId, activeRevision, lastDeliveredSequence);
+        const released = this.store.releaseRejectedWakeDelivery(mailboxId, activeRevision, lastDeliveredSequence, deliveryToken);
         deliveryBegun = false;
+        deliveryToken = undefined;
         lastDeliveredSequence = undefined;
         if (!released.released) {
           return {
@@ -2003,11 +2018,10 @@ class OrcaWakeDelivery {
           return await launchAndSend();
         }
         const plannedChat = await planWithProvision(() => planOrcaWorkspaceChat(this.runner, command, target.workspacePath!, context.signal, {
-          worktreeId: target.worktreeId, agent: target.agent, configuredSessionId: pinnedChatId, excludedSessionIds: excludedChatSessionIds,
+          worktreeId: target.worktreeId, agent: target.agent, excludedSessionIds: excludedChatSessionIds,
         }));
         if (plannedChat.outcome) return plannedChat.outcome;
         const chatPlan = plannedChat.plan!;
-        if (chatPlan.kind === 'absent-pinned') return this.defer(mailboxId, target, chatPlan.reason);
         if (chatPlan.kind === 'existing') {
           if (claimedOrcaTerminals(this.store, mailboxId, target).chatSessionIds.has(chatPlan.orcaSessionId) || this.needsDedicatedTab(mailboxId, target)) {
             return this.defer(mailboxId, target, 'Orca chat session ownership changed during selection');
@@ -2145,7 +2159,7 @@ class OrcaWakeDelivery {
           ? 'Wake delivery already confirmed by consumer' : 'Wake launch superseded by a newer binding' };
       }
       if (fenced) {
-        const superseded = deliveryBegun && settleOrcaWakeDeliveryFailure(this.store, mailboxId, error, this.now(), activeRevision);
+        const superseded = deliveryBegun && settleOrcaWakeDeliveryFailure(this.store, mailboxId, error, this.now(), activeRevision, deliveryToken);
         return { kind: 'noop', reason: superseded ? 'Wake launch superseded by a newer binding' : String(error) };
       }
       return { kind: 'defer', reason: String(error), expectedRevision: activeRevision };
