@@ -2,13 +2,17 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   MailboxStore,
+  OrcaTerminalSendRefusedError,
   WakeupRedriveService,
+  createOrcaTerminalWakeupDriver,
   createOrcaWaveExecutorPlugin,
+  sendOrcaOrchestrationWakeup,
+  sendOrcaTerminalText,
 } from '../packages/index.ts';
 import type { CommandRequest, CommandRunner, ExecutionContext, MessageEnvelope } from '../packages/index.ts';
 import { createTestWakeupDrivers } from './helpers/wakeup-drivers.ts';
@@ -221,6 +225,7 @@ test('Pre-Mortem 1: busy terminal and busy child worktree queue immediately acro
     assert.equal(sends.length, 1);
     assert.equal(sends[0].args[sends[0].args.indexOf('--from') + 1], 'dealer');
     assert.equal(sends[0].args[sends[0].args.indexOf('--to') + 1], 'term-busy');
+    assert.equal(sends[0].args[sends[0].args.indexOf('--type') + 1], 'handoff');
     assert.equal(sends[0].args[sends[0].args.indexOf('--delivery') + 1], 'queue');
     assert.equal(fake.state.calls.some(c => c.args[0] === 'worktree' && c.args[1] === 'ps'), false, 'O(1) bound path skips worktree ps');
     assert.equal(fake.state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'read'), false);
@@ -606,5 +611,608 @@ test('Pre-Mortem 5: transient orchestration send replays at most once with --ret
     const next = await service.flushMailbox('stream:fence-heal', { force: true });
     assert.equal(next.woke, true, next.reason);
     assert.equal(sendCalls.length, 2);
+  }
+});
+
+test('P0-1: recoverAbsentTerminal alternative-terminal sendPointer failure preserves deliveryInDoubt without swallowing or launching', async t => {
+  const root = makeDir(t);
+  const workspacePath = join(root, 'p0-1-ws');
+  mkdirSync(workspacePath, { recursive: true });
+  const store = new MailboxStore(join(root, 'p0-1.json'));
+  t.after(() => store.close());
+
+  const fake = createFakeOrca(workspacePath, {
+    terminals: [{ handle: 'term-alt', connected: true, writable: true, agentIdentity: 'antigravity', tabId: 'alt', leafId: 'root' }],
+  });
+  const runner: CommandRunner = async request => {
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      fake.state.calls.push(request);
+      const to = request.args[request.args.indexOf('--to') + 1];
+      if (to === 'term-stale') {
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
+      }
+      if (to === 'term-alt') {
+        throw new Error('uncertain IPC drop after write');
+      }
+    }
+    return fake.runner(request);
+  };
+  const service = new WakeupRedriveService({
+    store,
+    flushIntervalMs: 100_000,
+    drivers: createTestWakeupDrivers({ commandRunner: runner }),
+  });
+  t.after(() => service.stop());
+
+  store.enqueue([makeEnvelope('m-p0-1')], {
+    mailboxId: 'stream:p0-1',
+    wakeTarget: {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      driverConfig: { workspacePath, terminalHandle: 'term-stale', agent: 'antigravity' },
+    },
+  });
+
+  const outcome = await service.flushMailbox('stream:p0-1', { force: true });
+  assert.equal(outcome.woke, false);
+  const target = store.getWakeTarget('stream:p0-1')!;
+  assert.equal(target.deliveryInDoubt, true, 'uncertain failure on alternative terminal must preserve deliveryInDoubt');
+  assert.equal(target.pendingWake, false);
+  assert.equal(target.driverConfig?.terminalHandle, 'term-alt');
+  assert.equal(fake.state.created, 0, 'must not fall through to lifecycle check and launch a duplicate tab');
+  assert.equal(fake.state.calls.some(c => c.args[0] === 'worktree' && c.args[1] === 'ps'), false);
+  // Forced flush must stay fenced and never duplicate send.
+  const retryCallsBefore = fake.state.calls.length;
+  assert.equal((await service.flushMailbox('stream:p0-1', { force: true })).woke, false);
+  assert.equal(fake.state.calls.length, retryCallsBefore);
+});
+
+test('P0-2: releaseRejectedWakeDelivery CAS protects concurrent rebind and consumer settlement across direct unit and redrive races', async t => {
+  const root = makeDir(t);
+
+  // Unit CAS 1: concurrent rebind + new fence cannot be wiped by stale caller.
+  {
+    const store = new MailboxStore(join(root, 'cas-rebind.json'));
+    t.after(() => store.close());
+    store.enqueue([makeEnvelope('m-cas-1')], {
+      mailboxId: 'stream:cas',
+      wakeTarget: { driver: 'orca-terminal', driverConfig: { terminalHandle: 'term-A' } },
+    });
+    const revA = store.getWakeTarget('stream:cas')!.bindingRevision!;
+    const seq1 = store.check({ mailboxId: 'stream:cas', peek: true }).items[0].sequence;
+    assert.ok(store.beginWakeDelivery('stream:cas', revA, { deliveredSequence: seq1 }));
+
+    // Concurrent rebind to term-B starts a fresh fence.
+    store.upsertWakeTarget('stream:cas', { driverConfig: { terminalHandle: 'term-B' } });
+    const revB = store.getWakeTarget('stream:cas')!.bindingRevision!;
+    assert.notEqual(revB, revA);
+    store.clearWakeFence({ mailboxId: 'stream:cas' });
+    assert.ok(store.beginWakeDelivery('stream:cas', revB, { deliveredSequence: seq1 }));
+
+    const staleRelease = store.releaseRejectedWakeDelivery('stream:cas', revA, seq1);
+    assert.equal(staleRelease.released, false);
+    assert.equal(staleRelease.reason, 'superseded');
+    assert.equal(store.getWakeTarget('stream:cas')?.deliveryInDoubt, true, 'concurrent term-B fence must remain intact');
+    assert.equal(store.getWakeTarget('stream:cas')?.driverConfig?.terminalHandle, 'term-B');
+  }
+
+  // Unit CAS 2: consumer check/ack settling wave cannot be resurrected as pendingWake by stale caller.
+  {
+    const store = new MailboxStore(join(root, 'cas-settled.json'));
+    t.after(() => store.close());
+    store.enqueue([makeEnvelope('m-cas-2')], {
+      mailboxId: 'stream:cas-settled',
+      wakeTarget: { driver: 'orca-terminal', driverConfig: { terminalHandle: 'term-A' } },
+    });
+    const rev = store.getWakeTarget('stream:cas-settled')!.bindingRevision!;
+    const seq1 = store.check({ mailboxId: 'stream:cas-settled', peek: true }).items[0].sequence;
+    assert.ok(store.beginWakeDelivery('stream:cas-settled', rev, { deliveredSequence: seq1 }));
+    const lease = store.check({ mailboxId: 'stream:cas-settled' });
+    store.ack(lease.deliveryId!, 'stream:cas-settled');
+
+    const settledRelease = store.releaseRejectedWakeDelivery('stream:cas-settled', rev, seq1);
+    assert.equal(settledRelease.released, false);
+    assert.equal(settledRelease.reason, 'settled');
+    assert.equal(store.getWakeTarget('stream:cas-settled')?.pendingWake, false, 'must not resurrect settled wave');
+  }
+
+  // End-to-end race: concurrent rebind during terminal_not_found causes stale attempt to exit noop without touching new binding.
+  {
+    const workspacePath = join(root, 'cas-e2e-ws');
+    mkdirSync(workspacePath, { recursive: true });
+    const store = new MailboxStore(join(root, 'cas-e2e.json'));
+    t.after(() => store.close());
+    const fake = createFakeOrca(workspacePath, {
+      terminals: [{ handle: 'term-B', connected: true, writable: true, agentIdentity: 'antigravity', tabId: 'b', leafId: 'root' }],
+    });
+    const entered = Promise.withResolvers<void>();
+    const releaseSend = Promise.withResolvers<void>();
+    const runner: CommandRunner = async request => {
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send' && request.args.includes('term-A')) {
+        entered.resolve();
+        await releaseSend.promise;
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
+      }
+      return fake.runner(request);
+    };
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    store.enqueue([makeEnvelope('m-cas-e2e')], {
+      mailboxId: 'stream:cas-e2e',
+      wakeTarget: { driver: 'orca-terminal', coalesceMs: 0, driverConfig: { workspacePath, terminalHandle: 'term-A' } },
+    });
+    const pending = service.flushMailbox('stream:cas-e2e', { force: true });
+    await entered.promise;
+    // Concurrent rebind replaces term-A with term-B and begins its own delivery fence.
+    const claim = service.claim('stream:cas-e2e');
+    store.upsertWakeTarget('stream:cas-e2e', { driverConfig: { workspacePath, terminalHandle: 'term-B' } });
+    const revB = store.getWakeTarget('stream:cas-e2e')!.bindingRevision!;
+    store.clearWakeFence({ mailboxId: 'stream:cas-e2e' });
+    store.beginWakeDelivery('stream:cas-e2e', revB, { deliveredSequence: 99 });
+    releaseSend.resolve();
+    const stale = await pending;
+    claim.dispose();
+    assert.equal(stale.woke, false);
+    assert.match(String(stale.reason), /superseded/);
+    assert.equal(store.getWakeTarget('stream:cas-e2e')?.deliveryInDoubt, true, 'new binding fence must stay untouched');
+    assert.equal(store.getWakeTarget('stream:cas-e2e')?.driverConfig?.terminalHandle, 'term-B');
+    assert.equal(fake.state.created, 0);
+  }
+});
+
+test('P1-1 and P1-2: bot wave closed chat retains old orcaSessionId across busy deferral and delayed bot retirement gates on quiescence', async t => {
+  const root = makeDir(t);
+  const botWs = join(root, 'bot-ws');
+  const childPath = join(root, 'bot-child');
+  mkdirSync(botWs, { recursive: true });
+  mkdirSync(childPath, { recursive: true });
+  const botWorktreeId = `folder::${botWs}`;
+
+  let openChats: Array<{ id: string; title: string; home: boolean; closed: boolean }> = [
+    { id: 'home-1', title: 'Home', home: true, closed: false },
+  ];
+  let childState: 'working' | 'done' = 'working';
+  let retiredChatState: 'working' | 'done' = 'working';
+  const calls: CommandRequest[] = [];
+  let launchedSeq = 0;
+
+  const runner: CommandRunner = async request => {
+    calls.push(request);
+    const [surface, action] = request.args;
+    if (surface === 'bot' && action === 'list') {
+      return { stdout: JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-1', name: 'helper', agent: 'antigravity', paused: false }] } }) };
+    }
+    if (surface === 'bot' && action === 'chats') {
+      if (request.args[2] === 'close') {
+        const closedId = request.args[3];
+        openChats = openChats.filter(c => c.id !== closedId);
+        return { stdout: JSON.stringify({ ok: true, result: { chats: [{ chatId: closedId, status: 'closed' }] } }) };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { bot: 'helper', chats: openChats } }) };
+    }
+    if (surface === 'worktree' && action === 'ps') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            truncated: false,
+            worktrees: [
+              {
+                worktreeId: botWorktreeId,
+                path: botWs,
+                displayName: 'bot:helper',
+                bot: 'helper',
+                botHome: true,
+                childWorktreeIds: ['wt-bot-child'],
+                unverifiableTerminalCount: 0,
+                liveTerminalCount: 0,
+                terminalVerdict: 'none',
+                agents: openChats.map(c => ({
+                  orcaSessionId: c.id,
+                  kind: 'chat',
+                  agent: 'antigravity',
+                  state: c.id === 'retired-chat' ? retiredChatState : 'done',
+                  paneKey: `structured-agent-session-${c.id}:leaf`,
+                  address: `orca_session_id:${c.id}`,
+                })),
+              },
+              {
+                worktreeId: 'wt-bot-child',
+                path: childPath,
+                childWorktreeIds: [],
+                unverifiableTerminalCount: 0,
+                agents: [{ state: childState, kind: 'chat', paneKey: 'structured-agent-session-child-1:leaf', parentPaneKey: 'structured-agent-session-closed-wave:leaf' }],
+              },
+            ],
+          },
+        }),
+      };
+    }
+    if (surface === 'terminal' && action === 'list') {
+      return { stdout: JSON.stringify({ ok: true, result: { truncated: false, terminals: [] } }) };
+    }
+    if (surface === 'agent' && action === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            truncated: false,
+            agents: openChats.map(c => ({
+              orcaSessionId: c.id,
+              kind: 'chat',
+              agent: 'antigravity',
+              state: c.id === 'retired-chat' ? retiredChatState : 'done',
+              worktreeId: botWorktreeId,
+              paneKey: `structured-agent-session-${c.id}:leaf`,
+              updatedAt: 100,
+            })),
+          },
+        }),
+      };
+    }
+    if (surface === 'agent' && action === 'launch') {
+      launchedSeq += 1;
+      const sid = `wave-chat-${launchedSeq}`;
+      openChats.push({ id: sid, title: sid, home: false, closed: false });
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'structured', sessionId: sid, handle: `structured-agent-session-${sid}` }, worktreeId: botWorktreeId },
+        }),
+      };
+    }
+    if (surface === 'agent' && action === 'send') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { status: 'accepted', receipt: { v: 1, kind: 'chat', requestId: `req-${calls.length}` } },
+        }),
+      };
+    }
+    return { stdout: '{"ok":true}' };
+  };
+
+  // P1-1: closed bot wave chat whose child worktree is working must retain old orcaSessionId/paneKey across deferrals.
+  {
+    const store = new MailboxStore(join(root, 'p1-1.json'));
+    t.after(() => store.close());
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    store.enqueue([makeEnvelope('m-bot-p1-1')], {
+      mailboxId: 'stream:bot-wave',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        rotateAfterWaves: 1,
+        driverConfig: {
+          surface: 'chat',
+          targetBot: 'helper',
+          orcaSessionId: 'closed-wave',
+          paneKey: 'structured-agent-session-closed-wave:leaf',
+        },
+      },
+    });
+
+    const first = await service.flushMailbox('stream:bot-wave', { force: true });
+    assert.equal(first.woke, false);
+    assert.match(String(first.reason), /Child worktree.*Agent busy/);
+    assert.equal(store.getWakeTarget('stream:bot-wave')?.driverConfig?.orcaSessionId, 'closed-wave', 'must retain old orcaSessionId while deferred');
+    assert.equal(store.getWakeTarget('stream:bot-wave')?.driverConfig?.paneKey, 'structured-agent-session-closed-wave:leaf');
+    assert.equal(launchedSeq, 0);
+
+    // Second tick while child is STILL working must still defer instead of launching a duplicate chat!
+    const second = await service.flushMailbox('stream:bot-wave', { force: true });
+    assert.equal(second.woke, false);
+    assert.equal(launchedSeq, 0);
+
+    childState = 'done';
+    const recovered = await service.flushMailbox('stream:bot-wave', { force: true });
+    assert.equal(recovered.woke, true, recovered.reason);
+    assert.equal(launchedSeq, 1);
+    assert.equal(store.getWakeTarget('stream:bot-wave')?.driverConfig?.orcaSessionId, 'wave-chat-1');
+  }
+
+  // P1-2: delayed bot chat retirement must defer closing while retired chat is busy and close once quiescent.
+  {
+    openChats = [
+      { id: 'home-1', title: 'Home', home: true, closed: false },
+      { id: 'active-chat', title: 'Active', home: false, closed: false },
+      { id: 'retired-chat', title: 'Retired', home: false, closed: false },
+    ];
+    retiredChatState = 'working';
+    childState = 'done';
+    calls.length = 0;
+
+    const store = new MailboxStore(join(root, 'p1-2.json'));
+    t.after(() => store.close());
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    });
+    t.after(() => service.stop());
+
+    store.enqueue([makeEnvelope('m-bot-p1-2-a')], {
+      mailboxId: 'stream:bot-retire',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        rotateAfterWaves: 2,
+        driverConfig: {
+          surface: 'chat',
+          targetBot: 'helper',
+          orcaSessionId: 'active-chat',
+          retiredOrcaSessionId: 'retired-chat',
+        },
+      },
+    });
+
+    const first = await service.flushMailbox('stream:bot-retire', { force: true });
+    assert.equal(first.woke, true, first.reason);
+    assert.equal(calls.some(c => c.args[0] === 'bot' && c.args[1] === 'chats' && c.args[2] === 'close'), false, 'must not close busy retired bot chat');
+    assert.equal(store.getWakeTarget('stream:bot-retire')?.driverConfig?.retiredOrcaSessionId, 'retired-chat');
+    assert.match(String(first.warning), /working/i);
+
+    // Once retired chat becomes done, next wakeup closes it cleanly.
+    retiredChatState = 'done';
+    store.enqueue([makeEnvelope('m-bot-p1-2-b')], { mailboxId: 'stream:bot-retire' });
+    const second = await service.flushMailbox('stream:bot-retire', { force: true });
+    assert.equal(second.woke, true, second.reason);
+    assert.equal(calls.some(c => c.args[0] === 'bot' && c.args[1] === 'chats' && c.args[2] === 'close' && c.args.includes('retired-chat')), true);
+    assert.equal(store.getWakeTarget('stream:bot-retire')?.driverConfig?.retiredOrcaSessionId, undefined);
+  }
+});
+
+test('P1-3: deleted workspacePath with real runCommand disarms or auto-creates without ENOENT infinite backoff', async t => {
+  const root = makeDir(t);
+  const gonePath = join(root, 'deleted-wt');
+  const autoPath = join(root, 'auto-recreate-wt');
+  const repoRoot = join(root, 'repo-root');
+  mkdirSync(repoRoot, { recursive: true });
+
+  const fakeOrcaBin = join(root, 'fake-orca.mjs');
+  writeFileSync(
+    fakeOrcaBin,
+    `#!${process.execPath}
+import { existsSync, mkdirSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === 'worktree' && args[1] === 'ps') {
+  const worktrees = [];
+  if (existsSync(${JSON.stringify(autoPath)})) {
+    worktrees.push({
+      path: ${JSON.stringify(autoPath)},
+      worktreeId: 'repo::' + ${JSON.stringify(autoPath)},
+      childWorktreeIds: [],
+      unverifiableTerminalCount: 0,
+      liveTerminalCount: 1,
+      terminalVerdict: 'live',
+      agents: [{ state: 'done', paneKey: 't1:root' }],
+    });
+  }
+  console.log(JSON.stringify({ ok: true, result: { truncated: false, worktrees } }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'create') {
+  mkdirSync(${JSON.stringify(autoPath)}, { recursive: true });
+  console.log(JSON.stringify({ ok: true, result: { worktree: { path: ${JSON.stringify(autoPath)}, id: 'repo::' + ${JSON.stringify(autoPath)} } } }));
+  process.exit(0);
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { truncated: false, terminals: [{ handle: 'term-recreated', connected: true, writable: true, agentIdentity: 'antigravity', tabId: 't1', leafId: 'root' }] } }));
+  process.exit(0);
+}
+if (args[0] === 'orchestration' && args[1] === 'send') {
+  const to = args[args.indexOf('--to') + 1];
+  if (to === 'term-stale') {
+    console.log(JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ ok: true, result: { messageId: 'msg-recreated' } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true }));
+`,
+  );
+  chmodSync(fakeOrcaBin, 0o755);
+
+  // Case A: non-auto-created deleted workspace disarms cleanly on real runCommand without ENOENT backoff.
+  {
+    const store = new MailboxStore(join(root, 'p1-3-disarm.json'));
+    t.after(() => store.close());
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: [createOrcaTerminalWakeupDriver({ orcaCommand: fakeOrcaBin, enableReadinessSubscription: false })],
+    });
+    t.after(() => service.stop());
+
+    store.enqueue([makeEnvelope('m-gone')], {
+      mailboxId: 'worktree:deleted-wt',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        driverConfig: { workspacePath: gonePath, terminalHandle: 'term-stale' },
+      },
+    });
+    const res = await service.flushMailbox('worktree:deleted-wt', { force: true });
+    assert.equal(res.woke, false);
+    assert.equal(res.reason, 'Workspace not found');
+    const target = store.getWakeTarget('worktree:deleted-wt')!;
+    assert.equal(target.pendingWake, false, 'deleted non-auto-created workspace must disarm instead of ENOENT looping');
+    assert.equal(target.attemptCount, 0);
+  }
+
+  // Case B: autoCreateWorkspace=true deleted workspace recreates and delivers on real runCommand.
+  {
+    const store = new MailboxStore(join(root, 'p1-3-recreate.json'));
+    t.after(() => store.close());
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: [createOrcaTerminalWakeupDriver({ orcaCommand: fakeOrcaBin, enableReadinessSubscription: false })],
+    });
+    t.after(() => service.stop());
+
+    store.enqueue([makeEnvelope('m-auto')], {
+      mailboxId: 'stream:auto-recreate',
+      wakeTarget: {
+        driver: 'orca-terminal',
+        coalesceMs: 0,
+        driverConfig: { workspacePath: autoPath, repoRoot, autoCreateWorkspace: true, terminalHandle: 'term-stale' },
+      },
+    });
+    const res = await service.flushMailbox('stream:auto-recreate', { force: true });
+    assert.equal(res.woke, true, res.reason);
+    assert.equal(store.getWakeTarget('stream:auto-recreate')?.driverConfig?.terminalHandle, 'term-recreated');
+    assert.equal(store.getWakeTarget('stream:auto-recreate')?.deliveryInDoubt, undefined);
+  }
+});
+
+test('P1-4: bare-shell sendOrcaTerminalText classifies accepted:false and non-zero effectsApplied:false as OrcaTerminalSendRefusedError', async () => {
+  await assert.rejects(
+    sendOrcaTerminalText(
+      async () => ({ stdout: JSON.stringify({ ok: true, result: { send: { accepted: false, refusedReason: 'terminal_busy' } } }) }),
+      'orca',
+      'shell-1',
+      'agy --dangerously-skip-permissions',
+    ),
+    (err: unknown) => err instanceof OrcaTerminalSendRefusedError && err.refusedReason === 'terminal_busy',
+  );
+
+  await assert.rejects(
+    sendOrcaTerminalText(
+      async () => {
+        throw Object.assign(new Error('orca exited 1'), {
+          exitCode: 1,
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_prompt_blocked', data: { effectsApplied: false } } }),
+        });
+      },
+      'orca',
+      'shell-1',
+      'agy --dangerously-skip-permissions',
+    ),
+    (err: unknown) => err instanceof OrcaTerminalSendRefusedError && err.refusedReason === 'agent_prompt_blocked',
+  );
+
+  // Missing effectsApplied:false on non-zero failure stays an uncertain Error (not refusal).
+  await assert.rejects(
+    sendOrcaTerminalText(
+      async () => {
+        throw Object.assign(new Error('orca exited 1'), {
+          exitCode: 1,
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_prompt_blocked' } }),
+        });
+      },
+      'orca',
+      'shell-1',
+      'agy --dangerously-skip-permissions',
+    ),
+    (err: unknown) => err instanceof Error && !(err instanceof OrcaTerminalSendRefusedError),
+  );
+});
+
+test('P1-5: orchestration send uses --type handoff, strict orchestrationRequestId, and replay distinguishes effectsApplied:false vs uncertain refusal', async () => {
+  // 1. Loose error.data.requestId (non-contract field) must NOT trigger a replay.
+  {
+    let calls = 0;
+    await assert.rejects(
+      sendOrcaOrchestrationWakeup(
+        async req => {
+          calls += 1;
+          assert.equal(req.args[req.args.indexOf('--type') + 1], 'handoff');
+          assert.equal(req.args[req.args.indexOf('--delivery') + 1], 'queue');
+          return {
+            stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { requestId: 'loose-non-contract-id' } } }),
+            exitCode: 1,
+          };
+        },
+        'orca',
+        'term-1',
+        'Dealer wakeup (stream:test)',
+        'pointer',
+      ),
+      (err: unknown) => err instanceof Error && !(err instanceof OrcaTerminalSendRefusedError),
+    );
+    assert.equal(calls, 1, 'must ignore loose requestId outside data.orchestrationRequestId');
+  }
+
+  // 2. Replay returning authoritative effectsApplied:false proves original non-application -> throws OrcaTerminalSendRefusedError.
+  {
+    let calls = 0;
+    await assert.rejects(
+      sendOrcaOrchestrationWakeup(
+        async req => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { orchestrationRequestId: 'req-pre-effect' } } }),
+              exitCode: 1,
+            };
+          }
+          assert.equal(req.args[req.args.indexOf('--retry-request') + 1], 'req-pre-effect');
+          return {
+            stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+            exitCode: 1,
+          };
+        },
+        'orca',
+        'term-1',
+        'Dealer wakeup (stream:test)',
+        'pointer',
+      ),
+      (err: unknown) => err instanceof OrcaTerminalSendRefusedError && err.refusedReason === 'terminal_not_found',
+    );
+    assert.equal(calls, 2);
+  }
+
+  // 3. Replay returning terminal_not_found WITHOUT effectsApplied:false OR retry_not_replayable WITH effectsApplied:false must conserve fence.
+  for (const replayError of [
+    { code: 'terminal_not_found', message: 'gone after first attempt' },
+    { code: 'retry_not_replayable', message: 'replay expired', data: { effectsApplied: false } },
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      sendOrcaOrchestrationWakeup(
+        async () => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { orchestrationRequestId: 'req-uncertain-replay' } } }),
+              exitCode: 1,
+            };
+          }
+          return {
+            stdout: JSON.stringify({ ok: false, error: replayError }),
+            exitCode: 1,
+          };
+        },
+        'orca',
+        'term-1',
+        'Dealer wakeup (stream:test)',
+        'pointer',
+      ),
+      (err: unknown) => err instanceof Error && !(err instanceof OrcaTerminalSendRefusedError) && /uncertain/i.test(err.message),
+    );
+    assert.equal(calls, 2);
   }
 });

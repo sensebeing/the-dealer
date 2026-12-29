@@ -2048,6 +2048,45 @@ export class MailboxStore {
     return result;
   }
 
+  /** Atomically release only this caller's rejected delivery fence without racing concurrent rebinds or settlement. */
+  releaseRejectedWakeDelivery(
+    mailboxId: string,
+    expectedRevision: number,
+    expectedDeliveredSequence: number,
+  ):
+    | { released: true; target: WakeTargetState; revision: number }
+    | { released: false; reason: 'superseded' | 'settled'; target: WakeTargetState } {
+    const id = normalizeMailboxId(mailboxId);
+    return this.db.write(() => {
+      const previous = this.db.wakeTarget(id);
+      const current = previous ?? defaultWakeTarget(id);
+      const revision = current.bindingRevision ?? 0;
+      const pending = current.pendingDelivery;
+      const originRevision = current.deliveryInDoubt && pending?.bindingRevision === revision
+        ? pending.originRevision ?? pending.bindingRevision
+        : undefined;
+      if (revision !== expectedRevision && originRevision !== expectedRevision) {
+        return { released: false as const, reason: 'superseded' as const, target: structuredClone(current) };
+      }
+      if (current.deliveryInDoubt !== true) {
+        return { released: false as const, reason: 'settled' as const, target: structuredClone(current) };
+      }
+      if (pending?.deliveredSequence !== expectedDeliveredSequence) {
+        return { released: false as const, reason: 'superseded' as const, target: structuredClone(current) };
+      }
+      if (!this.db.hasQueuedItems(id) && !this.db.mailbox(id)?.outstanding) {
+        return { released: false as const, reason: 'settled' as const, target: structuredClone(current) };
+      }
+      const next = validateWakeTarget(mergeWakeTarget(current, {
+        deliveryInDoubt: undefined,
+        pendingDelivery: undefined,
+        pendingWake: true,
+      }));
+      this.db.writeWakeTarget(next, previous);
+      return { released: true as const, target: structuredClone(next), revision: next.bindingRevision ?? 0 };
+    });
+  }
+
   /** Settle only the observed wave; messages arriving during delivery retain their wake. */
   completeWakeDelivery(
     mailboxId: string,

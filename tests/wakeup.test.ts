@@ -135,20 +135,22 @@ function bodyOf(call: CommandRequest): string {
   return String(call.args[call.args.indexOf('--body') + 1]);
 }
 
+function orchestrationSends(calls: readonly CommandRequest[]): CommandRequest[] {
+  return calls.filter(call => call.args[0] === 'orchestration' && call.args[1] === 'send');
+}
+
+function ptyTerminalSends(calls: readonly CommandRequest[]): CommandRequest[] {
+  return calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send');
+}
+
 function terminalSends(calls: readonly CommandRequest[]): CommandRequest[] {
-  return calls.filter(
-    call => (call.args[0] === 'orchestration' && call.args[1] === 'send')
-      || (call.args[0] === 'terminal' && call.args[1] === 'send'),
-  );
+  return orchestrationSends(calls);
 }
 
 function sendsTo(calls: readonly CommandRequest[], handle: string): CommandRequest[] {
-  return terminalSends(calls).filter(call => {
-    if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
-      return String(call.args[call.args.indexOf('--to') + 1]) === handle;
-    }
-    return String(call.args[call.args.indexOf('--terminal') + 1]) === handle;
-  });
+  return orchestrationSends(calls).filter(
+    call => String(call.args[call.args.indexOf('--to') + 1]) === handle,
+  );
 }
 
 function agentLaunches(calls: readonly CommandRequest[]): CommandRequest[] {
@@ -4667,6 +4669,9 @@ test('a removed non-auto-created workspace disarms wake retries but keeps the qu
   const calls: CommandRequest[] = [];
   const runner: CommandRunner = async request => {
     calls.push(request);
+    if (request.cwd && !existsSync(request.cwd) && !(request.args[0] === 'worktree' && request.args[1] === 'ps')) {
+      throw new CommandNotStartedError(`ENOENT: ${request.cwd}`);
+    }
     if (request.args[0] === 'worktree' && request.args[1] === 'ps') {
       return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }) };
     }
@@ -7358,7 +7363,7 @@ test('rotate, spawn-unbound, and orca-spawn default launches use native agent la
   assert.match(textOf(spawnSends[0]), /task:native-spawn/);
 });
 
-test('custom interactiveCommand and sessionId resume retain terminal create plus terminal send path', async t => {
+test('custom interactiveCommand and sessionId resume retain terminal create plus queued orchestration send', async t => {
   for (const mode of ['custom-command', 'session-resume'] as const) {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -7385,7 +7390,8 @@ test('custom interactiveCommand and sessionId resume retain terminal create plus
     assert.equal(delivered.woke, true, delivered.reason);
     assert.equal(agentLaunches(state.calls).length, 0);
     assert.equal(state.calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'create').length, 1);
-    assert.equal(terminalSends(state.calls).length, 1);
+    assert.equal(orchestrationSends(state.calls).length, 1);
+    assert.equal(ptyTerminalSends(state.calls).length, 0);
   }
 });
 

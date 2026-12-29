@@ -844,11 +844,11 @@ export async function checkOrcaWorkspaceIdle(
   return { idle: true, reason: undefined };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function tryParseOrcaJson(text?: string): unknown {
+export function tryParseOrcaJson(text?: string): unknown {
   if (typeof text !== 'string') return undefined;
   const trimmed = text.trim();
   if (!trimmed) return undefined;
@@ -1263,15 +1263,40 @@ export async function sendOrcaTerminalText(
 ): Promise<void> {
   const args = ['terminal', 'send', '--terminal', terminalHandle, '--text', singleLine(text), '--enter', '--json'];
   const mutationRunner = orcaMutationRunner(runner, options.cwd);
+  const parseRefusal = (parsed: unknown): OrcaTerminalSendRefusedError | undefined => {
+    if (!isRecord(parsed)) return undefined;
+    const send = isRecord(parsed.result) ? parsed.result.send : undefined;
+    if (isRecord(send) && send.accepted === false) {
+      return new OrcaTerminalSendRefusedError(typeof send.refusedReason === 'string' ? send.refusedReason : undefined);
+    }
+    if (parsed.ok === false && isRecord(parsed.error) && isRecord(parsed.error.data) && parsed.error.data.effectsApplied === false) {
+      return new OrcaTerminalSendRefusedError(typeof parsed.error.code === 'string' && parsed.error.code.trim() ? parsed.error.code.trim() : undefined);
+    }
+    return undefined;
+  };
   const sendOnce = async (request: CommandRequest): Promise<void> => {
-    const output = await checkedCommand(mutationRunner, request);
+    let output;
+    try {
+      output = await checkedCommand(mutationRunner, request);
+    } catch (error) {
+      const failed = error as { stdout?: unknown; exitCode?: unknown } | null;
+      const refusal = typeof failed?.exitCode === 'number' && failed.exitCode !== 0 && typeof failed.stdout === 'string'
+        ? parseRefusal(tryParseOrcaJson(failed.stdout)) : undefined;
+      if (refusal) throw refusal;
+      throw error;
+    }
     const parsed = JSON.parse(output.stdout);
+    const refusal = parseRefusal(parsed);
+    if (refusal) throw refusal;
     if (parsed?.ok === false) throw new Error('Orca terminal send failed');
   };
   try {
     await sendOnce({ command, args, cwd: options.cwd, signal: options.signal });
   } catch (error) {
-    if (error instanceof SyntaxError || !String(error).includes('no_active_sender_terminal')) throw error;
+    const canUseSelf = error instanceof OrcaTerminalSendRefusedError
+      ? error.refusedReason === 'no_active_sender_terminal'
+      : !(error instanceof SyntaxError) && String(error).includes('no_active_sender_terminal');
+    if (!canUseSelf) throw error;
     await sendOnce({
       command, args: [...args, '--allow-self'], cwd: options.cwd, signal: options.signal,
       env: { ...process.env, ORCA_TERMINAL_ID: terminalHandle },
@@ -1282,6 +1307,7 @@ export async function sendOrcaTerminalText(
 /** Shared single-retry JSON command helper for Orca mutation primitives (`--retry-request` / `--retry-launch`). */
 export async function runRetryableOrcaJsonCommand<TClassification extends {
   refusal?: Error;
+  replayProvenPreEffect?: boolean;
   retryId?: string;
   requestId?: string;
 }>(options: {
@@ -1356,6 +1382,8 @@ export async function runRetryableOrcaJsonCommand<TClassification extends {
       throw new Error(`${options.label} retry failed (${options.retryFlag ?? 'requestId'}=${firstId}): ${retryError instanceof Error ? retryError.message : String(retryError)}`, { cause: retryError });
     });
     if (!retry.ok) {
+      // Only surface a pre-effect refusal from replay when Orca authoritatively proved the original request had effectsApplied:false.
+      if (retry.refusal && retry.replayProvenPreEffect === true) throw retry.refusal;
       throw new Error(`${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${retry.requestId ?? firstId}): ${retry.detail}`, retry.cause !== undefined ? { cause: retry.cause } : undefined);
     }
     attempt = retry;
@@ -1371,7 +1399,7 @@ const PRE_EFFECT_ORCHESTRATION_SEND_CODES = new Set([
 
 /**
  * Single queued wakeup delivery primitive for Orca terminals and Runs via native
- * `orca orchestration send --from dealer --to <recipient> --delivery queue`.
+ * `orca orchestration send --from dealer --to <recipient> --type handoff --delivery queue`.
  * Replays at most once with `--retry-request` on transient errors; never falls back to `terminal send`.
  */
 export async function sendOrcaOrchestrationWakeup(
@@ -1386,7 +1414,7 @@ export async function sendOrcaOrchestrationWakeup(
     runner, command, cwd: options.cwd, worktreeId: options.worktreeId, signal: options.signal,
     label: 'Orca orchestration send',
     buildArgs: retryId => [
-      'orchestration', 'send', '--from', 'dealer', '--to', recipient, '--delivery', 'queue',
+      'orchestration', 'send', '--from', 'dealer', '--to', recipient, '--type', 'handoff', '--delivery', 'queue',
       '--subject', singleLine(subject), '--body', singleLine(body),
       ...(retryId ? ['--retry-request', retryId] : []), '--json',
     ],
@@ -1394,11 +1422,14 @@ export async function sendOrcaOrchestrationWakeup(
       if (!isRecord(payload) || payload.ok !== false || !isRecord(payload.error)) return {};
       const code = typeof payload.error.code === 'string' && payload.error.code.trim() ? payload.error.code.trim() : undefined;
       const data = isRecord(payload.error.data) ? payload.error.data : undefined;
-      if (data?.effectsApplied === false || (data?.effectsApplied !== true && code && PRE_EFFECT_ORCHESTRATION_SEND_CODES.has(code))) {
+      if (data?.effectsApplied === false && code !== 'retry_not_replayable') {
+        return { refusal: new OrcaTerminalSendRefusedError(code), replayProvenPreEffect: true };
+      }
+      if (data?.effectsApplied !== true && code && PRE_EFFECT_ORCHESTRATION_SEND_CODES.has(code)) {
         return { refusal: new OrcaTerminalSendRefusedError(code) };
       }
-      const requestId = [data?.orchestrationRequestId, data?.requestId, payload.error.orchestrationRequestId]
-        .find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim();
+      const requestId = typeof data?.orchestrationRequestId === 'string' && data.orchestrationRequestId.trim()
+        ? data.orchestrationRequestId.trim() : undefined;
       return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
     },
   });

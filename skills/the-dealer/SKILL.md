@@ -324,7 +324,7 @@ data is migrated once into the `default` mailbox on startup.
 Executors durably enqueue mail and record a `wakeTarget` before notifying an
 Orca session. `WakeupRedriveService` is the only wakeup owner. On new mail and
 on a timer it re-reads `mailbox.sqlite` and delivers exactly one single-line
-pointer via Orca's native queued delivery (`orca orchestration send --from dealer --to <handle|run:id> --delivery queue` for terminals/runs, or `orca agent send` without `--now` for structured chat):
+pointer via Orca's native queued delivery (`orca orchestration send --from dealer --to <handle|run:id> --type handoff --delivery queue` for terminals/runs, or `orca agent send` without `--now` for structured chat):
 
 ```text
 You have N Dealer message(s) in <mailbox> [hint]. Run `dealer inbox check --mailbox <mailbox> --json`.

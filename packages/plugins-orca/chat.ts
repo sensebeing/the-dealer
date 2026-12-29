@@ -10,12 +10,14 @@ import {
   classifyOrcaAgentActivity,
   createOrcaWorktreeQuiescenceHelper,
   extractLaunchOperationId,
+  isRecord,
   matchesOrcaAgentIdentity,
   NATIVE_ORCA_AGENTS,
   OrcaTerminalLaunchRejectedError,
   OrcaTerminalSendRefusedError,
   readOrcaWorkspaceSnapshot,
   runRetryableOrcaJsonCommand,
+  tryParseOrcaJson,
 } from './workspace.ts';
 import type { OrcaAgentActivityRow, OrcaIdleResult, SupportedOrcaAgent } from './workspace.ts';
 
@@ -29,10 +31,6 @@ export function parseOrcaSurface(value: unknown): OrcaSurface | undefined {
   if (value === undefined) return undefined;
   if (isOrcaSurface(value)) return value;
   throw new Error(`Invalid Orca surface: ${String(value)} (expected 'terminal' or 'chat')`);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /** Single owner of canonical Orca chat session IDs (bare UUID/token without address or tab prefix). */
@@ -131,25 +129,6 @@ function parseOrcaChatRow(value: unknown): OrcaChatAgentRow | undefined {
   };
 }
 
-function tryParseJson(text?: string): unknown {
-  if (typeof text !== 'string') return undefined;
-  const trimmed = text.trim();
-  if (!trimmed) return undefined;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return undefined;
-  }
-}
-
-function extractCommandStdoutFromError(error: unknown): string | undefined {
-  if (!isRecord(error)) return undefined;
-  if (typeof error.stdout === 'string' && error.exitCode !== null) {
-    return error.stdout;
-  }
-  return undefined;
-}
-
 /** Read structured chat session locations via `orca agent show`; returns `undefined` only for `agent_unknown`. */
 export async function readOrcaAgentShow(
   runner: CommandRunner,
@@ -171,13 +150,14 @@ export async function readOrcaAgentShow(
     });
   } catch (error) {
     if (error instanceof CommandNotStartedError) throw error;
-    const parsed = tryParseJson(extractCommandStdoutFromError(error));
+    const stdout = isRecord(error) && error.exitCode !== null && typeof error.stdout === 'string' ? error.stdout : undefined;
+    const parsed = tryParseOrcaJson(stdout);
     if (isRecord(parsed) && parsed.ok === false && isRecord(parsed.error) && parsed.error.code === 'agent_unknown') {
       return undefined;
     }
     throw error;
   }
-  const parsed = tryParseJson(output.stdout);
+  const parsed = tryParseOrcaJson(output.stdout);
   if (isRecord(parsed) && parsed.ok === false && isRecord(parsed.error) && parsed.error.code === 'agent_unknown') {
     return undefined;
   }
@@ -221,7 +201,7 @@ export async function listOrcaWorkspaceChats(
   advisory = false,
   worktreeId?: string,
 ): Promise<OrcaChatAgentRow[]> {
-  const raw = tryParseJson(await readOrcaAgentList(runner, command, workspacePath, cwd, signal, advisory, worktreeId));
+  const raw = tryParseOrcaJson(await readOrcaAgentList(runner, command, workspacePath, cwd, signal, advisory, worktreeId));
   if (
     !isRecord(raw) ||
     raw.ok !== true ||
@@ -569,9 +549,7 @@ export async function planOrcaWorkspaceChat(
   options?: {
     worktreeId?: string;
     agent?: SupportedOrcaAgent;
-    preferredSessionId?: string;
     configuredSessionId?: string;
-    dedicatedTab?: boolean;
     excludedSessionIds?: ReadonlySet<string>;
   },
 ): Promise<OrcaWorkspaceChatPlan> {
@@ -585,15 +563,6 @@ export async function planOrcaWorkspaceChat(
     }
     return { kind: 'existing', orcaSessionId: pinned.orcaSessionId, ...(pinned.paneKey ? { paneKey: pinned.paneKey } : {}) };
   }
-  const preferredSessionId = normalizeOrcaSessionId(options?.preferredSessionId);
-  if (preferredSessionId) {
-    const bound = eligible.find(chat => chat.orcaSessionId === preferredSessionId);
-    if (bound) {
-      return { kind: 'existing', orcaSessionId: bound.orcaSessionId, ...(bound.paneKey ? { paneKey: bound.paneKey } : {}) };
-    }
-    if (options?.dedicatedTab) return { kind: 'create' };
-  }
-  if (options?.dedicatedTab) return { kind: 'create' };
   const candidates = eligible
     .filter(chat => !options?.agent || !chat.agent || matchesOrcaAgentIdentity(chat.agent, options.agent))
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
@@ -684,11 +653,13 @@ export async function sendOrcaChatMessage(
     label: 'Orca agent send',
     buildArgs: retryId => ['agent', 'send', address, line, ...(retryId ? ['--retry-request', retryId] : []), '--json'],
     classifyError: payload => {
-      const refusal = classifyChatSendRefusal(payload);
-      if (refusal) return { refusal };
-      const requestId = extractChatSendRequestId(payload);
       const code = isRecord(payload) && isRecord(payload.error) && typeof payload.error.code === 'string'
         ? payload.error.code : undefined;
+      const refusal = code === 'retry_not_replayable' ? undefined : classifyChatSendRefusal(payload);
+      const replayProvenPreEffect = code !== 'retry_not_replayable' && isRecord(payload) && payload.ok === false
+        && isRecord(payload.error) && isRecord(payload.error.data) && payload.error.data.effectsApplied === false;
+      if (refusal) return { refusal, replayProvenPreEffect };
+      const requestId = extractChatSendRequestId(payload);
       return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
     },
   });
@@ -738,7 +709,7 @@ export async function waitOrcaChatTurn(
       exitCode: error.exitCode,
     };
   }
-  const parsed = tryParseJson(waited.stdout);
+  const parsed = tryParseOrcaJson(waited.stdout);
   const result = isRecord(parsed) && isRecord(parsed.result) ? parsed.result : undefined;
   const status = typeof result?.status === 'string' ? result.status : undefined;
   const successfulExit = waited.exitCode === undefined || waited.exitCode === 0;
