@@ -276,6 +276,7 @@ export async function launchNativeOrcaAgentChat(
       if (!operationId) return { refusal: new OrcaTerminalLaunchRejectedError(`${command} rejected agent chat launch`) };
       return { requestId: operationId, retryId: operationId };
     },
+    extractSuccessRequestId: extractLaunchOperationId,
   });
   const result = isRecord(parsed.result) ? parsed.result : undefined;
   const outcome = isRecord(result?.outcome) ? result.outcome : undefined;
@@ -561,33 +562,16 @@ export async function planOrcaWorkspaceChat(
 }
 
 const PRE_EFFECT_CHAT_SEND_CODES = new Set([
-  'agent_unknown',
-  'agent_terminal_unsupported',
-  'agent_busy',
-  'chat_not_found',
-  'not_chat',
-  'session_closed',
-  'invalid_argument',
-  'refused',
+  'agent_unknown', 'agent_terminal_unsupported', 'agent_busy', 'chat_not_found', 'not_chat', 'session_closed', 'invalid_argument', 'refused',
 ]);
 
 function extractChatSendRequestId(parsed: unknown): string | undefined {
   if (!isRecord(parsed)) return undefined;
   const result = isRecord(parsed.result) ? parsed.result : undefined;
-  const receipt = isRecord(result?.receipt) ? result.receipt : undefined;
-  const mutation = isRecord(result?.mutation) ? result.mutation : undefined;
-  const send = isRecord(result?.send) ? result.send : undefined;
   const error = isRecord(parsed.error) ? parsed.error : undefined;
-  const errorData = isRecord(error?.data) ? error.data : undefined;
-  for (const candidate of [
-    receipt?.requestId,
-    mutation?.requestId,
-    result?.requestId,
-    send?.requestId,
-    errorData?.requestId,
-    error?.requestId,
-  ]) {
-    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  for (const container of [result?.receipt, result?.mutation, result, result?.send, error?.data, error]) {
+    const id = isRecord(container) ? container.requestId : undefined;
+    if (typeof id === 'string' && id.trim()) return id.trim();
   }
   return undefined;
 }
@@ -643,6 +627,7 @@ export async function sendOrcaChatMessage(
     label: 'Orca agent send',
     buildArgs: retryId => ['agent', 'send', address, line, ...(retryId ? ['--retry-request', retryId] : []), '--json'],
     classifyError: classifyChatSendError,
+    extractSuccessRequestId: extractChatSendRequestId,
   });
 
   const result = isRecord(parsed.result) ? parsed.result : undefined;

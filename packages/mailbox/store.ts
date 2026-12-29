@@ -108,8 +108,10 @@ export interface PendingWakeDelivery {
   readonly deliveryToken?: string;
   readonly bindingRevision: number;
   readonly originRevision?: number;
-  readonly deliveredSequence: number;
-  readonly queuedItemIds: readonly string[];
+  /** True for launch fences (no delivered pointer batch); consumer check/ack never clears launch fences. */
+  readonly launch?: true;
+  readonly deliveredSequence?: number;
+  readonly queuedItemIds?: readonly string[];
   readonly pinnedSession?: PinnedSessionMailbox;
 }
 
@@ -616,15 +618,25 @@ function validateWakeTarget(value: unknown): WakeTargetState {
   if (target.driverConfig !== undefined && (!isPlainRecord(target.driverConfig) || !isJsonValue(target.driverConfig))) throw invalidStore();
   if (target.deliveryInDoubt !== undefined && typeof target.deliveryInDoubt !== 'boolean') throw invalidStore();
   const pending = target.pendingDelivery;
-  if (pending !== undefined && (!target.deliveryInDoubt || !isPlainRecord(pending) ||
-      Object.keys(pending).some(key => !['deliveryToken', 'bindingRevision', 'originRevision', 'deliveredSequence', 'queuedItemIds', 'pinnedSession'].includes(key)) ||
-      (pending.deliveryToken !== undefined && !isNonEmptyString(pending.deliveryToken)) ||
-      !isNonNegativeInteger(pending.bindingRevision) || !Number.isSafeInteger(pending.deliveredSequence) ||
-      (pending.originRevision !== undefined &&
-        (!isNonNegativeInteger(pending.originRevision) || pending.originRevision > pending.bindingRevision)) ||
+  if (pending !== undefined) {
+    if (!target.deliveryInDoubt || !isPlainRecord(pending) ||
+        Object.keys(pending).some(key => !['deliveryToken', 'bindingRevision', 'originRevision', 'launch', 'deliveredSequence', 'queuedItemIds', 'pinnedSession'].includes(key)) ||
+        (pending.deliveryToken !== undefined && !isNonEmptyString(pending.deliveryToken)) ||
+        !isNonNegativeInteger(pending.bindingRevision) ||
+        (pending.originRevision !== undefined &&
+          (!isNonNegativeInteger(pending.originRevision) || pending.originRevision > pending.bindingRevision)) ||
+        (pending.launch !== undefined && pending.launch !== true)) throw invalidStore();
+    if (pending.launch === true) {
+      if (pending.deliveredSequence !== undefined || pending.queuedItemIds !== undefined || pending.pinnedSession !== undefined) {
+        throw invalidStore();
+      }
+    } else if (
+      typeof pending.deliveredSequence !== 'number' || !Number.isSafeInteger(pending.deliveredSequence) ||
       pending.deliveredSequence < -1 || !Array.isArray(pending.queuedItemIds) ||
       !Array.from(pending.queuedItemIds).every(isNonEmptyString) ||
-      (pending.pinnedSession !== undefined && !validPinnedSession(pending.pinnedSession, target.mailboxId)))) throw invalidStore();
+      (pending.pinnedSession !== undefined && !validPinnedSession(pending.pinnedSession, target.mailboxId))
+    ) throw invalidStore();
+  }
   if (typeof target.coalesceMs !== 'number' || !Number.isFinite(target.coalesceMs) || target.coalesceMs < 0) throw invalidStore();
   if (!isNonNegativeInteger(target.completedWaves) || !isNonNegativeInteger(target.attemptCount)) throw invalidStore();
   if (typeof target.pendingWake !== 'boolean') throw invalidStore();
@@ -1316,7 +1328,6 @@ export class MailboxStore {
   private readonly outbox?: OutboxStore;
   private readonly readConsumedSequence?: MailboxStoreOptions['readConsumedSequence'];
   private readonly events = new EventEmitter();
-  private readonly activeLaunchTokens = new Map<string, string>();
   private readonly db: MailboxSqliteBackend;
 
   /** Open a durable snapshot without creating state for an unused mailbox. */
@@ -1549,11 +1560,22 @@ export class MailboxStore {
     return result;
   }
 
-  private matchingPendingDelivery(target: WakeTargetState, consumedItemIds: readonly string[]): PendingWakeDelivery | undefined {
+  private matchingPendingDelivery(
+    target: WakeTargetState,
+    consumedItemIds: readonly string[],
+  ): (PendingWakeDelivery & { deliveredSequence: number; queuedItemIds: readonly string[] }) | undefined {
     const pending = target.pendingDelivery;
-    if (target.deliveryInDoubt && pending?.queuedItemIds.length && (target.bindingRevision ?? 0) === pending.bindingRevision) {
+    if (
+      target.deliveryInDoubt &&
+      pending?.launch !== true &&
+      pending?.deliveredSequence !== undefined &&
+      pending.queuedItemIds?.length &&
+      (target.bindingRevision ?? 0) === pending.bindingRevision
+    ) {
       const consumed = new Set(consumedItemIds);
-      if (pending.queuedItemIds.some(id => consumed.has(id))) return pending;
+      if (pending.queuedItemIds.some(id => consumed.has(id))) {
+        return pending as PendingWakeDelivery & { deliveredSequence: number; queuedItemIds: readonly string[] };
+      }
     }
     return undefined;
   }
@@ -1841,7 +1863,6 @@ export class MailboxStore {
         };
       }
       this.db.writeWakeTarget(next, previous);
-      if (!next.deliveryInDoubt) this.activeLaunchTokens.delete(id);
       notify = current.pendingWake || next.pendingWake || Boolean(current.deliveryInDoubt) !== Boolean(next.deliveryInDoubt);
       return structuredClone(next);
     });
@@ -1882,22 +1903,25 @@ export class MailboxStore {
         }
       }
       const deliveryToken = randomUUID();
-      const pendingDelivery = options.deliveredSequence !== undefined ? {
+      const pendingDelivery: PendingWakeDelivery = options.deliveredSequence !== undefined ? {
         deliveryToken,
         deliveredSequence: options.deliveredSequence,
         ...(options.pinnedSession !== undefined ? { pinnedSession: options.pinnedSession } : {}),
         bindingRevision: revision,
         originRevision: revision,
         queuedItemIds: this.db.items({ mailboxId: id, status: 'queued', throughSequence: options.deliveredSequence }).map(item => item.id),
-      } : undefined;
+      } : {
+        deliveryToken,
+        launch: true,
+        bindingRevision: revision,
+        originRevision: revision,
+      };
       const next = validateWakeTarget(mergeWakeTarget(current, {
         deliveryInDoubt: true, pendingWake: false,
         lastWakeError: 'External wake delivery outcome is not yet confirmed',
         pendingDelivery,
       }));
       this.db.writeWakeTarget(next, previous);
-      if (pendingDelivery === undefined) this.activeLaunchTokens.set(id, deliveryToken);
-      else this.activeLaunchTokens.delete(id);
       return { kind: 'fenced', target: structuredClone(next), deliveryToken };
     });
     if (result.kind === 'fenced') this.events.emit('target', id);
@@ -1915,27 +1939,32 @@ export class MailboxStore {
     return result.kind === 'fenced' ? result.target : undefined;
   }
 
-  /** Commit only against the binding that authorized this launch. */
+  /** Commit only against the binding and fence witness that authorized this launch. */
   commitWakeLaunch(
     mailboxId: string,
     expectedRevision: number,
     buildPatch: (lockedCurrent: WakeTargetState) => Partial<WakeTargetState>,
+    deliveryToken?: string,
   ): { committed: boolean; target: WakeTargetState } {
     const id = normalizeMailboxId(mailboxId);
+    let notify = false;
     const result = this.db.write(() => {
       const previous = this.db.wakeTarget(id);
       const current = previous ?? defaultWakeTarget(id);
+      if (deliveryToken !== undefined && (!current.deliveryInDoubt || current.pendingDelivery?.deliveryToken !== deliveryToken)) {
+        return { committed: false, target: structuredClone(current) };
+      }
       const committed = (current.bindingRevision ?? 0) === expectedRevision;
       const patch = committed ? buildPatch(structuredClone(current)) : { attemptCount: 0, earliestWakeAt: 0 };
       let next = validateWakeTarget(mergeWakeTarget(current, {
-        ...patch, deliveryInDoubt: undefined, pendingWake: true, lastWakeError: undefined,
+        ...patch, deliveryInDoubt: undefined, pendingDelivery: undefined, pendingWake: true, lastWakeError: undefined,
       }));
       if (committed) next = { ...next, bindingRevision: Math.max(next.bindingRevision ?? 0, expectedRevision + 1) };
       this.db.writeWakeTarget(next, previous);
-      this.activeLaunchTokens.delete(id);
+      if (!committed) notify = true;
       return { committed, target: structuredClone(next) };
     });
-    if (!result.committed) this.events.emit('target', id);
+    if (notify) this.events.emit('target', id);
     return result;
   }
 
@@ -1952,16 +1981,14 @@ export class MailboxStore {
       const revision = current.bindingRevision ?? 0;
       if (current.deliveryInDoubt === true) {
         const pending = current.pendingDelivery;
-        const ownsFence = pending !== undefined
-          ? Boolean(deliveryToken) && pending.deliveryToken === deliveryToken &&
-            (expectedRevision === undefined || pending.bindingRevision === expectedRevision || pending.originRevision === expectedRevision)
-          : Boolean(deliveryToken) && this.activeLaunchTokens.get(id) === deliveryToken;
+        const ownsFence =
+          Boolean(deliveryToken) &&
+          pending?.deliveryToken === deliveryToken &&
+          (expectedRevision === undefined || pending.bindingRevision === expectedRevision || pending.originRevision === expectedRevision);
         if (!ownsFence) {
           return { superseded: true, target: structuredClone(current) };
         }
-        const rebound = expectedRevision !== undefined && revision !== expectedRevision &&
-          (pending === undefined || pending.bindingRevision !== revision);
-        this.activeLaunchTokens.delete(id);
+        const rebound = expectedRevision !== undefined && revision !== expectedRevision && pending.bindingRevision !== revision;
         const attemptCount = rebound ? 0 : current.attemptCount + 1;
         const next = validateWakeTarget(mergeWakeTarget(current, {
           ...(rebound ? {} : patch), pendingWake: true, deliveryInDoubt: undefined, pendingDelivery: undefined,
@@ -2048,11 +2075,9 @@ export class MailboxStore {
       const previous = this.db.wakeTarget(id);
       const current = previous ?? defaultWakeTarget(id);
       if (deliveryToken !== undefined) {
-        if (!current.deliveryInDoubt) return structuredClone(current);
-        const ownsFence = current.pendingDelivery !== undefined
-          ? current.pendingDelivery.deliveryToken === deliveryToken
-          : this.activeLaunchTokens.get(id) === deliveryToken;
-        if (!ownsFence) return structuredClone(current);
+        if (!current.deliveryInDoubt || current.pendingDelivery?.deliveryToken !== deliveryToken) {
+          return structuredClone(current);
+        }
       }
       const next = validateWakeTarget(mergeWakeTarget(current, {
         deliveryInDoubt: true, pendingWake: false, earliestWakeAt: 0,
@@ -2061,7 +2086,6 @@ export class MailboxStore {
         attemptCount: current.attemptCount + 1, lastWakeError: String(error),
       }));
       this.db.writeWakeTarget(next, previous);
-      this.activeLaunchTokens.delete(id);
       updated = true;
       return structuredClone(next);
     });
@@ -2084,7 +2108,6 @@ export class MailboxStore {
           ...target, deliveryInDoubt: undefined, lastWakeError: undefined,
           pendingDelivery: undefined, pendingWake, attemptCount: 0, earliestWakeAt: 0,
         }, target);
-        this.activeLaunchTokens.delete(id);
         cleared.push(id);
         if (pendingWake) woke.push(id);
       }
@@ -2114,6 +2137,7 @@ export class MailboxStore {
       const pending = current.pendingDelivery;
       const witnessMatches =
         Boolean(deliveryToken) &&
+        pending?.launch !== true &&
         pending?.deliveryToken === deliveryToken &&
         pending.deliveredSequence === expectedDeliveredSequence &&
         (pending.bindingRevision === expectedRevision || pending.originRevision === expectedRevision);
@@ -2132,7 +2156,6 @@ export class MailboxStore {
           lastWakeError: undefined,
         }));
         this.db.writeWakeTarget(next, previous);
-        this.activeLaunchTokens.delete(id);
         notify = true;
         return { released: false as const, reason: 'superseded' as const, target: structuredClone(next) };
       }
@@ -2144,7 +2167,6 @@ export class MailboxStore {
           lastWakeError: undefined,
         }));
         this.db.writeWakeTarget(next, previous);
-        this.activeLaunchTokens.delete(id);
         return { released: false as const, reason: 'settled' as const, target: structuredClone(next) };
       }
       const next = validateWakeTarget(mergeWakeTarget(current, {
@@ -2153,7 +2175,6 @@ export class MailboxStore {
         pendingWake: true,
       }));
       this.db.writeWakeTarget(next, previous);
-      this.activeLaunchTokens.delete(id);
       return { released: true as const, target: structuredClone(next), revision: next.bindingRevision ?? 0 };
     });
     if (notify) this.events.emit('target', id);
@@ -2169,6 +2190,7 @@ export class MailboxStore {
       | ((lockedCurrent: WakeTargetState, context: CompleteWakeDeliveryContext) => Partial<WakeTargetState>) = {},
     pinnedSession?: PinnedSessionMailbox,
     expectedRevision?: number,
+    deliveryToken?: string,
   ): WakeTargetState & { superseded?: boolean } {
     const id = normalizeMailboxId(mailboxId);
     let pinnedWakeMailbox: string | undefined;
@@ -2178,17 +2200,19 @@ export class MailboxStore {
       const current = previous ?? defaultWakeTarget(id);
       const revision = current.bindingRevision ?? 0;
       const pending = current.pendingDelivery;
+      if (deliveryToken !== undefined && (!current.deliveryInDoubt || pending?.deliveryToken !== deliveryToken)) {
+        return { ...structuredClone(current), superseded: true };
+      }
       const currentOrigin = current.deliveryInDoubt && pending?.bindingRevision === revision
         ? pending.originRevision ?? pending.bindingRevision : undefined;
       if (expectedRevision !== undefined && revision !== expectedRevision && currentOrigin !== expectedRevision) {
         if (currentOrigin !== undefined) return { ...structuredClone(current), superseded: true };
         const hasQueued = this.db.hasQueuedItems(id);
         const next = validateWakeTarget(mergeWakeTarget(current, {
-          deliveryInDoubt: undefined, lastWakeError: undefined,
+          deliveryInDoubt: undefined, pendingDelivery: undefined, lastWakeError: undefined,
           pendingWake: Boolean(current.pendingWake || hasQueued), attemptCount: 0, earliestWakeAt: 0,
         }));
         this.db.writeWakeTarget(next, previous);
-        this.activeLaunchTokens.delete(id);
         notify = next.pendingWake || Boolean(current.deliveryInDoubt);
         return Object.assign(structuredClone(next), { superseded: true });
       }
@@ -2225,7 +2249,6 @@ export class MailboxStore {
       deliveryInDoubt: undefined, pendingDelivery: undefined,
     }));
     this.db.writeWakeTarget(target, previous);
-    this.activeLaunchTokens.delete(current.mailboxId);
     const pinnedWakeMailbox = pinnedSession && this.pinDeliveredThreads(current, deliveredSequence, pinnedSession);
     return { target, pinnedWakeMailbox };
   }

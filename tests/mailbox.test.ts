@@ -928,7 +928,12 @@ test('launch and retirement fences require operator reconciliation even after le
     const lease = store.check({ mailboxId });
     assert.ok(lease.deliveryId);
     assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, true);
-    assert.equal(store.getWakeTarget(mailboxId)?.pendingDelivery, undefined);
+    if (mailboxId === 'launch') {
+      assert.equal(store.getWakeTarget(mailboxId)?.pendingDelivery?.launch, true);
+      assert.equal(store.getWakeTarget(mailboxId)?.pendingDelivery?.deliveredSequence, undefined);
+    } else {
+      assert.equal(store.getWakeTarget(mailboxId)?.pendingDelivery, undefined);
+    }
     store.ack(lease.deliveryId, mailboxId);
     assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, true);
     assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, false);

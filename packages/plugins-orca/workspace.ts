@@ -1321,12 +1321,17 @@ export async function runRetryableOrcaJsonCommand<TClassification extends {
   selector?: string;
   requireOkTrue?: boolean;
   classifyError: (parsed: unknown, detail?: string) => TClassification;
+  extractSuccessRequestId?: (parsed: Record<string, unknown>) => string | undefined;
 }): Promise<Record<string, unknown>> {
   const mutationRunner = orcaMutationRunner(options.runner, options.cwd, options.worktreeId);
   const errorDetailOf = (parsed: unknown, stderr?: string): string => {
     const err = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
     const msg = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : undefined;
     return msg ?? (typeof stderr === 'string' && stderr.trim() ? stderr.trim() : '');
+  };
+  const throwIfAmbiguous = (source: unknown): void => {
+    const ambiguous = options.selector ? parseOrcaSelectorAmbiguousError(source, options.selector) : undefined;
+    if (ambiguous) throw ambiguous;
   };
   const runOnce = async (retryId?: string) => {
     let output: Awaited<ReturnType<CommandRunner>>;
@@ -1336,10 +1341,7 @@ export async function runRetryableOrcaJsonCommand<TClassification extends {
       if (error instanceof CommandNotStartedError || error instanceof OrcaTerminalSendRefusedError || error instanceof OrcaTerminalLaunchRejectedError) {
         throw error;
       }
-      if (options.selector) {
-        const ambiguous = parseOrcaSelectorAmbiguousError(error, options.selector);
-        if (ambiguous) throw ambiguous;
-      }
+      throwIfAmbiguous(error);
       const failed = error as { stdout?: unknown; stderr?: unknown; exitCode?: unknown } | null;
       const parsed = typeof failed?.stdout === 'string' && failed.exitCode !== null ? tryParseOrcaJson(failed.stdout) : undefined;
       if (parsed === undefined && options.selector) throw error;
@@ -1347,10 +1349,7 @@ export async function runRetryableOrcaJsonCommand<TClassification extends {
         || (error instanceof Error ? error.message : String(error));
       return { ok: false as const, ...options.classifyError(parsed, detail), detail, cause: error };
     }
-    if (options.selector) {
-      const ambiguous = parseOrcaSelectorAmbiguousError(output.stdout, options.selector);
-      if (ambiguous) throw ambiguous;
-    }
+    throwIfAmbiguous(output.stdout);
     const parsed = tryParseOrcaJson(output.stdout);
     const detail = errorDetailOf(parsed, output.stderr);
     const classified = options.classifyError(parsed, detail);
@@ -1385,6 +1384,10 @@ export async function runRetryableOrcaJsonCommand<TClassification extends {
         throw retry.refusal;
       }
       throw new Error(`${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${retry.requestId ?? firstId}): ${retry.detail}`, retry.cause !== undefined ? { cause: retry.cause } : undefined);
+    }
+    const receiptId = options.extractSuccessRequestId?.(retry.parsed);
+    if (receiptId && receiptId !== firstId) {
+      throw new Error(`${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${firstId} != ${receiptId}): replay receipt ID mismatch`);
     }
     attempt = retry;
   }
@@ -1432,6 +1435,12 @@ export async function sendOrcaOrchestrationWakeup(
         return { requestId, refusal: new OrcaTerminalSendRefusedError(code) };
       }
       return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
+    },
+    extractSuccessRequestId: payload => {
+      const res = isRecord(payload.result) ? payload.result : undefined;
+      const receipt = isRecord(res?.receipt) ? res.receipt : undefined;
+      const id = res?.orchestrationRequestId ?? receipt?.orchestrationRequestId ?? res?.requestId ?? receipt?.requestId;
+      return typeof id === 'string' && id.trim() ? id.trim() : undefined;
     },
   });
   const messageId = isRecord(parsed.result) && typeof parsed.result.messageId === 'string'

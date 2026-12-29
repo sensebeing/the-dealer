@@ -739,7 +739,6 @@ export async function launchFencedOrcaWorkspaceTerminal(
   const isChat = options.surface === 'chat';
   const resumeSessionId = options.resetCompletedWaves ? undefined : options.sessionId;
   const expectedRevision = options.expectedRevision ?? store.getWakeTarget(mailboxId)?.bindingRevision ?? 0;
-  let launchFenced = false;
   let deliveryToken: string | undefined;
   try {
     const useNativeLaunch = !isChat && !options.shellTerminalHandle && canUseNativeOrcaAgentLaunch({
@@ -757,7 +756,6 @@ export async function launchFencedOrcaWorkspaceTerminal(
     }
     const fenced = fence.target;
     deliveryToken = fence.deliveryToken;
-    launchFenced = true;
     const retiredCompletedWaves = fenced.completedWaves;
     let handle = '';
     let orcaSessionId: string | undefined;
@@ -791,10 +789,10 @@ export async function launchFencedOrcaWorkspaceTerminal(
           : { handle }),
         resetCompletedWaves: options.resetCompletedWaves,
         retiredCompletedWaves,
-      }));
+      }), deliveryToken);
     return { handle, orcaSessionId, paneKey, raw, ...settled, target: readOrcaWakeTarget(settled.target) };
   } catch (error) {
-    if (launchFenced) {
+    if (deliveryToken !== undefined) {
       const current = store.getWakeTarget(mailboxId);
       if (!current?.deliveryInDoubt) {
         throw new SettledWakeLaunchError(
@@ -886,7 +884,6 @@ export async function deliverSpawnedOrcaTerminalWakeup(
   options: { signal?: AbortSignal; now?: number } = {},
 ): Promise<{ pointer?: string; terminalHandle?: string; orcaSessionId?: string; sent: boolean }> {
   const now = options.now ?? Date.now();
-  let deliveryBegun = false;
   let deliveryToken: string | undefined;
   let expectedRevision = 0;
   let terminalHandle: string | undefined;
@@ -917,7 +914,6 @@ export async function deliverSpawnedOrcaTerminalWakeup(
     const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle, orcaSessionId);
     const fence = store.tryBeginWakeDelivery(mailboxId, expectedRevision, { deliveredSequence, pinnedSession });
     if (fence.kind !== 'fenced') return { ...targetRef, sent: false };
-    deliveryBegun = true;
     deliveryToken = fence.deliveryToken;
     let sentRequestId: string | undefined;
     if (isChat) {
@@ -940,11 +936,12 @@ export async function deliverSpawnedOrcaTerminalWakeup(
       Object.keys(patchDriverConfig).length > 0 ? { driverConfig: patchDriverConfig } : {},
       pinnedSession,
       expectedRevision,
+      deliveryToken,
     );
     return { pointer, ...targetRef, sent: !completed.superseded };
   } catch (error) {
     const current = store.getWakeTarget(mailboxId);
-    if (deliveryBegun && !current?.deliveryInDoubt) {
+    if (deliveryToken !== undefined && !current?.deliveryInDoubt) {
       const currentCfg = current?.driver === 'orca-terminal' ? readOrcaDriverConfig(current) : undefined;
       const sameTarget = orcaSessionId
         ? normalizeOrcaSessionId(currentCfg?.orcaSessionId) === orcaSessionId
@@ -957,7 +954,7 @@ export async function deliverSpawnedOrcaTerminalWakeup(
         sent: confirmed,
       };
     }
-    if (deliveryBegun) {
+    if (deliveryToken !== undefined) {
       settleOrcaWakeDeliveryFailure(store, mailboxId, error, now, expectedRevision, deliveryToken);
     } else if (!current?.deliveryInDoubt) {
       store.deferWakeAttempt(mailboxId, expectedRevision, error, now);
@@ -1579,7 +1576,6 @@ class OrcaWakeDelivery {
   async run(context: WakeupDriverContext): Promise<WakeupDriverOutcome> {
     const { mailboxId, preview } = context;
     let activeRevision = context.target.bindingRevision ?? 0;
-    let deliveryBegun = false;
     let deliveryToken: string | undefined;
     let lastDeliveredSequence: number | undefined;
     let deliveredPendingDisplayName: string | undefined;
@@ -1761,7 +1757,6 @@ class OrcaWakeDelivery {
         const pinnedSession = pinnedOrcaDeliverySession(target, terminalHandle, orcaSessionId);
         const fence = this.store.tryBeginWakeDelivery(mailboxId, activeRevision, { deliveredSequence, pinnedSession });
         if (fence.kind !== 'fenced') return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
-        deliveryBegun = true;
         deliveryToken = fence.deliveryToken;
         lastDeliveredSequence = deliveredSequence;
         deliveredPendingDisplayName = target.workspaceDisplayName;
@@ -1806,6 +1801,7 @@ class OrcaWakeDelivery {
           Object.keys(completionDriverPatch).length > 0 ? { driverConfig: completionDriverPatch } : {},
           pinnedSession,
           activeRevision,
+          deliveryToken,
         );
         if (completed.superseded) return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
         return { kind: 'delivered', pointer, rotated, ...(warning !== undefined ? { warning } : {}) };
@@ -1866,12 +1862,10 @@ class OrcaWakeDelivery {
 
       const releaseRejectedFence = (): WakeupDriverOutcome | undefined => {
         if (lastDeliveredSequence === undefined || !deliveryToken) {
-          deliveryBegun = false;
           deliveryToken = undefined;
           return { kind: 'noop', reason: 'Wake launch superseded by a newer binding' };
         }
         const released = this.store.releaseRejectedWakeDelivery(mailboxId, activeRevision, lastDeliveredSequence, deliveryToken);
-        deliveryBegun = false;
         deliveryToken = undefined;
         lastDeliveredSequence = undefined;
         if (!released.released) {
@@ -2147,7 +2141,7 @@ class OrcaWakeDelivery {
       }
       const current = this.store.getWakeTarget(mailboxId);
       const fenced = current?.deliveryInDoubt === true;
-      if (deliveryBegun && !fenced) {
+      if (deliveryToken !== undefined && !fenced) {
         const currentCfg = current?.driver === 'orca-terminal' ? readOrcaDriverConfig(current) : undefined;
         const sameTarget = deliveredTarget?.orcaSessionId
           ? normalizeOrcaSessionId(currentCfg?.orcaSessionId) === deliveredTarget.orcaSessionId
@@ -2159,7 +2153,7 @@ class OrcaWakeDelivery {
           ? 'Wake delivery already confirmed by consumer' : 'Wake launch superseded by a newer binding' };
       }
       if (fenced) {
-        const superseded = deliveryBegun && settleOrcaWakeDeliveryFailure(this.store, mailboxId, error, this.now(), activeRevision, deliveryToken);
+        const superseded = deliveryToken !== undefined && settleOrcaWakeDeliveryFailure(this.store, mailboxId, error, this.now(), activeRevision, deliveryToken);
         return { kind: 'noop', reason: superseded ? 'Wake launch superseded by a newer binding' : String(error) };
       }
       return { kind: 'defer', reason: String(error), expectedRevision: activeRevision };

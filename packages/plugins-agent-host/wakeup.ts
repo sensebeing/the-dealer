@@ -478,6 +478,7 @@ export async function deliverAgentHostWakeTarget(
       },
       undefined,
       expectedRevision,
+      deliveryToken,
     );
     if (completed.superseded) throw new SettledWakeLaunchError('Wake launch superseded by a newer binding');
     return {

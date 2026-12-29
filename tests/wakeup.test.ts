@@ -7541,10 +7541,11 @@ test('launchNativeOrcaAgentTerminal classifies valid, refusal, and uncertain/inv
       assert.equal(target.deliveryInDoubt, true);
       assert.equal(target.pendingWake, false);
       assert.equal(
-        target.pendingDelivery,
-        undefined,
-        'unconfirmed native launch uses a launch fence without pendingDelivery so batch claims cannot clear it',
+        target.pendingDelivery?.launch,
+        true,
+        'unconfirmed native launch uses a persisted launch witness without deliveredSequence so batch claims cannot clear it',
       );
+      assert.equal(target.pendingDelivery?.deliveredSequence, undefined);
     }
   }
 });
@@ -7597,14 +7598,16 @@ test('unresolved native agent launch stays fenced across consumer check/ack and 
   // Consumer claims and acks the queued batch while the native launch receipt is still pending.
   const inflightTarget = store.getWakeTarget(mailboxId)!;
   assert.equal(inflightTarget.deliveryInDoubt, true);
-  assert.equal(inflightTarget.pendingDelivery, undefined);
+  assert.equal(inflightTarget.pendingDelivery?.launch, true);
+  assert.equal(inflightTarget.pendingDelivery?.deliveredSequence, undefined);
   const lease = store.check({ mailboxId });
   assert.equal(lease.items.length, 1);
   store.ack(lease.deliveryId!, mailboxId);
 
   const afterConsumerAck = store.getWakeTarget(mailboxId)!;
   assert.equal(afterConsumerAck.deliveryInDoubt, true, 'consumer batch check/ack must not clear an unresolved launch fence');
-  assert.equal(afterConsumerAck.pendingDelivery, undefined);
+  assert.equal(afterConsumerAck.pendingDelivery?.launch, true);
+  assert.equal(afterConsumerAck.pendingDelivery?.deliveredSequence, undefined);
   assert.equal(afterConsumerAck.driverConfig?.terminalHandle, 'term-old');
 
   // Native launch receipt is lost/malformed (uncertain outcome with operationId).
@@ -7617,7 +7620,8 @@ test('unresolved native agent launch stays fenced across consumer check/ack and 
 
   const parked = store.getWakeTarget(mailboxId)!;
   assert.equal(parked.deliveryInDoubt, true);
-  assert.equal(parked.pendingDelivery, undefined);
+  assert.equal(parked.pendingDelivery?.launch, true);
+  assert.equal(parked.pendingDelivery?.deliveredSequence, undefined);
   assert.equal(parked.pendingWake, false);
   assert.equal(parked.driverConfig?.terminalHandle, 'term-old');
   assert.equal(store.getWakeTarget('terminal:term-new-1'), undefined);
@@ -7626,7 +7630,8 @@ test('unresolved native agent launch stays fenced across consumer check/ack and 
   const restartedStore = new MailboxStore(store.path);
   const restartedTarget = restartedStore.getWakeTarget(mailboxId)!;
   assert.equal(restartedTarget.deliveryInDoubt, true);
-  assert.equal(restartedTarget.pendingDelivery, undefined);
+  assert.equal(restartedTarget.pendingDelivery?.launch, true);
+  assert.equal(restartedTarget.pendingDelivery?.deliveredSequence, undefined);
   assert.equal(restartedTarget.pendingWake, false);
 
   const restartedService = new WakeupRedriveService({

@@ -6,6 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  CommandNotStartedError,
   MailboxStore,
   OrcaTerminalSendRefusedError,
   WakeupRedriveService,
@@ -1607,5 +1608,245 @@ test('P1-5: orchestration/chat send conserves fence on effectsApplied:true and c
       (err: unknown) => err instanceof Error && !(err instanceof OrcaTerminalSendRefusedError) && /uncertain/i.test(err.message),
     );
     assert.equal(calls, 2);
+  }
+});
+
+test('Pass-3 Invariants 1-4: persisted launch witness across reopen, completeWakeDelivery token CAS, no borrowed store token, and replay receipt ID mismatch fencing', async t => {
+  const root = makeDir(t);
+
+  // 1. Persisted launch witness survives store reopen & explicit unfence: stale T1 cannot commit or reject over T2.
+  {
+    const dbPath = join(root, 'launch-witness.json');
+    const store1 = new MailboxStore(dbPath);
+    store1.enqueue([makeEnvelope('m-launch-1')], {
+      mailboxId: 'stream:launch-wit',
+      wakeTarget: { driver: 'orca-terminal', driverConfig: { terminalHandle: 'term-initial' } },
+    });
+    const rev = store1.getWakeTarget('stream:launch-wit')!.bindingRevision!;
+    const fence1 = store1.tryBeginWakeDelivery('stream:launch-wit', rev);
+    assert.equal(fence1.kind, 'fenced');
+    assert.equal(store1.getWakeTarget('stream:launch-wit')?.pendingDelivery?.launch, true);
+    assert.equal(store1.getWakeTarget('stream:launch-wit')?.pendingDelivery?.deliveryToken, fence1.deliveryToken);
+    // Consumer check/ack must NEVER clear a launch witness.
+    const lease = store1.check({ mailboxId: 'stream:launch-wit' });
+    store1.ack(lease.deliveryId!, 'stream:launch-wit');
+    assert.equal(store1.getWakeTarget('stream:launch-wit')?.deliveryInDoubt, true);
+    store1.close();
+
+    // Reopen SQLite in a fresh MailboxStore instance: persisted launch witness allows T1 to defer cleanly across reopen.
+    const store2 = new MailboxStore(dbPath);
+    t.after(() => store2.close());
+    assert.equal(store2.getWakeTarget('stream:launch-wit')?.pendingDelivery?.deliveryToken, fence1.deliveryToken);
+    const deferredAcrossReopen = store2.deferWakeAttempt(
+      'stream:launch-wit', rev, 'launch rejected after reopen', Date.now(), {}, undefined, fence1.deliveryToken,
+    );
+    assert.equal(deferredAcrossReopen.superseded, false);
+    assert.equal(store2.getWakeTarget('stream:launch-wit')?.deliveryInDoubt, undefined);
+
+    // Explicit unfence + T2 on same revision: stale T1 cannot commitWakeLaunch or deferWakeAttempt over T2.
+    const fenceA = store2.tryBeginWakeDelivery('stream:launch-wit', rev);
+    assert.equal(fenceA.kind, 'fenced');
+    store2.clearWakeFence({ mailboxId: 'stream:launch-wit' });
+    const fenceB = store2.tryBeginWakeDelivery('stream:launch-wit', rev);
+    assert.equal(fenceB.kind, 'fenced');
+    assert.notEqual(fenceB.deliveryToken, fenceA.deliveryToken);
+
+    const staleCommit = store2.commitWakeLaunch(
+      'stream:launch-wit',
+      rev,
+      () => ({ driverConfig: { terminalHandle: 'term-stale-T1' } }),
+      fenceA.deliveryToken,
+    );
+    assert.equal(staleCommit.committed, false);
+    const staleDefer = store2.deferWakeAttempt(
+      'stream:launch-wit', rev, 'stale T1 reject', Date.now(), {}, undefined, fenceA.deliveryToken,
+    );
+    assert.equal(staleDefer.superseded, true);
+
+    const afterStale = store2.getWakeTarget('stream:launch-wit')!;
+    assert.equal(afterStale.deliveryInDoubt, true, 'T2 launch fence must remain intact');
+    assert.equal(afterStale.pendingDelivery?.deliveryToken, fenceB.deliveryToken);
+    assert.equal(afterStale.driverConfig?.terminalHandle, 'term-initial');
+  }
+
+  // 2. Late T1 completeWakeDelivery after consumer ack + T2 timeout leaves T2 fence completely untouched.
+  {
+    const store = new MailboxStore(join(root, 'complete-cas.json'));
+    t.after(() => store.close());
+    store.enqueue([makeEnvelope('m-comp-1')], {
+      mailboxId: 'stream:comp-cas',
+      wakeTarget: { driver: 'orca-terminal', driverConfig: { terminalHandle: 'term-A' } },
+    });
+    const rev = store.getWakeTarget('stream:comp-cas')!.bindingRevision!;
+    const seq1 = store.check({ mailboxId: 'stream:comp-cas', peek: true }).items[0].sequence;
+    const fence1 = store.tryBeginWakeDelivery('stream:comp-cas', rev, { deliveredSequence: seq1 });
+    assert.equal(fence1.kind, 'fenced');
+
+    // Consumer acks wave 1 (self-heals T1's fence), then wave 2 arrives and T2 fences + times out.
+    const lease1 = store.check({ mailboxId: 'stream:comp-cas' });
+    store.ack(lease1.deliveryId!, 'stream:comp-cas');
+    assert.equal(store.getWakeTarget('stream:comp-cas')?.deliveryInDoubt, undefined);
+
+    store.enqueue([makeEnvelope('m-comp-2')], { mailboxId: 'stream:comp-cas' });
+    const seq2 = store.check({ mailboxId: 'stream:comp-cas', peek: true }).items[0].sequence;
+    const fence2 = store.tryBeginWakeDelivery('stream:comp-cas', rev, { deliveredSequence: seq2 });
+    assert.equal(fence2.kind, 'fenced');
+    store.parkWakeDelivery('stream:comp-cas', 'T2 send timeout', fence2.deliveryToken);
+
+    // Late T1 completion arrives with T1's token -> MUST return superseded and leave T2's fence intact.
+    const lateComplete = store.completeWakeDelivery(
+      'stream:comp-cas',
+      seq1,
+      { driverConfig: { terminalHandle: 'term-stale-T1' } },
+      undefined,
+      rev,
+      fence1.deliveryToken,
+    );
+    assert.equal(lateComplete.superseded, true);
+    const current = store.getWakeTarget('stream:comp-cas')!;
+    assert.equal(current.deliveryInDoubt, true, 'T2 fence must stay intact after late T1 completeWakeDelivery');
+    assert.equal(current.pendingDelivery?.deliveryToken, fence2.deliveryToken);
+    assert.equal(current.lastWakeError, 'T2 send timeout');
+    assert.equal(current.driverConfig?.terminalHandle, 'term-A');
+  }
+
+  // 3. Failing T1 in WakeupRedriveService never borrows T2's store token or clears/overwrites T2's unknown fence.
+  for (const mode of ['unfenced-nonstart', 'unfenced-error', 'stale-token-nonstart'] as const) {
+    const store = new MailboxStore(join(root, `no-borrow-${mode}.json`));
+    t.after(() => store.close());
+    store.enqueue([makeEnvelope(`m-nb-${mode}`)], {
+      mailboxId: 'stream:no-borrow',
+      wakeTarget: { driver: 'mock-nb', coalesceMs: 0 },
+    });
+    const enteredA = Promise.withResolvers<void>();
+    const releaseA = Promise.withResolvers<void>();
+    const serviceA = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: [{
+        name: 'mock-nb',
+        async deliver({ store: driverStore, mailboxId, preview }) {
+          if (mode === 'stale-token-nonstart') {
+            driverStore.beginWakeDelivery(mailboxId, undefined, { deliveredSequence: preview.items[0].sequence });
+          }
+          enteredA.resolve();
+          await releaseA.promise;
+          if (mode === 'unfenced-error') throw new Error('T1 unrelated error');
+          throw new CommandNotStartedError('T1 ENOENT');
+        },
+      }],
+    });
+    t.after(() => serviceA.stop());
+
+    const pendingA = serviceA.flushMailbox('stream:no-borrow', { force: true });
+    await enteredA.promise;
+    if (mode === 'stale-token-nonstart') {
+      store.clearWakeFence({ mailboxId: 'stream:no-borrow' });
+    }
+    const rev = store.getWakeTarget('stream:no-borrow')!.bindingRevision!;
+    const seq1 = store.check({ mailboxId: 'stream:no-borrow', peek: true }).items[0].sequence;
+    const fence2 = store.tryBeginWakeDelivery('stream:no-borrow', rev, { deliveredSequence: seq1 });
+    assert.equal(fence2.kind, 'fenced');
+    store.parkWakeDelivery('stream:no-borrow', 'T2 unknown outcome', fence2.deliveryToken);
+
+    releaseA.resolve();
+    const resA = await pendingA;
+    assert.equal(resA.woke, false);
+    const current = store.getWakeTarget('stream:no-borrow')!;
+    assert.equal(current.deliveryInDoubt, true, `${mode}: T1 failure must never clear T2 fence`);
+    assert.equal(current.pendingDelivery?.deliveryToken, fence2.deliveryToken);
+    assert.equal(current.lastWakeError, 'T2 unknown outcome', `${mode}: T1 failure must never overwrite T2 lastWakeError`);
+  }
+
+  // 4. Successful replay returning mismatched receipt ID B !== A throws uncertain and conserves deliveryInDoubt.
+  {
+    // 4a. Direct orchestration send mismatch vs match.
+    let orchCalls = 0;
+    await assert.rejects(
+      sendOrcaOrchestrationWakeup(
+        async () => {
+          orchCalls += 1;
+          if (orchCalls === 1) {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { orchestrationRequestId: 'req-A' } } }),
+              exitCode: 1,
+            };
+          }
+          return {
+            stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-B', orchestrationRequestId: 'req-B' } }),
+            exitCode: 0,
+          };
+        },
+        'orca',
+        'term-1',
+        'Dealer wakeup (stream:test)',
+        'pointer',
+      ),
+      (err: unknown) => err instanceof Error && !(err instanceof OrcaTerminalSendRefusedError) && /uncertain/i.test(err.message),
+    );
+    assert.equal(orchCalls, 2);
+
+    // 4b. Direct chat send mismatch.
+    let chatCalls = 0;
+    await assert.rejects(
+      sendOrcaChatMessage(
+        async () => {
+          chatCalls += 1;
+          if (chatCalls === 1) {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { requestId: 'chat-A' } } }),
+              exitCode: 1,
+            };
+          }
+          return {
+            stdout: JSON.stringify({ ok: true, result: { accepted: true, requestId: 'chat-B' } }),
+            exitCode: 0,
+          };
+        },
+        'orca',
+        'chat-sess-1',
+        'pointer',
+      ),
+      (err: unknown) => err instanceof Error && !(err instanceof OrcaTerminalSendRefusedError) && /uncertain/i.test(err.message),
+    );
+    assert.equal(chatCalls, 2);
+
+    // 4c. End-to-end WakeupRedriveService parks deliveryInDoubt on replay receipt ID mismatch.
+    const workspacePath = join(root, 'replay-mismatch-ws');
+    mkdirSync(workspacePath, { recursive: true });
+    const store = new MailboxStore(join(root, 'replay-mismatch.json'));
+    t.after(() => store.close());
+    let attempts = 0;
+    const service = new WakeupRedriveService({
+      store,
+      flushIntervalMs: 100_000,
+      drivers: createTestWakeupDrivers({
+        commandRunner: async req => {
+          if (req.args[0] === 'orchestration' && req.args[1] === 'send') {
+            attempts += 1;
+            if (attempts === 1) {
+              return {
+                stdout: JSON.stringify({ ok: false, error: { code: 'rpc_timeout', data: { orchestrationRequestId: 'req-A' } } }),
+                exitCode: 1,
+              };
+            }
+            return {
+              stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-B', orchestrationRequestId: 'req-B' } }),
+              exitCode: 0,
+            };
+          }
+          return { stdout: JSON.stringify({ ok: true }) };
+        },
+      }),
+    });
+    t.after(() => service.stop());
+    store.enqueue([makeEnvelope('m-replay-mismatch')], {
+      mailboxId: 'stream:replay-mismatch',
+      wakeTarget: { driver: 'orca-terminal', coalesceMs: 0, driverConfig: { workspacePath, terminalHandle: 'term-1' } },
+    });
+    const res = await service.flushMailbox('stream:replay-mismatch', { force: true });
+    assert.equal(res.woke, false);
+    assert.equal(attempts, 2);
+    assert.equal(store.getWakeTarget('stream:replay-mismatch')?.deliveryInDoubt, true, 'mismatched replay receipt ID must conserve deliveryInDoubt');
   }
 });
