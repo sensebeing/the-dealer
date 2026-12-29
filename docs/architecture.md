@@ -757,7 +757,8 @@ inventories and connected terminal coverage before the parent can proceed. Orca 
 independent tabs for rotation only after the retiring slot's own agent and child worktrees are quiescent. The
 new wave starts a fresh conversation even if the retiring tab is read-only. All terminal creation
 flows through the single fenced owner `launchFencedOrcaWorkspaceTerminal`, which persists a launch
-fence (`beginWakeDelivery` without `pendingDelivery`) so a consumer batch `check()`/`ack()` cannot
+fence witness (`pendingDelivery: { deliveryToken, launch: true, bindingRevision, originRevision }`
+without `deliveredSequence`/`queuedItemIds`) so a consumer batch `check()`/`ack()` cannot
 clear an unresolved terminal creation before its handle and rotation retirement commit, and captures
 the launch snapshot's `retiredCompletedWaves` so rotation settlement preserves acknowledgements
 committed while the launch was in flight. Default fresh sessions (`rotate`, `spawn-unbound`,

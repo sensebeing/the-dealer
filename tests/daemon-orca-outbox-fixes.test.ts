@@ -1275,7 +1275,8 @@ test('canonical Orca worktreeId comparisons treat raw and id:-prefixed forms ide
   });
   const refreshSeq = store.check({ mailboxId: witnessRefreshMailbox, peek: true }).items.at(-1)!.sequence;
   const refreshRev = store.getWakeTarget(witnessRefreshMailbox)!.bindingRevision ?? 0;
-  store.beginWakeDelivery(witnessRefreshMailbox, refreshRev, { deliveredSequence: refreshSeq });
+  const refreshFence = store.tryBeginWakeDelivery(witnessRefreshMailbox, refreshRev, { deliveredSequence: refreshSeq });
+  assert.equal(refreshFence.kind, 'fenced');
   assert.ok(refreshSeq > 0);
   // Config refresh with equivalent raw `wt-legacy` must not bump bindingRevision or drop witness.
   syncOrcaTopicWakeTarget({
@@ -1295,7 +1296,7 @@ test('canonical Orca worktreeId comparisons treat raw and id:-prefixed forms ide
   assert.equal(afterRefresh.deliveryInDoubt, true);
   assert.equal(afterRefresh.pendingDelivery?.bindingRevision, refreshRev);
   // Receipt settlement with original revision succeeds cleanly without rearming.
-  const settledReceipt = store.completeWakeDelivery(witnessRefreshMailbox, refreshSeq, {}, undefined, refreshRev);
+  const settledReceipt = store.completeWakeDelivery(witnessRefreshMailbox, refreshSeq, {}, undefined, refreshRev, refreshFence.deliveryToken);
   assert.equal(Boolean(settledReceipt.superseded), false);
   assert.equal(settledReceipt.deliveryInDoubt, undefined);
   assert.equal(settledReceipt.pendingWake, false);

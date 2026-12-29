@@ -77,8 +77,8 @@ test('driver registry resolves in order, protects existing routes, and unregiste
     name: 'mock',
     async deliver({ store, mailboxId, preview }) {
       deliveries++;
-      store.beginWakeDelivery(mailboxId);
-      store.completeWakeDelivery(mailboxId, preview.items[0].sequence);
+      const fenced = store.beginWakeDelivery(mailboxId);
+      store.completeWakeDelivery(mailboxId, preview.items[0].sequence, {}, undefined, undefined, fenced?.pendingDelivery?.deliveryToken);
       return { kind: 'delivered', pointer: 'pointer' };
     },
   });
@@ -140,10 +140,10 @@ test('generic drivers retry proven non-starts and resume pointer fences after ma
         name: 'mock',
         async deliver({ store, mailboxId, preview }) {
           starts++;
-          store.beginWakeDelivery(mailboxId, undefined, { deliveredSequence: preview.items[0].sequence });
+          const fenced = store.beginWakeDelivery(mailboxId, undefined, { deliveredSequence: preview.items[0].sequence });
           if (starts === 1) throw new CommandNotStartedError('missing binary');
           if (starts === 2) throw new Error('lost receipt');
-          store.completeWakeDelivery(mailboxId, preview.items[0].sequence);
+          store.completeWakeDelivery(mailboxId, preview.items[0].sequence, {}, undefined, undefined, fenced?.pendingDelivery?.deliveryToken);
           return { kind: 'delivered', pointer: 'pointer' };
         },
       },
@@ -184,8 +184,8 @@ test('synchronous driver events cannot reenter an in-flight mailbox delivery', a
           calls++;
           if (calls === 1) store.enqueue([{ ...initial, id: 'second' }], { mailboxId });
           await Promise.resolve();
-          store.beginWakeDelivery(mailboxId);
-          store.completeWakeDelivery(mailboxId, preview.items.at(-1)!.sequence);
+          const fenced = store.beginWakeDelivery(mailboxId);
+          store.completeWakeDelivery(mailboxId, preview.items.at(-1)!.sequence, {}, undefined, undefined, fenced?.pendingDelivery?.deliveryToken);
           active--;
           return { kind: 'delivered', pointer: 'pointer' };
         },

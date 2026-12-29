@@ -1939,6 +1939,14 @@ export class MailboxStore {
     return result.kind === 'fenced' ? result.target : undefined;
   }
 
+  private hasTokenBearingFence(current: WakeTargetState): boolean {
+    return current.deliveryInDoubt === true && current.pendingDelivery?.deliveryToken !== undefined;
+  }
+
+  private matchesActiveFenceToken(current: WakeTargetState, deliveryToken: string | undefined): boolean {
+    return current.deliveryInDoubt === true && Boolean(deliveryToken) && current.pendingDelivery?.deliveryToken === deliveryToken;
+  }
+
   /** Commit only against the binding and fence witness that authorized this launch. */
   commitWakeLaunch(
     mailboxId: string,
@@ -1951,7 +1959,7 @@ export class MailboxStore {
     const result = this.db.write(() => {
       const previous = this.db.wakeTarget(id);
       const current = previous ?? defaultWakeTarget(id);
-      if (deliveryToken !== undefined && (!current.deliveryInDoubt || current.pendingDelivery?.deliveryToken !== deliveryToken)) {
+      if (deliveryToken !== undefined ? !this.matchesActiveFenceToken(current, deliveryToken) : this.hasTokenBearingFence(current)) {
         return { committed: false, target: structuredClone(current) };
       }
       const committed = (current.bindingRevision ?? 0) === expectedRevision;
@@ -2074,10 +2082,8 @@ export class MailboxStore {
     const parked = this.db.write(() => {
       const previous = this.db.wakeTarget(id);
       const current = previous ?? defaultWakeTarget(id);
-      if (deliveryToken !== undefined) {
-        if (!current.deliveryInDoubt || current.pendingDelivery?.deliveryToken !== deliveryToken) {
-          return structuredClone(current);
-        }
+      if (deliveryToken !== undefined ? !this.matchesActiveFenceToken(current, deliveryToken) : this.hasTokenBearingFence(current)) {
+        return structuredClone(current);
       }
       const next = validateWakeTarget(mergeWakeTarget(current, {
         deliveryInDoubt: true, pendingWake: false, earliestWakeAt: 0,
@@ -2200,7 +2206,7 @@ export class MailboxStore {
       const current = previous ?? defaultWakeTarget(id);
       const revision = current.bindingRevision ?? 0;
       const pending = current.pendingDelivery;
-      if (deliveryToken !== undefined && (!current.deliveryInDoubt || pending?.deliveryToken !== deliveryToken)) {
+      if (deliveryToken !== undefined ? !this.matchesActiveFenceToken(current, deliveryToken) : this.hasTokenBearingFence(current)) {
         return { ...structuredClone(current), superseded: true };
       }
       const currentOrigin = current.deliveryInDoubt && pending?.bindingRevision === revision

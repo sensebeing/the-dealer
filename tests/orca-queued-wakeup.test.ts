@@ -13,6 +13,7 @@ import {
   createOrcaRunWakeupDriver,
   createOrcaTerminalWakeupDriver,
   createOrcaWaveExecutorPlugin,
+  deliverSpawnedOrcaTerminalWakeup,
   sendOrcaChatMessage,
   sendOrcaOrchestrationWakeup,
   sendOrcaTerminalText,
@@ -1848,5 +1849,100 @@ test('Pass-3 Invariants 1-4: persisted launch witness across reopen, completeWak
     assert.equal(res.woke, false);
     assert.equal(attempts, 2);
     assert.equal(store.getWakeTarget('stream:replay-mismatch')?.deliveryInDoubt, true, 'mismatched replay receipt ID must conserve deliveryInDoubt');
+  }
+});
+
+test('Pass-4: omitted/mismatched deliveryToken fails closed across commitWakeLaunch, completeWakeDelivery, parkWakeDelivery, and empty-preview settlement', async t => {
+  const root = makeDir(t);
+
+  // 1. Omitted-token commitWakeLaunch, completeWakeDelivery, and omitted/mismatched parkWakeDelivery cannot touch active token-bearing fence T2.
+  {
+    const store = new MailboxStore(join(root, 'omitted-token-cas.json'));
+    t.after(() => store.close());
+    store.enqueue([makeEnvelope('m-p4-1')], {
+      mailboxId: 'stream:p4-cas',
+      wakeTarget: { driver: 'orca-terminal', driverConfig: { terminalHandle: 'term-A' } },
+    });
+    const rev = store.getWakeTarget('stream:p4-cas')!.bindingRevision!;
+    const seq1 = store.check({ mailboxId: 'stream:p4-cas', peek: true }).items[0].sequence;
+    const fence2 = store.tryBeginWakeDelivery('stream:p4-cas', rev, { deliveredSequence: seq1 });
+    assert.equal(fence2.kind, 'fenced');
+    store.parkWakeDelivery('stream:p4-cas', 'T2 timed out', fence2.deliveryToken);
+    const snapshotBefore = store.getWakeTarget('stream:p4-cas')!;
+    assert.equal(snapshotBefore.deliveryInDoubt, true);
+    assert.equal(snapshotBefore.lastWakeError, 'T2 timed out');
+    assert.equal(snapshotBefore.attemptCount, 1);
+
+    let patchCalled = false;
+    const omittedCommit = store.commitWakeLaunch('stream:p4-cas', rev, () => {
+      patchCalled = true;
+      return { driverConfig: { terminalHandle: 'term-overwritten' } };
+    });
+    assert.equal(omittedCommit.committed, false);
+    assert.equal(patchCalled, false);
+
+    const omittedComplete = store.completeWakeDelivery(
+      'stream:p4-cas', seq1, { driverConfig: { terminalHandle: 'term-overwritten' } }, undefined, rev,
+    );
+    assert.equal(omittedComplete.superseded, true);
+
+    store.parkWakeDelivery('stream:p4-cas', 'omitted-token overwrite');
+    store.parkWakeDelivery('stream:p4-cas', 'mismatched-token overwrite', 'wrong-token-T1');
+
+    const snapshotAfter = store.getWakeTarget('stream:p4-cas')!;
+    assert.deepEqual(snapshotAfter, snapshotBefore, 'all omitted/mismatched token calls must leave T2 fence, lastWakeError, and attemptCount untouched');
+  }
+
+  // 2. Empty-preview deliverSpawnedOrcaTerminalWakeup (wakeup.ts:910) never clears an unrelated active launch fence,
+  //    while unfenced empty-preview settlement still settles cleanly.
+  {
+    const store = new MailboxStore(join(root, 'empty-preview-vs-launch.json'));
+    t.after(() => store.close());
+    store.upsertWakeTarget('task:p4-launch', {
+      driver: 'orca-terminal',
+      pendingWake: true,
+      driverConfig: { terminalHandle: 'term-spawned' },
+    });
+    const rev = store.getWakeTarget('task:p4-launch')!.bindingRevision!;
+    const launchFence = store.tryBeginWakeDelivery('task:p4-launch', rev);
+    assert.equal(launchFence.kind, 'fenced');
+    const before = store.getWakeTarget('task:p4-launch')!;
+    assert.equal(before.pendingDelivery?.launch, true);
+
+    const res = await deliverSpawnedOrcaTerminalWakeup(
+      store,
+      async () => { throw new Error('must not execute command on empty preview'); },
+      'task:p4-launch',
+    );
+    assert.equal(res.sent, false);
+    assert.deepEqual(store.getWakeTarget('task:p4-launch'), before, 'empty-preview settlement must never clear an active launch fence');
+
+    // Once unfenced, empty-preview settlement still clears pendingWake cleanly.
+    store.clearWakeFence({ mailboxId: 'task:p4-launch' });
+    store.upsertWakeTarget('task:p4-launch', { pendingWake: true });
+    const unfencedRes = await deliverSpawnedOrcaTerminalWakeup(
+      store,
+      async () => { throw new Error('must not execute command on empty preview'); },
+      'task:p4-launch',
+    );
+    assert.equal(unfencedRes.sent, false);
+    assert.equal(store.getWakeTarget('task:p4-launch')?.pendingWake, false);
+    assert.equal(store.getWakeTarget('task:p4-launch')?.deliveryInDoubt, undefined);
+  }
+
+  // 3. Unfenced operator/retirement parkWakeDelivery still parks cleanly when no token-bearing fence is active.
+  {
+    const store = new MailboxStore(join(root, 'unfenced-retirement-park.json'));
+    t.after(() => store.close());
+    store.upsertWakeTarget('stream:p4-retire', {
+      driver: 'orca-terminal',
+      pendingWake: true,
+      driverConfig: { terminalHandle: 'term-new', retiredTerminalHandle: 'term-pinned' },
+    });
+    const parked = store.parkWakeDelivery('stream:p4-retire', 'Orca refused to close terminal term-pinned (pinned)');
+    assert.equal(parked.deliveryInDoubt, true);
+    assert.equal(parked.pendingWake, false);
+    assert.equal(parked.lastWakeError, 'Orca refused to close terminal term-pinned (pinned)');
+    assert.equal(parked.attemptCount, 1);
   }
 });

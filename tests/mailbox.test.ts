@@ -115,8 +115,9 @@ test('SQLite migrates mailbox-scoped identities once and wake writes leave other
   db.exec(`CREATE TRIGGER block_other_targets BEFORE UPDATE ON wake_targets WHEN OLD.mailbox_id <> 'default'
     BEGIN SELECT RAISE(ABORT, 'unrelated wake target'); END`);
   assert.equal(store.deferWakeAttempt('default', target.bindingRevision!, 'busy', 100).target.earliestWakeAt, 1100);
-  assert.equal(reopened.beginWakeDelivery('default', target.bindingRevision!)?.deliveryInDoubt, true);
-  assert.equal(store.completeWakeDelivery('default', 8, {}, undefined, target.bindingRevision!).deliveryInDoubt, undefined);
+  const fenced = reopened.beginWakeDelivery('default', target.bindingRevision!);
+  assert.equal(fenced?.deliveryInDoubt, true);
+  assert.equal(store.completeWakeDelivery('default', 8, {}, undefined, target.bindingRevision!, fenced?.pendingDelivery?.deliveryToken).deliveryInDoubt, undefined);
   assert.equal(store.getWakeTarget('task:other')?.attemptCount, 0);
 });
 
@@ -271,7 +272,7 @@ test('slot obligations prioritize fenced wakeups and then session replies', t =>
     hasPendingWave: false,
     immediateBusyReason: 'wakeup_pending',
   });
-  store.beginWakeDelivery(waveSlot);
+  const fencedWave = store.beginWakeDelivery(waveSlot);
   assert.deepEqual(inspect(), {
     hasPendingWave: false,
     fenced: true,
@@ -286,7 +287,7 @@ test('slot obligations prioritize fenced wakeups and then session replies', t =>
   });
   const fencedLease = store.check({ mailboxId: waveSlot });
   store.ack(fencedLease.deliveryId!, waveSlot);
-  store.completeWakeDelivery(waveSlot, fencedLease.items[0].sequence);
+  store.completeWakeDelivery(waveSlot, fencedLease.items[0].sequence, {}, undefined, undefined, fencedWave?.pendingDelivery?.deliveryToken);
   assert.deepEqual(inspect(), {
     hasPendingWave: false,
     immediateBusyReason: 'session_reply_pending',
@@ -1637,14 +1638,14 @@ test('generic session pinning atomically binds delivered threads and preserves e
   store.recordInboundEnvelope(first, 'stream:test');
   store.upsertWakeTarget('session:one', { driver: 'mock', completedWaves: 7, pendingWake: true, deliveryInDoubt: true, lastWakeError: 'unknown prior send' });
   const observed = store.check({ mailboxId: 'stream:test', peek: true }).items[0].sequence;
-  store.beginWakeDelivery('stream:test');
+  const fenced = store.beginWakeDelivery('stream:test');
   assert.equal(store.pinSessionMailbox('stream:test', 'terminal:fresh'), 'terminal:fresh');
   assert.equal(store.getWakeTarget('terminal:fresh')?.deliveryInDoubt, undefined);
   assert.equal(store.getWakeTarget('terminal:fresh')?.lastWakeError, undefined);
   store.enqueue([newer], { mailboxId: 'stream:test' });
   store.recordInboundEnvelope(newer, 'stream:test');
   store.recordInboundEnvelope(queued, 'stream:test', { committed: false });
-  store.completeWakeDelivery('stream:test', observed, {}, { sessionMailboxId: 'session:one', driverConfig: { destination: 'one' } });
+  store.completeWakeDelivery('stream:test', observed, {}, { sessionMailboxId: 'session:one', driverConfig: { destination: 'one' } }, undefined, fenced?.pendingDelivery?.deliveryToken);
   assert.equal(store.getWakeTarget('stream:test')?.pendingWake, true);
   assert.equal(store.resolveThreadLocalMailbox('first'), 'session:one');
   assert.equal(store.resolveThreadLocalMailbox('newer'), 'stream:test');

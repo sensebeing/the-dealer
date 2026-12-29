@@ -1117,11 +1117,12 @@ test('Lark session links: inline ready, pending onWakeTarget follow-up, rotation
 
     // Wake commits thread-1 via tryBeginWakeDelivery + completeWakeDelivery -> emits onWakeTarget.
     const rev1 = store.getWakeTarget('stream:rot')!.bindingRevision;
-    store.tryBeginWakeDelivery('stream:rot', rev1);
+    const fence1 = store.tryBeginWakeDelivery('stream:rot', rev1);
+    assert.equal(fence1.kind, 'fenced');
     store.completeWakeDelivery('stream:rot', 0, {
       driver: 'agent-host',
       driverConfig: { hostAgent: 'codex', conversationMode: 'fixed', sessionId: 'thread-1', sessionStartedAt: Date.now() },
-    }, undefined, rev1);
+    }, undefined, rev1, fence1.deliveryToken);
     await notifier.flush();
 
     assert.equal(calls.length, 2);
@@ -1143,7 +1144,8 @@ test('Lark session links: inline ready, pending onWakeTarget follow-up, rotation
     // (simulating the rotating Codex agent calling `dealer inbox check` before completeWakeDelivery).
     // Lark draining on that onWakeTarget event MUST stay pending and NEVER leak retiring thread-1!
     const rev2 = store.getWakeTarget('stream:rot')!.bindingRevision;
-    store.tryBeginWakeDelivery('stream:rot', rev2, { requireNoOutstandingLease: true });
+    const fence2 = store.tryBeginWakeDelivery('stream:rot', rev2, { requireNoOutstandingLease: true });
+    assert.equal(fence2.kind, 'fenced');
     const lease2 = store.check({ mailboxId: 'stream:rot' });
     assert.ok(lease2.deliveryId, 'mid-turn lease is acquired before completeWakeDelivery');
     await notifier.flush();
@@ -1154,7 +1156,7 @@ test('Lark session links: inline ready, pending onWakeTarget follow-up, rotation
       driver: 'agent-host',
       completedWaves: 0,
       driverConfig: { hostAgent: 'codex', conversationMode: 'fixed', sessionId: 'thread-2', sessionStartedAt: Date.now() },
-    }, undefined, rev2);
+    }, undefined, rev2, fence2.deliveryToken);
     await notifier.flush();
 
     assert.equal(calls.length, 4);
@@ -2267,8 +2269,8 @@ test('Lark wake-fence alerting honors grace window, in-flight suppression, filte
       wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath: '/ws/alert', terminalHandle: 'term_1' } },
     });
     const preview = store.check({ mailboxId: 'stream:tools-alert-prod', peek: true });
-    store.beginWakeDelivery('stream:tools-alert-prod', undefined, { deliveredSequence: preview.items[0].sequence });
-    store.parkWakeDelivery('stream:tools-alert-prod', 'Orca prompt turn not observed');
+    const fenced = store.beginWakeDelivery('stream:tools-alert-prod', undefined, { deliveredSequence: preview.items[0].sequence });
+    store.parkWakeDelivery('stream:tools-alert-prod', 'Orca prompt turn not observed', fenced?.pendingDelivery?.deliveryToken);
     await notifier.flush();
     assert.equal(calls.length, 0, 'must stay silent during grace window');
 
@@ -2798,8 +2800,8 @@ test('DealerNodeRuntime notifies Lark on wake-fence transitions after both flush
     driverConfig: { workspacePath: '/ws/rt-claim', terminalHandle: 'term_claim' },
   });
   const claim = runtime.wakeups.claim('task:rt-claim');
-  runtime.mailbox.beginWakeDelivery('task:rt-claim');
-  runtime.mailbox.parkWakeDelivery('task:rt-claim', 'Spawn send timed out');
+  const fenced = runtime.mailbox.beginWakeDelivery('task:rt-claim');
+  runtime.mailbox.parkWakeDelivery('task:rt-claim', 'Spawn send timed out', fenced?.pendingDelivery?.deliveryToken);
   await runtime.larkNotifier!.flush();
   assert.equal(larkCalls.length, 2, 'active claim must suppress wake-fence notification');
 

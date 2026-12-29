@@ -80,8 +80,8 @@ test('wake transitions log changing defer reasons, recovery and fences once per 
       async deliver({ target, mailboxId, preview }) {
         if (action === 'gone') return { kind: 'disarm', reason: action };
         if (action === 'unknown') {
-          store.beginWakeDelivery(mailboxId, target.bindingRevision);
-          store.parkWakeDelivery(mailboxId, 'receipt missing');
+          const fenced = store.beginWakeDelivery(mailboxId, target.bindingRevision);
+          store.parkWakeDelivery(mailboxId, 'receipt missing', fenced?.pendingDelivery?.deliveryToken);
           return { kind: 'noop', reason: 'receipt missing' };
         }
         if (action !== 'ready') return { kind: 'defer', reason: action };
@@ -1617,7 +1617,7 @@ test('slot probe answers from the ledger without invoking Orca when there is no 
     busy: true, ready: false, reason: 'wakeup_in_flight',
   });
   // A fence written while an in-process claim is active still reports wakeup_in_flight (not fenced).
-  store.beginWakeDelivery(probeMailbox);
+  const probeFence = store.beginWakeDelivery(probeMailbox);
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: true, ready: false, reason: 'wakeup_in_flight',
   });
@@ -1627,7 +1627,7 @@ test('slot probe answers from the ledger without invoking Orca when there is no 
     busy: true, ready: false, fenced: true, reason: 'wake_fenced',
   });
   const [wave] = store.check({ mailboxId: probeMailbox }).items;
-  store.completeWakeDelivery(probeMailbox, wave.sequence);
+  store.completeWakeDelivery(probeMailbox, wave.sequence, {}, undefined, undefined, probeFence?.pendingDelivery?.deliveryToken);
   store.upsertWakeTarget(probeMailbox, { pendingWake: true, earliestWakeAt: Date.now() + 60_000 });
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: true, ready: false, reason: 'wakeup_pending',
