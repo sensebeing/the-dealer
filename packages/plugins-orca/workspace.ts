@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { defaultAgentLaunchCommand, trustAntigravityWorkspace } from '../plugins-agent-host/hosts.ts';
-import { hasOrcaComposerPrompt, isOrcaComposerEmpty } from './tui-quirks.ts';
 import { beforeExternalEffect } from '../plugins-executor/index.ts';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
@@ -193,8 +192,6 @@ export interface OrcaTerminalRow {
 interface OrcaProbeOptions {
   /** Slot probes report invalid observations through their caller. */
   throwOnProbeError?: boolean;
-  /** Injected runners opt in when they implement the rendered-screen command. */
-  readScreen?: boolean;
 }
 
 export interface OrcaWorkspaceIdleOptions extends OrcaProbeOptions {
@@ -202,26 +199,17 @@ export interface OrcaWorkspaceIdleOptions extends OrcaProbeOptions {
   advisory?: boolean;
   /** Explicit Orca worktree ID to disambiguate workspaces sharing a filesystem path. */
   worktreeId?: string;
-  /**
-   * The terminal this wakeup will write into. `null` means delivery opens its own tab,
-   * so retained composers cannot gate the wakeup. A handle restricts composer inspection
-   * to that terminal (or, when it was closed, to the terminals a rebind could reuse).
-   */
+  /** `null` scopes checks to a retiring slot or recovery; a handle scopes checks to that slot. */
   targetTerminalHandle?: string | null;
   targetPaneKey?: string;
-  /**
-   * With a `null` target handle: the terminal this wakeup replaces. A rotation may only open the
-   * replacement tab once the retiring slot's own agent and its child worktrees are done.
-   */
+  /** With a `null` target handle: the terminal being replaced or recovered. */
   retiringTerminalHandle?: string;
   retiringPaneKey?: string;
   /** Recover a binding only after the workspace inventory proves the original terminal is gone. */
   verifyAbsentForRecovery?: boolean;
-  /** Preferred agent for rebinds and required identity for a live delivery target. */
+  /** Preferred agent for rebinds. */
   agent?: SupportedOrcaAgent;
   excludedHandles?: ReadonlySet<string>;
-  /** Delivery must still be addressing the exact, live terminal that it selected. */
-  requireTarget?: boolean;
   /** Workspace changes require unscoped activity checks and at most the slot's own tab. */
   exclusiveTerminal?: { handle?: string; paneKey?: string };
 }
@@ -395,6 +383,16 @@ export function createOrcaWorktreeQuiescenceHelper(context: {
     return { idle: true };
   };
 
+  const checkAllDescendantsQuiescent = async (childIds: readonly string[], labelPrefix = 'Child worktree'): Promise<OrcaIdleResult> => {
+    for (const id of childIds) {
+      const child = rowsById.get(id);
+      if (!child) return notIdle(`${labelPrefix} ${id} missing from workspace inventory`);
+      const descendant = await checkDescendantQuiescent(child);
+      if (!descendant.idle) return descendant;
+    }
+    return { idle: true };
+  };
+
   const checkSamePathSiblingsQuiescent = async (): Promise<OrcaIdleResult> => {
     // Checkout mutations (Git fetch/merge) affect every Orca workspace sharing the canonical
     // filesystem path, including manually opened sessions outside mailbox tracking.
@@ -430,14 +428,8 @@ export function createOrcaWorktreeQuiescenceHelper(context: {
       if (siblingObservable.length > 0) {
         return notIdle(`Same-path worktree ${siblingLabel} has active terminals (${siblingObservable.length})`);
       }
-      for (const childId of sibling.childWorktreeIds) {
-        const child = rowsById.get(childId);
-        if (!child) {
-          return notIdle(`Same-path worktree ${siblingLabel} child ${childId} missing from workspace inventory`);
-        }
-        const descendant = await checkDescendantQuiescent(child);
-        if (!descendant.idle) return descendant;
-      }
+      const childrenIdle = await checkAllDescendantsQuiescent(sibling.childWorktreeIds, `Same-path worktree ${siblingLabel} child`);
+      if (!childrenIdle.idle) return childrenIdle;
     }
     return { idle: true };
   };
@@ -569,6 +561,7 @@ export function createOrcaWorktreeQuiescenceHelper(context: {
   return {
     readWorktreeTerminals,
     readWorktreeTerminalHandles,
+    checkAllDescendantsQuiescent,
     checkDescendantQuiescent,
     checkSamePathSiblingsQuiescent,
     checkRootChildrenQuiescent,
@@ -666,12 +659,9 @@ function reusableTerminalCandidates(
 }
 
 /**
- * Root terminals eligible for pointer injection must be connected, writable, have an empty
- * composer and pass `tui-idle` when an agent is present or the preview is unavailable.
- * A required live target also verifies its configured agent and Antigravity prompt.
- * A fresh tab has its own composer, and rotation checks the retiring slot's execution activity.
- * Non-excluded descendant worktrees prove execution quiescence with complete agent and
- * terminal inventories, no unverifiable terminals, quiescent agents and connected terminal coverage.
+ * Authoritative workspace quiescence check used exclusively for destructive lifecycle transitions
+ * (tab rotation, standing worktree git sync, and absent-terminal recovery) and read-only slot probes.
+ * Ordinary queued wakeup delivery bypasses this check and delegates queuing to Orca.
  */
 export async function checkOrcaWorkspaceIdle(
   runner: CommandRunner,
@@ -687,8 +677,7 @@ export async function checkOrcaWorkspaceIdle(
   });
   if (!snapshot.ok) return snapshot.idle;
   const { rows, rowsById, root } = snapshot;
-  // A fresh session tab has its own empty composer, so nothing retained can block it. Replacing a
-  // bound terminal is the exception: the retiring slot must be quiescent before its tab is closed.
+  // A fresh session tab needs quiescence only when retiring/recovering a bound terminal.
   const verifyAbsentForRecovery = options?.verifyAbsentForRecovery === true;
   if (options?.targetTerminalHandle === null && !verifyAbsentForRecovery) {
     if (!options.retiringTerminalHandle?.trim() && !options.retiringPaneKey?.trim()) {
@@ -780,9 +769,6 @@ export async function checkOrcaWorkspaceIdle(
     : targetTerm ? String(targetTerm.handle) : options?.targetTerminalHandle;
   const targetPresent =
     typeof rootTarget === 'string' && eligibleObservableHandles.some((t) => String(t.handle) === rootTarget);
-  if (options?.requireTarget && !targetPresent) {
-    return notIdle(`Target terminal ${rootTarget ?? 'unknown'} is not present in workspace`);
-  }
   const needsReuse = (typeof rootTarget === 'string' && !targetPresent) ||
     (rootTarget === undefined && options?.agent !== undefined);
   const reuseHandles = needsReuse
@@ -806,13 +792,10 @@ export async function checkOrcaWorkspaceIdle(
   if (targetPaneKeys.size > 0) {
     const ownedBusy = busyAgents.find(({ agent }) =>
       (typeof agent.paneKey === 'string' && targetPaneKeys.has(agent.paneKey)) ||
-      // A new tab still has to wait for work that cannot be attributed to a sibling.
       (!agent.paneKey?.trim() && (opensTab || missingTargetPane || handles.length <= 1)),
     );
     if (ownedBusy) return notIdle(ownedBusy.activity.reason);
   } else if (opensTab) {
-    // Creating a tab waits for agents that cannot be attributed to a sibling. A retiring
-    // terminal without a pane fails closed, and its child worktrees are inspected below.
     const blockingBusy = targetTerm
       ? busyAgents[0]
       : busyAgents.find(({ agent }) => !(typeof agent.paneKey === 'string' && knownSiblingPaneKeys.has(agent.paneKey)));
@@ -827,45 +810,15 @@ export async function checkOrcaWorkspaceIdle(
       return notIdle(busyAgents[0].activity.reason);
     }
   }
-  // A chat-only or otherwise unobservable agent needs an injected authoritative idleCheck.
+  if (!opensTab && targetTerm && !isUsableTerminal(targetTerm)) {
+    return notIdle('Terminal is disconnected or not writable');
+  }
   if (
     !opensTab &&
     targetPaneKeys.size === 0 &&
     rootConnectedCount < agents.length
   ) {
     return notIdle(`Workspace lacks connected terminal coverage (${rootConnectedCount}/${agents.length})`);
-  }
-  // Liveness and composer state only matter for terminals this wakeup may actually write into:
-  // a fresh tab gets its own empty composer, so retained tabs never block it or mark it
-  // prefilled; a bound tab is the only composer that receives the pointer (or the terminals a
-  // rebind could reuse when it was closed). A rotation never inspects the retiring composer:
-  // an unsent human draft there must not keep the replacement tab from opening.
-  const gatesWakeup = (terminal: OrcaTerminalRow): boolean => {
-    if (rootTarget === null) return false;
-    if (reuseHandles) return reuseHandles.has(String(terminal.handle));
-    return rootTarget === undefined || String(terminal.handle) === rootTarget;
-  };
-  for (const terminal of eligibleObservableHandles) {
-    if (!gatesWakeup(terminal)) {
-      continue;
-    }
-    const composer = await verifyOrcaTerminalComposerSurface(runner, command, terminal, cwd, signal, {
-      expectedAgent: options?.requireTarget ? options.agent : undefined,
-      readScreen: options?.readScreen,
-    });
-    if (!composer.idle) return composer;
-    // A recognized agent (or inventory without preview metadata) needs authoritative TUI readiness.
-    // A bare shell has no agent TUI yet; its workspace proof permits only the bootstrap path.
-    if (terminal.agentIdentity || typeof terminal.preview !== 'string') {
-      const waited = await waitOrcaTerminalIdle(runner, command, terminal.handle, cwd, 1, signal, options);
-      if (!waited.idle) {
-        return notIdle(
-          waited.timedOut
-            ? `Terminal ${terminal.handle} did not reach tui-idle`
-            : (waited.reason ?? `Terminal ${terminal.handle} did not reach tui-idle`),
-        );
-      }
-    }
   }
 
   const childrenIdle = await quiescence.checkRootChildrenQuiescent({
@@ -880,10 +833,13 @@ export async function checkOrcaWorkspaceIdle(
     rootTerminalCount: handles.length,
   });
   if (!childrenIdle.idle) return childrenIdle;
-  if (options?.requireTarget && (runner === runCommand || options.readScreen === true) && typeof rootTarget === 'string') {
-    return checkOrcaTerminalComposer(runner, command, rootTarget, cwd, signal, {
-      requirePreview: true, expectedAgent: options.agent, readScreen: options.readScreen,
-    });
+  if (verifyAbsentForRecovery && Array.isArray(root.childWorktreeIds) && root.childWorktreeIds.length > 0) {
+    const presence = await inspectOrcaWorkspaceTerminal(
+      runner, command, cwd, retiringHandle, signal, retiringPaneKey, options?.advisory, options?.worktreeId,
+    );
+    if (presence !== 'absent') {
+      return notIdle('Bound Orca terminal reappeared before replacement launch');
+    }
   }
   return { idle: true, reason: undefined };
 }
@@ -892,76 +848,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** Bounded `terminal wait --for tui-idle`; timeout, busy, or command failure is never idle. */
-export async function waitOrcaTerminalIdle(
-  runner: CommandRunner,
-  command: string,
-  terminalHandle: string,
-  cwd?: string,
-  timeoutMs = 5000,
-  signal?: AbortSignal,
-  options?: OrcaProbeOptions,
-): Promise<OrcaIdleResult & { timedOut?: true }> {
+function tryParseOrcaJson(text?: string): unknown {
+  if (typeof text !== 'string') return undefined;
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
   try {
-    const waited = await runner({
-      command,
-      args: [
-        'terminal',
-        'wait',
-        '--terminal',
-        terminalHandle,
-        '--for',
-        'tui-idle',
-        '--timeout-ms',
-        String(timeoutMs),
-        '--json',
-      ],
-      cwd,
-      signal,
-    }).catch((error: unknown) => {
-      // The real runner rejects nonzero exits; Orca may still have returned a structured timeout.
-      if (!isRecord(error) || typeof error.exitCode !== 'number' || typeof error.stdout !== 'string') throw error;
-      return {
-        stdout: error.stdout,
-        stderr: typeof error.stderr === 'string' ? error.stderr : undefined,
-        exitCode: error.exitCode,
-      };
-    });
-    const stderr = waited.stderr?.trim();
-    let response: unknown;
-    try {
-      response = JSON.parse(waited.stdout);
-    } catch (error) {
-      const diagnostic = stderr || waited.stdout.trim();
-      if (diagnostic) throw new SyntaxError(`Invalid Orca terminal wait response: ${diagnostic}`, { cause: error });
-      throw error;
-    }
-    if (!isRecord(response) || typeof response.ok !== 'boolean') {
-      throw new SyntaxError('Invalid Orca terminal wait response');
-    }
-    const successfulExit = waited.exitCode === undefined || waited.exitCode === 0;
-    if (response.ok) {
-      if (!successfulExit) {
-        throw new Error(`${command} exited ${waited.exitCode}: ${stderr || waited.stdout.trim()}`);
-      }
-      return { idle: true };
-    }
-    const detail = isRecord(response.error) ? response.error : undefined;
-    const code = typeof detail?.code === 'string' ? detail.code : undefined;
-    const isBoundedTimeout = response.error === undefined ? successfulExit : code === 'timeout';
-    if (isBoundedTimeout) return { idle: false, reason: 'Terminal is busy', timedOut: true };
-    const diagnostic = (typeof detail?.message === 'string' && detail.message.trim()) || stderr;
-    throw new Error([code, diagnostic].filter(Boolean).join(': ') || `Orca terminal wait failed (exit ${waited.exitCode ?? 'unknown'})`);
-  } catch (error) {
-    if (options?.throwOnProbeError) throw error;
-    return {
-      idle: false,
-      reason: `Terminal idle wait failed: ${String(error)}`,
-    };
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
   }
 }
 
-/** Read the actual terminal surface; older injected inventories may omit the terminal record. */
+/** Read terminal metadata from Orca; older injected inventories may omit the terminal record. */
 export async function readOrcaTerminal(
   runner: CommandRunner,
   command: string,
@@ -981,162 +879,6 @@ export async function readOrcaTerminal(
   if (terminal && typeof terminal === 'object' && !Array.isArray(terminal)) return terminal;
   if (runner === runCommand) throw new Error('Orca terminal show returned no terminal');
   return undefined;
-}
-
-export interface OrcaTerminalScreen {
-  readonly source: 'screen' | 'stream' | 'screen-unavailable' | undefined;
-  readonly text?: string;
-  readonly draft?: string;
-}
-
-function isUnsupportedOrcaScreenFlag(parsed: unknown): boolean {
-  return isRecord(parsed) && parsed.ok === false && isRecord(parsed.error) &&
-    parsed.error.code === 'invalid_argument' && typeof parsed.error.message === 'string' &&
-    /\bunknown flag\s+['"`]?--screen(?![\w-])/i.test(parsed.error.message);
-}
-
-export async function readOrcaTerminalScreen(
-  runner: CommandRunner, command: string, terminalHandle: string, cwd?: string, signal?: AbortSignal,
-): Promise<OrcaTerminalScreen> {
-  let result;
-  try {
-    result = await runner({ command, args: ['terminal', 'read', '--terminal', terminalHandle, '--screen', '--json'], cwd, signal });
-  } catch (error) {
-    // The subprocess runner rejects nonzero exits but preserves Orca's structured stdout.
-    if (isRecord(error) && typeof error.exitCode === 'number' && typeof error.stdout === 'string') {
-      let parsed;
-      try {
-        parsed = JSON.parse(error.stdout);
-      } catch {
-        throw error;
-      }
-      if (isUnsupportedOrcaScreenFlag(parsed)) return { source: undefined };
-    }
-    throw error;
-  }
-  const parsed = JSON.parse(result.stdout);
-  if (isUnsupportedOrcaScreenFlag(parsed)) return { source: undefined };
-  if ((result.exitCode !== undefined && result.exitCode !== 0) || parsed?.ok !== true) {
-    throw new Error(`Orca terminal read failed: ${(result.stderr || result.stdout).trim()}`);
-  }
-  const terminal = parsed.result?.terminal;
-  if (!isRecord(terminal)) throw new Error('Orca terminal read returned no terminal');
-  const draft = typeof terminal.draft === 'string' ? terminal.draft : undefined;
-  const source = terminal.source as OrcaTerminalScreen['source'];
-  if (source !== 'screen') return { source, draft };
-  if (!Array.isArray(terminal.tail)) throw new Error('Orca terminal read returned no screen tail');
-  return { source, text: terminal.tail.join('\n'), draft };
-}
-
-interface OrcaComposerOptions {
-  requirePreview?: boolean;
-  expectedAgent?: SupportedOrcaAgent;
-  readScreen?: boolean;
-}
-
-function isCollapsedOrcaScreen(surface: string): boolean {
-  const nonEmpty = surface.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  return nonEmpty.length > 0 && nonEmpty.every(line => line.length <= 2);
-}
-
-async function verifyOrcaTerminalComposerSurface(
-  runner: CommandRunner, command: string, terminal: OrcaTerminalRow, cwd: string | undefined,
-  signal: AbortSignal | undefined, options: OrcaComposerOptions & { alwaysReadScreen?: boolean },
-): Promise<OrcaIdleResult> {
-  if (!isUsableTerminal(terminal))
-    return { idle: false, reason: 'Terminal is disconnected or not writable' };
-  const { expectedAgent, requirePreview } = options;
-  if (expectedAgent && (typeof terminal.preview === 'string' || terminal.agentIdentity != null) &&
-      !matchesOrcaAgentIdentity(terminal.agentIdentity, expectedAgent)) {
-    return { idle: false, reason: 'Target agent is not ready in terminal' };
-  }
-  const hasAgent = Boolean(expectedAgent || terminal.agentIdentity);
-  const composerAgent = terminal.agentIdentity ?? expectedAgent;
-
-  const requiresAntigravityPrompt = (surface: string, fromScreen: boolean): boolean =>
-    expectedAgent === 'antigravity' ||
-    (matchesOrcaAgentIdentity(terminal.agentIdentity, 'antigravity') &&
-      (fromScreen || requirePreview === true || surface.trim().length > 0));
-
-  const evaluateSurface = (surface: unknown, fromScreen: boolean): OrcaIdleResult => {
-    if (typeof surface !== 'string') {
-      return requirePreview ? { idle: false, reason: 'Terminal composer is unverifiable' } : { idle: true };
-    }
-    if (fromScreen && hasAgent && !hasOrcaComposerPrompt(surface, composerAgent) && isCollapsedOrcaScreen(surface)) {
-      return {
-        idle: false,
-        reason: 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)',
-      };
-    }
-    if (requiresAntigravityPrompt(surface, fromScreen) && !hasOrcaComposerPrompt(surface, composerAgent))
-      return { idle: false, reason: 'Antigravity composer prompt is not ready' };
-    if (!isOrcaComposerEmpty(surface, composerAgent))
-      return { idle: false, reason: 'Terminal composer has unsent draft' };
-    return { idle: true };
-  };
-
-  const useScreen = options.readScreen ?? (runner === runCommand);
-  if (!useScreen || !options.alwaysReadScreen) {
-    const preview = evaluateSurface(terminal.preview, false);
-    const previewCollapsed =
-      useScreen &&
-      hasAgent &&
-      typeof terminal.preview === 'string' &&
-      !hasOrcaComposerPrompt(terminal.preview, composerAgent) &&
-      isCollapsedOrcaScreen(terminal.preview);
-    if ((preview.idle && !previewCollapsed) || !useScreen) return preview;
-  }
-  const screen = await readOrcaTerminalScreen(runner, command, terminal.handle, cwd, signal);
-  if (screen.draft?.trim()) return { idle: false, reason: 'Terminal composer has unsent draft' };
-  return screen.source === 'screen' ? evaluateSurface(screen.text, true) : evaluateSurface(terminal.preview, false);
-}
-
-async function checkOrcaTerminalComposer(
-  runner: CommandRunner, command: string, terminalHandle: string, cwd?: string, signal?: AbortSignal,
-  options?: OrcaComposerOptions,
-): Promise<OrcaIdleResult> {
-  const terminal = await readOrcaTerminal(runner, command, terminalHandle, cwd, signal);
-  if (!terminal) {
-    return options?.requirePreview ? { idle: false, reason: 'Terminal composer is unverifiable' } : { idle: true };
-  }
-  return verifyOrcaTerminalComposerSurface(runner, command, terminal, cwd, signal, {
-    ...options, alwaysReadScreen: options?.requirePreview,
-  });
-}
-
-/** Every terminal-only target receives the same composer protection as workspace targets. */
-export async function probeOrcaTerminalIdle(
-  runner: CommandRunner,
-  command: string,
-  terminalHandle: string,
-  cwd?: string,
-  signal?: AbortSignal,
-  options?: OrcaProbeOptions & { verifyComposerLast?: boolean; expectedAgent?: SupportedOrcaAgent },
-): Promise<OrcaIdleResult> {
-  try {
-    const expectedAgent = options?.verifyComposerLast ? options.expectedAgent : undefined;
-    const readScreen = options?.readScreen;
-    const composer = await checkOrcaTerminalComposer(runner, command, terminalHandle, cwd, signal, { expectedAgent, readScreen });
-    if (!composer.idle) return composer;
-    const result = await waitOrcaTerminalIdle(runner, command, terminalHandle, cwd, 1, signal, options);
-    if (result.idle && options?.verifyComposerLast && (runner === runCommand || readScreen === true)) {
-      return await checkOrcaTerminalComposer(runner, command, terminalHandle, cwd, signal, {
-        requirePreview: true, expectedAgent, readScreen,
-      });
-    }
-    return result.idle
-      ? result
-      : {
-          idle: false,
-          reason: `Terminal idle probe failed: ${result.reason ?? 'Terminal is busy'}`,
-        };
-  } catch (error) {
-    if (options?.throwOnProbeError) throw error;
-    return {
-      idle: false,
-      reason: `Terminal idle probe failed: ${String(error)}`,
-    };
-  }
 }
 
 export type SupportedOrcaAgent = 'antigravity' | 'claude' | 'codex';
@@ -1321,10 +1063,6 @@ export function extractLaunchOperationId(parsed: Record<string, unknown>): strin
   return undefined;
 }
 
-function hasUncertainLaunchOperationId(parsed: Record<string, unknown>): boolean {
-  return extractLaunchOperationId(parsed) !== undefined;
-}
-
 /**
  * Launch a fresh native Orca agent terminal tab (`orca agent launch --surface terminal --json`,
  * without `--prompt`). Validates `result.outcome.kind === 'terminal'` and a non-empty
@@ -1344,69 +1082,19 @@ export async function launchNativeOrcaAgentTerminal(
     throw new OrcaTerminalLaunchRejectedError(`Unsupported native Orca agent: ${String(agent)}`);
   }
   const selector = buildOrcaWorktreeSelector(cwd, options.worktreeId);
-  let launched;
-  try {
-    launched = await orcaMutationRunner(runner, cwd, options.worktreeId)({
-      command,
-      args: [
-        'agent',
-        'launch',
-        '--agent',
-        agent,
-        '--worktree',
-        selector,
-        '--surface',
-        'terminal',
-        '--json',
-      ],
-      cwd,
-      signal,
-    });
-  } catch (error) {
-    if (error instanceof CommandNotStartedError || error instanceof OrcaTerminalLaunchRejectedError) {
-      throw error;
-    }
-    const ambiguous = parseOrcaSelectorAmbiguousError(error, selector);
-    if (ambiguous) throw ambiguous;
-    const failure = error as { stdout?: unknown; exitCode?: unknown } | null;
-    if (typeof failure?.stdout === 'string' && failure.exitCode !== null) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(failure.stdout.trim());
-      } catch {
-        // Unparseable output cannot confirm pre-effect refusal.
-      }
-      if (isRecord(parsed) && parsed.ok === false && !hasUncertainLaunchOperationId(parsed)) {
-        throw new OrcaTerminalLaunchRejectedError(error instanceof Error ? error.message : String(error), {
-          cause: error,
-        });
-      }
-    }
-    throw error;
-  }
-  const ambiguousOutput = parseOrcaSelectorAmbiguousError(launched.stdout, selector);
-  if (ambiguousOutput) throw ambiguousOutput;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(launched.stdout.trim());
-  } catch {
-    // Classified below as an unknown outcome.
-  }
-  if (isRecord(parsed) && parsed.ok === false) {
-    const detail = (launched.stderr || launched.stdout).trim();
-    if (!hasUncertainLaunchOperationId(parsed)) {
-      throw new OrcaTerminalLaunchRejectedError(`${command} rejected agent launch: ${detail}`);
-    }
-    throw new Error(`${command} agent launch outcome is uncertain: ${detail}`);
-  }
-  if (launched.exitCode !== undefined && launched.exitCode !== 0) {
-    throw new Error(`${command} exited ${launched.exitCode}: ${(launched.stderr || launched.stdout).trim()}`);
-  }
-  if (!isRecord(parsed) || parsed.ok !== true) {
-    throw new Error('Orca agent launch returned invalid JSON');
-  }
-  const result = isRecord(parsed.result) ? parsed.result : undefined;
-  const outcome = isRecord(result?.outcome) ? result.outcome : undefined;
+  const parsed = await runRetryableOrcaJsonCommand({
+    runner, command, cwd, worktreeId: options.worktreeId, signal,
+    label: 'Orca agent launch', selector,
+    buildArgs: () => ['agent', 'launch', '--agent', agent, '--worktree', selector, '--surface', 'terminal', '--json'],
+    classifyError: (payload, detail) => {
+      if (!isRecord(payload) || payload.ok !== false) return {};
+      const operationId = extractLaunchOperationId(payload);
+      return operationId
+        ? { requestId: operationId }
+        : { refusal: new OrcaTerminalLaunchRejectedError(`${command} rejected agent launch${detail ? `: ${detail}` : ''}`) };
+    },
+  });
+  const outcome = isRecord(parsed.result) && isRecord(parsed.result.outcome) ? parsed.result.outcome : undefined;
   if (outcome?.kind !== 'terminal') {
     throw new Error(`Orca agent launch did not start a terminal (kind=${String(outcome?.kind ?? 'missing')})`);
   }
@@ -1426,56 +1114,21 @@ export async function spawnOrcaWorkspaceTerminal(
 ): Promise<{ handle: string; raw: unknown }> {
   const launchCommand = buildOrcaAgentLaunchCommand(options);
   const selector = buildOrcaWorktreeSelector(cwd, options.worktreeId);
-  let spawned;
-  try {
-    spawned = await orcaMutationRunner(runner, cwd, options.worktreeId)({
-      command,
-      args: ['terminal', 'create', '--worktree', selector, '--command', launchCommand, '--json'],
-      cwd,
-      signal,
-    });
-  } catch (error) {
-    if (error instanceof CommandNotStartedError || error instanceof OrcaTerminalLaunchRejectedError)
-      throw error;
-    const ambiguous = parseOrcaSelectorAmbiguousError(error, selector);
-    if (ambiguous) throw ambiguous;
-    const failure = error as { stdout?: unknown; exitCode?: unknown } | null;
-    if (typeof failure?.stdout === 'string' && failure.exitCode !== null) {
-      let parsed;
-      try {
-        parsed = JSON.parse(failure.stdout.trim());
-      } catch {
-        // Unparseable output cannot confirm refusal.
-      }
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.ok === false) {
-        throw new OrcaTerminalLaunchRejectedError(error instanceof Error ? error.message : String(error), {
-          cause: error,
-        });
-      }
-    }
-    throw error;
-  }
-  const ambiguousOutput = parseOrcaSelectorAmbiguousError(spawned.stdout, selector);
-  if (ambiguousOutput) throw ambiguousOutput;
-  let parsed;
-  try {
-    parsed = JSON.parse(spawned.stdout.trim());
-  } catch {
-    // Classified below as an unknown outcome.
-  }
-  const record = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
-  if (record && parsed.ok === false) {
-    throw new OrcaTerminalLaunchRejectedError(
-      `${command} rejected terminal launch: ${(spawned.stderr || spawned.stdout).trim()}`,
-    );
-  }
-  if (spawned.exitCode !== undefined && spawned.exitCode !== 0) {
-    throw new Error(`${command} exited ${spawned.exitCode}: ${(spawned.stderr || spawned.stdout).trim()}`);
-  }
-  if (!record) throw new Error('Orca terminal create returned invalid JSON');
-  const handle = parsed.result?.terminal?.handle ?? parsed.result?.handle ?? parsed.handle;
-  if (typeof handle !== 'string' || !handle.trim())
+  const parsed = await runRetryableOrcaJsonCommand({
+    runner, command, cwd, worktreeId: options.worktreeId, signal,
+    label: 'Orca terminal create', selector, requireOkTrue: false,
+    buildArgs: () => ['terminal', 'create', '--worktree', selector, '--command', launchCommand, '--json'],
+    classifyError: (payload, detail) =>
+      isRecord(payload) && payload.ok === false
+        ? { refusal: new OrcaTerminalLaunchRejectedError(`${command} rejected terminal launch${detail ? `: ${detail}` : ''}`) }
+        : {},
+  });
+  const result = isRecord(parsed.result) ? parsed.result : undefined;
+  const terminal = isRecord(result?.terminal) ? result.terminal : undefined;
+  const handle = terminal?.handle ?? result?.handle ?? parsed.handle;
+  if (typeof handle !== 'string' || !handle.trim()) {
     throw new Error('Orca terminal create returned no handle');
+  }
   return { handle: handle.trim(), raw: parsed };
 }
 
@@ -1600,122 +1253,159 @@ export class OrcaTerminalSendRefusedError extends Error {
   }
 }
 
-function orcaTerminalSendRefusal(parsed: unknown): OrcaTerminalSendRefusedError | undefined {
-  if (!isRecord(parsed)) return undefined;
-  const send = isRecord(parsed.result) ? parsed.result.send : undefined;
-  if (isRecord(send) && send.accepted === false) {
-    return new OrcaTerminalSendRefusedError(typeof send.refusedReason === 'string' ? send.refusedReason : undefined);
-  }
-  if (
-    parsed.ok === false &&
-    isRecord(parsed.error) &&
-    isRecord(parsed.error.data) &&
-    parsed.error.data.effectsApplied === false
-  ) {
-    const code = typeof parsed.error.code === 'string' && parsed.error.code.trim()
-      ? parsed.error.code.trim()
-      : undefined;
-    return new OrcaTerminalSendRefusedError(code);
-  }
-  return undefined;
-}
-
-/** Send one line (plus Enter) to a terminal; the caller must have proven it idle first. */
+/** Minimal raw shell command writer for bare-shell agent bootstrap only; never sends Dealer wakeups. */
 export async function sendOrcaTerminalText(
   runner: CommandRunner,
   command: string,
   terminalHandle: string,
   text: string,
-  options: { cwd?: string; signal?: AbortSignal; waitSubmit?: number; expectedAgent?: SupportedOrcaAgent } = {},
+  options: { cwd?: string; signal?: AbortSignal } = {},
 ): Promise<void> {
-  const args = [
-    'terminal',
-    'send',
-    '--terminal',
-    terminalHandle,
-    '--text',
-    singleLine(text),
-    '--enter',
-    ...(options.waitSubmit !== undefined ? ['--wait-submit', String(options.waitSubmit)] : []),
-    '--json',
-  ];
+  const args = ['terminal', 'send', '--terminal', terminalHandle, '--text', singleLine(text), '--enter', '--json'];
   const mutationRunner = orcaMutationRunner(runner, options.cwd);
-  const sendOnce = async (request: CommandRequest): Promise<unknown> => {
-    let returned: Awaited<ReturnType<CommandRunner>> | undefined;
-    let output;
-    try {
-      output = await checkedCommand(async request => {
-        returned = await mutationRunner(request);
-        return returned;
-      }, request);
-    } catch (error) {
-      // Orca emits its refusal receipt or pre-effect RPC error before exiting 1. Preserve stdout
-      // whether the runner returned the non-zero status or attached it to a rejection.
-      const failed = returned ?? (error as { stdout?: unknown; exitCode?: unknown } | null);
-      if (typeof failed?.exitCode === 'number' && failed.exitCode !== 0 && typeof failed.stdout === 'string') {
-        let parsed;
-        try {
-          parsed = JSON.parse(failed.stdout);
-        } catch {
-          throw error;
-        }
-        const refusal = orcaTerminalSendRefusal(parsed);
-        if (refusal) throw refusal;
-      }
-      throw error;
-    }
+  const sendOnce = async (request: CommandRequest): Promise<void> => {
+    const output = await checkedCommand(mutationRunner, request);
     const parsed = JSON.parse(output.stdout);
-    const refusal = orcaTerminalSendRefusal(parsed);
-    if (refusal) throw refusal;
     if (parsed?.ok === false) throw new Error('Orca terminal send failed');
-    return parsed;
   };
-  let parsed: unknown;
   try {
-    parsed = await sendOnce({ command, args, cwd: options.cwd, signal: options.signal });
+    await sendOnce({ command, args, cwd: options.cwd, signal: options.signal });
   } catch (error) {
-    const missingSender = 'no_active_sender_terminal';
-    const canUseSelf = error instanceof OrcaTerminalSendRefusedError
-      ? error.refusedReason === missingSender
-      : !(error instanceof SyntaxError) && String(error).includes(missingSender);
-    if (!canUseSelf) throw error;
-    parsed = await sendOnce({
-      command,
-      args: [...args, '--allow-self'],
-      cwd: options.cwd,
-      signal: options.signal,
+    if (error instanceof SyntaxError || !String(error).includes('no_active_sender_terminal')) throw error;
+    await sendOnce({
+      command, args: [...args, '--allow-self'], cwd: options.cwd, signal: options.signal,
       env: { ...process.env, ORCA_TERMINAL_ID: terminalHandle },
     });
   }
-  if (options.waitSubmit === undefined && options.expectedAgent === undefined) return;
-  if (!isRecord(parsed) || parsed.ok !== true) throw new Error('Orca terminal send receipt did not verify input acceptance');
-  // Older injected runners can acknowledge a send with only an OK envelope.
-  if (!Object.hasOwn(parsed, 'result')) return;
-  const send = isRecord(parsed.result) ? parsed.result.send : undefined;
-  if (!isRecord(send) || send.accepted !== true) throw new Error('Orca terminal send receipt did not verify input acceptance');
-  const prompt = send.prompt;
-  if (!isRecord(prompt)) throw new Error('Orca terminal send is missing prompt receipt');
-  const { provider, observation, stages } = prompt;
-  const requestId = prompt.requestId ?? send.requestId ?? 'unknown';
-  if (observation === 'permission' || observation === 'incarnation_replaced') {
-    throw new Error(`Orca prompt delivery unverified: ${observation} (request ${requestId})`);
+}
+
+/** Shared single-retry JSON command helper for Orca mutation primitives (`--retry-request` / `--retry-launch`). */
+export async function runRetryableOrcaJsonCommand<TClassification extends {
+  refusal?: Error;
+  retryId?: string;
+  requestId?: string;
+}>(options: {
+  runner: CommandRunner;
+  command: string;
+  buildArgs: (retryId?: string) => string[];
+  cwd?: string;
+  worktreeId?: string;
+  signal?: AbortSignal;
+  label: string;
+  retryFlag?: string;
+  selector?: string;
+  requireOkTrue?: boolean;
+  classifyError: (parsed: unknown, detail?: string) => TClassification;
+}): Promise<Record<string, unknown>> {
+  const mutationRunner = orcaMutationRunner(options.runner, options.cwd, options.worktreeId);
+  const errorDetailOf = (parsed: unknown, stderr?: string): string => {
+    const err = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
+    const msg = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : undefined;
+    return msg ?? (typeof stderr === 'string' && stderr.trim() ? stderr.trim() : '');
+  };
+  const runOnce = async (retryId?: string) => {
+    let output: Awaited<ReturnType<CommandRunner>>;
+    try {
+      output = await mutationRunner({ command: options.command, args: options.buildArgs(retryId), cwd: options.cwd, signal: options.signal });
+    } catch (error) {
+      if (error instanceof CommandNotStartedError || error instanceof OrcaTerminalSendRefusedError || error instanceof OrcaTerminalLaunchRejectedError) {
+        throw error;
+      }
+      if (options.selector) {
+        const ambiguous = parseOrcaSelectorAmbiguousError(error, options.selector);
+        if (ambiguous) throw ambiguous;
+      }
+      const failed = error as { stdout?: unknown; stderr?: unknown; exitCode?: unknown } | null;
+      const parsed = typeof failed?.stdout === 'string' && failed.exitCode !== null ? tryParseOrcaJson(failed.stdout) : undefined;
+      if (parsed === undefined && options.selector) throw error;
+      const detail = errorDetailOf(parsed, typeof failed?.stderr === 'string' ? failed.stderr : undefined)
+        || (error instanceof Error ? error.message : String(error));
+      return { ok: false as const, ...options.classifyError(parsed, detail), detail, cause: error };
+    }
+    if (options.selector) {
+      const ambiguous = parseOrcaSelectorAmbiguousError(output.stdout, options.selector);
+      if (ambiguous) throw ambiguous;
+    }
+    const parsed = tryParseOrcaJson(output.stdout);
+    const detail = errorDetailOf(parsed, output.stderr);
+    const classified = options.classifyError(parsed, detail);
+    if (classified.refusal) return { ok: false as const, ...classified, detail: classified.refusal.message };
+    if (isRecord(parsed) && parsed.ok === false) {
+      return { ok: false as const, ...classified, detail: detail || (output.stderr || output.stdout).trim() };
+    }
+    if (output.exitCode !== undefined && output.exitCode !== 0) {
+      throw new Error(`${options.command} exited ${output.exitCode}: ${(output.stderr || output.stdout).trim()}`);
+    }
+    if (!isRecord(parsed) || (options.requireOkTrue !== false && parsed.ok !== true)) throw new Error(`${options.label} returned invalid JSON`);
+    return { ok: true as const, parsed };
+  };
+
+  let attempt = await runOnce();
+  if (!attempt.ok) {
+    if (attempt.refusal) throw attempt.refusal;
+    if (!attempt.retryId) {
+      throw new Error(
+        attempt.requestId
+          ? `${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${attempt.requestId}): ${attempt.detail}`
+          : `${options.label} failed: ${attempt.detail}`,
+        attempt.cause !== undefined ? { cause: attempt.cause } : undefined,
+      );
+    }
+    const firstId = attempt.retryId;
+    const retry = await runOnce(firstId).catch(retryError => {
+      throw new Error(`${options.label} retry failed (${options.retryFlag ?? 'requestId'}=${firstId}): ${retryError instanceof Error ? retryError.message : String(retryError)}`, { cause: retryError });
+    });
+    if (!retry.ok) {
+      throw new Error(`${options.label} outcome is uncertain (${options.retryFlag ?? 'requestId'}=${retry.requestId ?? firstId}): ${retry.detail}`, retry.cause !== undefined ? { cause: retry.cause } : undefined);
+    }
+    attempt = retry;
   }
-  if (provider === 'old-host') return;
-  if (typeof provider !== 'string' || !provider.trim()) {
-    throw new Error(`Orca prompt receipt is missing provider (request ${requestId})`);
-  }
-  if (options.expectedAgent && !matchesOrcaAgentIdentity(provider, options.expectedAgent)) {
-    throw new Error(`Orca prompt provider ${provider} did not verify delivery to ${options.expectedAgent} (request ${requestId})`);
-  }
-  if (observation !== (provider === 'unsupported' ? 'unsupported' : 'supported')) {
-    throw new Error(`Orca prompt receipt has invalid observation (request ${requestId}, provider ${provider}, observation ${observation})`);
-  }
-  if (!Array.isArray(stages) || stages.some(stage => typeof stage !== 'string')) {
-    throw new Error(`Orca prompt receipt has invalid stages (request ${requestId}, provider ${provider}, stages ${JSON.stringify(stages)})`);
-  }
-  if (options.waitSubmit !== undefined && provider !== 'unsupported' && !stages.includes('turn_started')) {
-    throw new Error(`Orca prompt turn not observed (request ${requestId}, provider ${provider}, observation ${observation}, stages ${JSON.stringify(stages)})`);
-  }
+  return attempt.parsed;
+}
+
+const PRE_EFFECT_ORCHESTRATION_SEND_CODES = new Set([
+  'terminal_not_found',
+  'chat_not_found',
+  'no_active_sender_terminal',
+]);
+
+/**
+ * Single queued wakeup delivery primitive for Orca terminals and Runs via native
+ * `orca orchestration send --from dealer --to <recipient> --delivery queue`.
+ * Replays at most once with `--retry-request` on transient errors; never falls back to `terminal send`.
+ */
+export async function sendOrcaOrchestrationWakeup(
+  runner: CommandRunner,
+  command: string,
+  recipient: string,
+  subject: string,
+  body: string,
+  options: { cwd?: string; worktreeId?: string; signal?: AbortSignal } = {},
+): Promise<{ messageId: string; raw: unknown }> {
+  const parsed = await runRetryableOrcaJsonCommand({
+    runner, command, cwd: options.cwd, worktreeId: options.worktreeId, signal: options.signal,
+    label: 'Orca orchestration send',
+    buildArgs: retryId => [
+      'orchestration', 'send', '--from', 'dealer', '--to', recipient, '--delivery', 'queue',
+      '--subject', singleLine(subject), '--body', singleLine(body),
+      ...(retryId ? ['--retry-request', retryId] : []), '--json',
+    ],
+    classifyError: payload => {
+      if (!isRecord(payload) || payload.ok !== false || !isRecord(payload.error)) return {};
+      const code = typeof payload.error.code === 'string' && payload.error.code.trim() ? payload.error.code.trim() : undefined;
+      const data = isRecord(payload.error.data) ? payload.error.data : undefined;
+      if (data?.effectsApplied === false || (data?.effectsApplied !== true && code && PRE_EFFECT_ORCHESTRATION_SEND_CODES.has(code))) {
+        return { refusal: new OrcaTerminalSendRefusedError(code) };
+      }
+      const requestId = [data?.orchestrationRequestId, data?.requestId, payload.error.orchestrationRequestId]
+        .find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim();
+      return { requestId, retryId: requestId && code !== 'retry_not_replayable' ? requestId : undefined };
+    },
+  });
+  const messageId = isRecord(parsed.result) && typeof parsed.result.messageId === 'string'
+    ? parsed.result.messageId.trim() : '';
+  if (!messageId) throw new Error('Orca orchestration send receipt is missing messageId');
+  return { messageId, raw: parsed };
 }
 
 /** A deterministic Orca refusal (for example a pinned tab), which retrying cannot resolve. */
@@ -2005,14 +1695,6 @@ export async function ensureOrcaWorkspace(
   return { workspacePath: path, ...(worktreeId ? { worktreeId } : {}), created: true };
 }
 
-export async function resolveOrcaWorkspaceTerminal(
-  runner: CommandRunner,
-  command: string,
-  cwd: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  return (await resolveOrSpawnOrcaWorkspaceTerminal(runner, command, cwd, signal)).handle;
-}
 export function orcaAgent(value: unknown): SupportedOrcaAgent {
   if (value === undefined) return 'antigravity';
   if (value === 'antigravity' || value === 'antigravity-cli') return 'antigravity';
@@ -2176,4 +1858,4 @@ export async function pickSeaCreatureName(options: PickSeaCreatureNameOptions): 
   }
 }
 
-export { defaultAgentLaunchCommand } from '../plugins-agent-host/hosts.ts';
+export { defaultAgentLaunchCommand, trustAntigravityWorkspace } from '../plugins-agent-host/hosts.ts';

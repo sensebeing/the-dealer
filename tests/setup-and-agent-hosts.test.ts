@@ -2229,6 +2229,9 @@ for (const [name, create] of [
     const fakeCodex = createFakeCodexAppServer({ nextThreadId: () => 'task-session' });
     const commandRunner: CommandRunner = async request => {
       calls.push(request);
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+      }
       return { stdout: '{"ok":true}' };
     };
     const wakeup = new WakeupRedriveService({
@@ -2279,8 +2282,8 @@ for (const [name, create] of [
     assert.deepEqual(store.list({ mailboxId: worktreeMailbox }).items.map(item => item.envelope.id), ['reply']);
     assert.equal(store.getWakeTarget('task:reply'), undefined);
     const last = calls.at(-1)!;
-    assert.deepEqual(last.args.slice(0, 2), ['terminal', 'send']);
-    assert.equal(last.args[last.args.indexOf('--terminal') + 1], 'term_origin');
+    assert.deepEqual(last.args.slice(0, 2), ['orchestration', 'send']);
+    assert.equal(last.args[last.args.indexOf('--to') + 1], 'term_origin');
   });
 }
 

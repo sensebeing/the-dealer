@@ -190,7 +190,7 @@ test('fixed workspaces bootstrap once and orphaned terminals neither block nor w
   orphanConnected = true;
   assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', path)).idle, true);
   orphanPreview = '> draft text';
-  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', path)).idle, false);
+  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', path)).idle, true, 'draft text never blocks lifecycle quiescence');
   orphanPreview = '';
   assert.deepEqual(await resolveOrSpawnOrcaWorkspaceTerminal(runner, 'orca', path), { handle: 'live', spawned: false });
   onlyOrphan = true;
@@ -225,12 +225,12 @@ test('default Antigravity launcher invokes native agy and never the retired Magp
   assert.equal(defaultAntigravityLaunchCommand(), 'agy --dangerously-skip-permissions');
 });
 
-test('spawned terminals with custom command wait for idle before a prefixed pointer is injected', async t => {
+test('spawned terminals with custom command launch and deliver a prefixed pointer via queued orchestration send', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
-  let idleCalls = 0;
   const calls: CommandRequest[] = [];
   let spawned = false;
+  let sendReady = false;
   const customCmd = 'agy --model custom';
   const runner: CommandRunner = async call => {
     calls.push(call);
@@ -240,6 +240,12 @@ test('spawned terminals with custom command wait for idle before a prefixed poin
       spawned = true;
       return { stdout: JSON.stringify({ ok: true, result: { handle: 'new' } }) };
     }
+    if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+      if (!sendReady) {
+        return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }) };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-custom-1' } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const service = new WakeupRedriveService({
@@ -247,7 +253,7 @@ test('spawned terminals with custom command wait for idle before a prefixed poin
     flushIntervalMs: 60000,
     drivers: createTestWakeupDrivers({
       commandRunner: runner,
-      idleCheck: async () => ({ idle: ++idleCalls !== 2 }),
+      idleCheck: async () => ({ idle: true }),
     }),
   });
   t.after(() => service.stop());
@@ -260,12 +266,15 @@ test('spawned terminals with custom command wait for idle before a prefixed poin
     },
   });
   const first = await service.flushMailbox('stream:fixed');
-  assert.match(first.reason!, /Terminal spawned/);
-  assert.equal(calls.some(call => call.args[1] === 'send'), false);
+  assert.equal(first.woke, false);
+  assert.match(first.reason!, /terminal_not_found/);
+  assert.notEqual(store.getWakeTarget('stream:fixed')?.deliveryInDoubt, true);
+  sendReady = true;
   await service.flushMailbox('stream:fixed', { force: true });
-  const send = calls.find(call => call.args[1] === 'send')!;
-  assert.match(argument(send, '--text'), /^Read guide then handle You have/);
-  assert.equal(argument(send, '--text').includes('\n'), false);
+  const sends = calls.filter(call => call.args[0] === 'orchestration' && call.args[1] === 'send');
+  const send = sends.at(-1)!;
+  assert.match(argument(send, '--body'), /^Read guide then handle You have/);
+  assert.equal(argument(send, '--body').includes('\n'), false);
 });
 
 test('Lark auth, personalized markdown, root threading, deleted root fallback and restart cursor', async t => {
@@ -408,7 +417,7 @@ test('control frames cannot override inbox using an explicit spawn executor', as
   assert.deepEqual(item.envelope.payload.localAttachments, []);
 });
 
-test('native bootstrap stores canonical path, launches natively without --prompt, and blocks newborn TUI until authoritative idle', async t => {
+test('native bootstrap stores canonical path, launches natively without --prompt, and delivers directly via queued orchestration send', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const path = join(root, 'canonical');
@@ -432,7 +441,12 @@ test('native bootstrap stores canonical path, launches natively without --prompt
         }),
       };
     }
-    if (call.args[1] === 'wait') return { stdout: JSON.stringify({ ok: ready }) };
+    if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+      if (!ready) {
+        return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code: 'not_ready', data: { effectsApplied: false } } }) };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-newborn' } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const service = new WakeupRedriveService({ store, flushIntervalMs: 60000, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
@@ -447,24 +461,25 @@ test('native bootstrap stores canonical path, launches natively without --prompt
   assert.equal(first.woke, false);
   assert.equal(store.getWakeTarget('default')?.driverConfig?.workspacePath, path);
   assert.equal(store.getWakeTarget('default')?.driverConfig?.terminalHandle, 'term');
+  assert.notEqual(store.getWakeTarget('default')?.deliveryInDoubt, true);
   const launch = calls.find(call => call.args[0] === 'agent' && call.args[1] === 'launch')!;
   assert.ok(launch);
   assert.equal(argument(launch, '--agent'), 'antigravity');
   assert.equal(argument(launch, '--surface'), 'terminal');
   assert.equal(launch.args.includes('--prompt'), false);
   assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
-  assert.ok(calls.some(call => call.args.includes('25000')));
-  assert.equal(calls.some(call => call.args[1] === 'send'), false);
+  assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'wait'), false);
 
   ready = true;
   const second = await service.flushMailbox('default', { force: true });
   assert.equal(second.woke, true, second.reason);
   assert.equal(calls.filter(call => call.args[0] === 'agent' && call.args[1] === 'launch').length, 1);
-  const sends = calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send');
-  assert.equal(sends.length, 1);
-  assert.equal(argument(sends[0], '--terminal'), 'term');
-  assert.equal(argument(sends[0], '--wait-submit'), '15');
-  assert.match(argument(sends[0], '--text'), /You have 1 Dealer message\(s\) in default/);
+  const sends = calls.filter(call => call.args[0] === 'orchestration' && call.args[1] === 'send');
+  assert.equal(sends.length, 2);
+  assert.equal(argument(sends[1], '--from'), 'dealer');
+  assert.equal(argument(sends[1], '--to'), 'term');
+  assert.equal(argument(sends[1], '--delivery'), 'queue');
+  assert.match(argument(sends[1], '--body'), /You have 1 Dealer message\(s\) in default/);
 });
 
 test('Lark filtering honors explicit empty mailboxes, kinds, self and notification overrides', async t => {
@@ -547,7 +562,7 @@ for (const type of ['question', 'reply', 'settle'] as const) {
   });
 }
 
-test('bare-shell bootstrap defers task text until the next authoritative idle tick', async t => {
+test('bare-shell bootstrap defers wakeup pointer until the next tick and then delivers via queued orchestration send', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const calls: CommandRequest[] = [];
@@ -561,7 +576,9 @@ test('bare-shell bootstrap defers task text until the next authoritative idle ti
       handle: 'shell-1', connected: true, writable: true, preview: detected ? '>' : 'user@mac %',
       ...(detected ? { agentIdentity: 'antigravity' } : {}),
     }] } }) };
-    if (call.args[1] === 'wait') return { stdout: '{"ok":true}' };
+    if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-shell-1' } }) };
+    }
     assert.equal(call.args[1], 'send');
     return { stdout: '{"ok":true}' };
   };
@@ -570,18 +587,19 @@ test('bare-shell bootstrap defers task text until the next authoritative idle ti
   store.enqueue([envelope('shell-bootstrap')], { wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath: root } } });
   const first = await service.flushMailbox('default');
   assert.equal(first.woke, false);
-  assert.match(first.reason!, /Terminal spawned; waiting for tui-idle/);
-  const sends = () => calls.filter(call => call.args[1] === 'send');
-  assert.equal(sends().length, 1);
-  assert.equal(argument(sends()[0], '--terminal'), 'shell-1');
-  assert.equal(argument(sends()[0], '--text'), defaultAntigravityLaunchCommand());
+  assert.match(first.reason!, /Terminal spawned; waiting for agent startup before wakeup/);
+  const termSends = calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send');
+  assert.equal(termSends.length, 1);
+  assert.equal(argument(termSends[0], '--terminal'), 'shell-1');
+  assert.equal(argument(termSends[0], '--text'), defaultAntigravityLaunchCommand());
   assert.equal(store.getWakeTarget('default')?.pendingWake, true);
   detected = true;
   const second = await service.flushMailbox('default', { force: true });
   assert.equal(second.woke, true);
-  assert.equal(sends().length, 2);
-  assert.equal(argument(sends()[1], '--terminal'), 'shell-1');
-  assert.match(argument(sends()[1], '--text'), /^You have 1 Dealer message/);
+  const orchSends = calls.filter(call => call.args[0] === 'orchestration' && call.args[1] === 'send');
+  assert.equal(orchSends.length, 1);
+  assert.equal(argument(orchSends[0], '--to'), 'shell-1');
+  assert.match(argument(orchSends[0], '--body'), /^You have 1 Dealer message/);
 });
 
 test('temporary workspace bootstrap does not modify default Antigravity settings', async t => {
@@ -2732,8 +2750,9 @@ test('DealerNodeRuntime notifies Lark on wake-fence transitions after both flush
         onLarkCall = undefined;
         return { stdout: JSON.stringify({ data: { message_id: `rt-lark-${larkCalls.length}` } }) };
       }
-      if (call.args[0] === 'terminal' && call.args[1] === 'send' && failSend) {
-        throw new Error('Orca prompt turn not observed');
+      if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+        if (failSend) throw new Error('Orca orchestration send timed out');
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-rt-ok' } }) };
       }
       return { stdout: '{"ok":true}' };
     },
@@ -2759,7 +2778,7 @@ test('DealerNodeRuntime notifies Lark on wake-fence transitions after both flush
   await runtime.larkNotifier!.flush();
   assert.equal(larkCalls.length, 1);
   assert.ok(argument(larkCalls[0], '--markdown').includes('**[wake · fenced] stream:rt-flush**'));
-  assert.ok(argument(larkCalls[0], '--markdown').includes('Orca prompt turn not observed'));
+  assert.ok(argument(larkCalls[0], '--markdown').includes('Orca orchestration send timed out'));
 
   failSend = false;
   const unfenceReply = waitNextLarkCall();

@@ -287,14 +287,21 @@ function createFakeOrcaHarness(initial: {
       assert.equal(args.includes('--now'), false, 'agent send must never pass --now');
       const id = normalizeOrcaSessionId(args[2]);
       const chat = state.chats.find(c => c.orcaSessionId === id);
-      const requestId = `req-${nextReqSeq++}`;
-      if (chat) {
-        chat.visibleInList = true;
-        chat.paneKey = chat.paneKey ?? `structured-agent-session-${chat.orcaSessionId}:leaf-${nextReqSeq}`;
-        chat.places = undefined;
-        chat.state = 'working';
-        chat.updatedAt = Date.now();
+      if (!chat || (Array.isArray(chat.places) && chat.places.length === 0 && chat.visibleInList !== false)) {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: { code: 'agent_unknown', message: `Chat session ${id} is not open`, data: { effectsApplied: false } },
+          }),
+          exitCode: 1,
+        };
       }
+      const requestId = `req-${nextReqSeq++}`;
+      chat.visibleInList = true;
+      chat.paneKey = chat.paneKey ?? `structured-agent-session-${chat.orcaSessionId}:leaf-${nextReqSeq}`;
+      chat.places = undefined;
+      chat.state = 'working';
+      chat.updatedAt = Date.now();
       return {
         stdout: JSON.stringify({
           ok: true,
@@ -377,13 +384,12 @@ test('fixed mode surface:chat auto-creates workspace, launches empty chat, sends
   store.ack(lease1.deliveryId!, 'stream:inbox');
   harness.state.chats[0].state = 'done';
 
-  // Wave 2: reuses the exact same chat-sess-1 without launching a second chat and syncs paneKey.
+  // Wave 2: reuses the exact same chat-sess-1 directly via O(1) queued `agent send` without launching a second chat.
   const r2 = await executor.execute([makeMessage('m2')], context);
   assert.equal(r2.woke, true);
   const target2 = store.getWakeTarget('stream:inbox');
   assert.equal(target2?.driverConfig?.orcaSessionId, 'chat-sess-1');
   assert.equal(target2?.driverConfig?.lastSendRequestId, 'req-2');
-  assert.ok(typeof target2?.driverConfig?.paneKey === 'string' && target2.driverConfig.paneKey.startsWith('structured-agent-session-chat-sess-1:'));
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 1);
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 2);
 });
@@ -459,13 +465,28 @@ test('chat state matrix (working/blocked/waiting/unknown/truncated/closed-pure-s
       store,
       drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
     });
+    // Slot probe fails closed on non-done chat states (so maxConcurrency pools can spill over),
+    // while direct wakeup delivery queues via `orca agent send` (without `--now`).
+    const probeStore = new MailboxStore(join(root, `st-probe-${stateName}`, 'mailbox.json'));
+    t.after(() => probeStore.close());
+    probeStore.upsertWakeTarget('stream:inbox', {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      driverConfig: { surface: 'chat', orcaSessionId: 'sess-1', workspacePath, worktreeId: wtId, agent: 'antigravity' },
+    });
+    const probeWakeup = new WakeupRedriveService({
+      store: probeStore,
+      drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
+    });
+    const probed = await probeWakeup.probeSlot('stream:inbox');
+    assert.equal(probed.busy, true, `${stateName} must report busy on probeSlot`);
+    assert.match(String(probed.reason), expectedPattern);
     const outcome = await wakeup.flushMailbox('stream:inbox');
-    assert.equal(outcome.woke, false, `${stateName} must not deliver`);
-    assert.match(String(outcome.reason), expectedPattern);
-    assert.equal(harness.state.calls.filter(c => c.args[1] === 'send').length, 0);
+    assert.equal(outcome.woke, true, `${stateName} queues directly via agent send`);
+    assert.equal(harness.state.calls.filter(c => c.args[1] === 'send').length, 1);
   }
 
-  // Truncated agent list fails closed and never triggers a launch.
+  // Truncated agent list fails closed on unbound selection and never triggers a launch.
   {
     const store = new MailboxStore(join(root, 'st-truncated', 'mailbox.json'));
     t.after(() => store.close());
@@ -483,7 +504,7 @@ test('chat state matrix (working/blocked/waiting/unknown/truncated/closed-pure-s
       wakeTarget: {
         driver: 'orca-terminal',
         coalesceMs: 0,
-        driverConfig: { surface: 'chat', orcaSessionId: 'sess-1', workspacePath, worktreeId: wtId, agent: 'antigravity' },
+        driverConfig: { surface: 'chat', workspacePath, worktreeId: wtId, agent: 'antigravity' },
       },
     });
     const wakeup = new WakeupRedriveService({
@@ -496,29 +517,30 @@ test('chat state matrix (working/blocked/waiting/unknown/truncated/closed-pure-s
     assert.equal(harness.state.calls.filter(c => c.args[1] === 'launch').length, 0);
   }
 
-  // Pure session chat:<id> with places: [] (closed) fails closed with defer.
+  // Pure session chat:<id> with places: [] (closed) fails closed with defer (both probeSlot and direct send).
   {
     const store = new MailboxStore(join(root, 'st-pure-closed', 'mailbox.json'));
     t.after(() => store.close());
     const harness = createFakeOrcaHarness({
       chats: [{ orcaSessionId: 'closed-chat', agent: 'antigravity', state: 'done', worktreeId: wtId, places: [], updatedAt: 100 }],
     });
-    store.enqueue([makeMessage('m-closed')], {
-      mailboxId: 'chat:closed-chat',
-      wakeTarget: {
-        driver: 'orca-terminal',
-        coalesceMs: 0,
-        driverConfig: { surface: 'chat', orcaSessionId: 'closed-chat' },
-      },
+    store.upsertWakeTarget('chat:closed-chat', {
+      driver: 'orca-terminal',
+      coalesceMs: 0,
+      driverConfig: { surface: 'chat', orcaSessionId: 'closed-chat' },
     });
     const wakeup = new WakeupRedriveService({
       store,
       drivers: [createOrcaTerminalWakeupDriver({ commandRunner: harness.runner, enableReadinessSubscription: false })],
     });
+    const probed = await wakeup.probeSlot('chat:closed-chat');
+    assert.equal(probed.busy, true);
+    assert.match(String(probed.reason), /is not open/);
+    store.enqueue([makeMessage('m-closed')], { mailboxId: 'chat:closed-chat' });
     const outcome = await wakeup.flushMailbox('chat:closed-chat');
     assert.equal(outcome.woke, false);
-    assert.match(String(outcome.reason), /is not open/);
-    assert.equal(harness.state.calls.filter(c => c.args[1] === 'send').length, 0);
+    assert.match(String(outcome.reason), /is not open|agent_unknown/);
+    assert.notEqual(store.getWakeTarget('chat:closed-chat')?.deliveryInDoubt, true);
   }
 });
 
@@ -1141,7 +1163,8 @@ test('pinned configuredSessionId fails closed when absent; terminal <-> chat swi
   });
   const outcome = await wakeup.flushMailbox('stream:inbox');
   assert.equal(outcome.woke, false);
-  assert.match(String(outcome.reason), /Pinned Orca chat session pinned-chat-99 is not open/);
+  assert.match(String(outcome.reason), /agent_unknown|not open/);
+  assert.notEqual(store.getWakeTarget('stream:inbox')?.deliveryInDoubt, true);
   assert.equal(harness.state.calls.filter(c => c.args[1] === 'launch').length, 0, 'pinned absent chat must never launch a replacement');
 
   // terminal -> chat -> terminal config switch resets completedWaves and old handles cleanly.
@@ -1287,7 +1310,10 @@ test('fixed mode recovers closed bound chat by launching replacement when worksp
   assert.equal(target2?.driverConfig?.orcaSessionId, 'chat-sess-2');
   assert.equal(target2?.driverConfig?.lastSendRequestId, 'req-2');
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 2);
-  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 2);
+  assert.equal(
+    harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send' && c.args[2] === 'orca_session_id:chat-sess-2').length,
+    1,
+  );
 });
 
 test('fixed mode rebinds closed bound chat to an open done chat of same agent without launching a 3rd chat', async t => {
@@ -1333,13 +1359,12 @@ test('fixed mode rebinds closed bound chat to an open done chat of same agent wi
     }),
   });
 
-  // Wave 1 launches chat-sess-1; wave 2 reuses chat-sess-1 and syncs paneKey.
+  // Wave 1 launches chat-sess-1; wave 2 reuses chat-sess-1 directly.
   assert.equal((await executor.execute([makeMessage('rb-1')], context)).woke, true);
   store.ack(store.check({ mailboxId: 'stream:inbox' }).deliveryId!, 'stream:inbox');
   harness.state.chats[0].state = 'done';
   assert.equal((await executor.execute([makeMessage('rb-2')], context)).woke, true);
   store.ack(store.check({ mailboxId: 'stream:inbox' }).deliveryId!, 'stream:inbox');
-  assert.ok(store.getWakeTarget('stream:inbox')?.driverConfig?.paneKey);
 
   // Close chat-sess-1 and open a user-created done chat-2 for the same agent.
   harness.state.chats.length = 0;
@@ -1359,7 +1384,10 @@ test('fixed mode rebinds closed bound chat to an open done chat of same agent wi
   assert.equal(target3?.driverConfig?.orcaSessionId, 'user-open-chat-2');
   assert.equal(target3?.driverConfig?.paneKey, 'structured-agent-session-user-open-chat-2:leaf-2');
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 1);
-  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 3);
+  assert.equal(
+    harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send' && c.args[2] === 'orca_session_id:user-open-chat-2').length,
+    1,
+  );
 });
 
 test('pinned chat:<id> session mailbox with workspacePath fails closed when closed and never launches or hijacks another chat', async t => {
@@ -1404,9 +1432,9 @@ test('pinned chat:<id> session mailbox with workspacePath fails closed when clos
   });
   const outcome = await wakeup.flushMailbox('chat:pinned-session-77');
   assert.equal(outcome.woke, false);
-  assert.match(String(outcome.reason), /Pinned Orca chat session pinned-session-77 is not open/);
+  assert.match(String(outcome.reason), /agent_unknown|not open/);
+  assert.notEqual(store.getWakeTarget('chat:pinned-session-77')?.deliveryInDoubt, true);
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0);
-  assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'send').length, 0);
   assert.equal(store.getWakeTarget('chat:pinned-session-77')?.driverConfig?.orcaSessionId, 'pinned-session-77');
 });
 
@@ -1547,8 +1575,8 @@ test('unbound fixed chat selection shares single quiescence predicate and picks 
     }),
   });
   const receipt = await executor.execute([makeMessage('two-chat-1')], context);
-  assert.equal(receipt.woke, true, `Expected delivery to older quiescent chat, got: ${JSON.stringify(receipt)}`);
-  assert.equal(store.getWakeTarget('stream:inbox')?.driverConfig?.orcaSessionId, 'chat-older');
+  assert.equal(receipt.woke, true, `Expected direct queued delivery to newest active chat, got: ${JSON.stringify(receipt)}`);
+  assert.equal(store.getWakeTarget('stream:inbox')?.driverConfig?.orcaSessionId, 'chat-newer');
   assert.equal(harness.state.calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0);
 });
 
@@ -1575,7 +1603,7 @@ test('malformed agent show places, mismatched session IDs, and malformed agent l
   assert.equal(mixedShow.idle, false);
   assert.match(String(mixedShow.reason), /Invalid Orca agent show place entry/);
 
-  // 2. All-malformed places must NOT fall into allowEmptyFreshLaunch.
+  // 2. All-malformed places also fail closed.
   const allMalformedShow = await probeOrcaChatIdle(
     async () => ({
       stdout: JSON.stringify({
@@ -1590,9 +1618,6 @@ test('malformed agent show places, mismatched session IDs, and malformed agent l
     }),
     'orca',
     'sess-1',
-    undefined,
-    undefined,
-    { allowEmptyFreshLaunch: true },
   );
   assert.equal(allMalformedShow.idle, false);
   assert.match(String(allMalformedShow.reason), /Invalid Orca agent show place entry/);

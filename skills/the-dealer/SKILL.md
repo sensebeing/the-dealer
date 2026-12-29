@@ -321,10 +321,10 @@ minting or mutating a lease. Repeating `ack` for the same lease is an idempotent
 no-op; an unknown or mismatched lease fails loudly. Legacy `~/.dealer/inbox.json`
 data is migrated once into the `default` mailbox on startup.
 
-Executors durably enqueue mail and record a `wakeTarget` before injecting
-anything into a terminal. `WakeupRedriveService` is the only wakeup owner. On
-new mail and on a timer it re-reads `mailbox.json`, verifies the authoritative
-Orca workspace/terminal idle gate, then sends exactly one single-line pointer:
+Executors durably enqueue mail and record a `wakeTarget` before notifying an
+Orca session. `WakeupRedriveService` is the only wakeup owner. On new mail and
+on a timer it re-reads `mailbox.sqlite` and delivers exactly one single-line
+pointer via Orca's native queued delivery (`orca orchestration send --from dealer --to <handle|run:id> --delivery queue` for terminals/runs, or `orca agent send` without `--now` for structured chat):
 
 ```text
 You have N Dealer message(s) in <mailbox> [hint]. Run `dealer inbox check --mailbox <mailbox> --json`.
@@ -332,15 +332,16 @@ You have N Dealer message(s) in <mailbox> [hint]. Run `dealer inbox check --mail
 
 If an unacknowledged lease predates newer queued mail, the pointer names the
 lease instead (`Unacknowledged Dealer batch <dlv> + N newer message(s)`) and
-includes the `--ack <dlv>` recovery command. A busy, timed-out, or unverifiable
-terminal is never typed into: retries use 1s → 2s → 5s → 10s backoff, and a
+includes the `--ack <dlv>` recovery command. Orca queues the wakeup natively
+behind any active turn without interrupting work or disturbing unsent human
+drafts; pre-effect refusals retry with 1s → 2s → 5s → 10s backoff (or
+automatically recover a closed bound terminal via `recover-absent`), and a
 daemon restart re-arms every pending target from disk. Acknowledge the batch
 after handling it, then end your turn; when the mailbox reaches
 `rotateAfterWaves`, the next wave opens a new agent session tab in the same
 Orca workspace once the retiring slot's own agent and its child worktrees are
-done, then closes the retired tab after the replacement launch commits (an
-unsent draft in the retired tab does not block rotation; the tab is never reset
-with `/new`). Fixed
+done, then closes the retired tab after the replacement launch commits (the tab
+is never reset with `/new`). Fixed
 Orca workspaces default to `rotateAfterWaves: 1`, so each wave gets its own tab
 and the first wakeup never takes over a conversation tab you already have open.
 Fixed Orca `wave` bindings (`orca` in `wave` mode or `orca-wave`, without

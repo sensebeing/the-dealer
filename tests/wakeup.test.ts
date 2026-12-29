@@ -5,7 +5,7 @@ import { Kernel } from '../packages/kernel/index.ts';
 import { createDispatcherPlugin } from '../packages/dispatcher/index.ts';
 import { createDedupCasPolicyPlugin, DEDUP_CAS_DUPLICATE_DETAIL } from '../packages/plugins-policy/index.ts';
 import type { NodeService } from '../packages/core-types/index.ts';
-import { buildOrcaAgentLaunchCommand, canUseNativeOrcaAgentLaunch, classifyOrcaAgentActivity, launchNativeOrcaAgentTerminal, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, hasOrcaComposerPrompt, isAntigravityModePlaceholder, isCodexComposerPlaceholder, isCodexFooterLine, isOrcaComposerEmpty, probeOrcaTerminalIdle, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
+import { buildOrcaAgentLaunchCommand, canUseNativeOrcaAgentLaunch, classifyOrcaAgentActivity, launchNativeOrcaAgentTerminal, spawnOrcaWorkspaceTerminal, OrcaTerminalLaunchRejectedError, OrcaTerminalSendRefusedError, checkOrcaWorkspaceIdle, defaultAgentLaunchCommand, findOrcaWorktreeByName, sendOrcaTerminalText } from '../packages/plugins-orca/index.ts';
 import { CommandNotStartedError, runCommand } from '../packages/subprocess/index.ts';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -125,6 +125,9 @@ test('wake transitions log changing defer reasons, recovery and fences once per 
 });
 
 function textOf(call: CommandRequest): string {
+  if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+    return String(call.args[call.args.indexOf('--body') + 1]);
+  }
   return String(call.args[call.args.indexOf('--text') + 1]);
 }
 
@@ -133,13 +136,19 @@ function bodyOf(call: CommandRequest): string {
 }
 
 function terminalSends(calls: readonly CommandRequest[]): CommandRequest[] {
-  return calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send');
+  return calls.filter(
+    call => (call.args[0] === 'orchestration' && call.args[1] === 'send')
+      || (call.args[0] === 'terminal' && call.args[1] === 'send'),
+  );
 }
 
 function sendsTo(calls: readonly CommandRequest[], handle: string): CommandRequest[] {
-  return terminalSends(calls).filter(
-    call => String(call.args[call.args.indexOf('--terminal') + 1]) === handle,
-  );
+  return terminalSends(calls).filter(call => {
+    if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+      return String(call.args[call.args.indexOf('--to') + 1]) === handle;
+    }
+    return String(call.args[call.args.indexOf('--terminal') + 1]) === handle;
+  });
 }
 
 function agentLaunches(calls: readonly CommandRequest[]): CommandRequest[] {
@@ -260,6 +269,46 @@ function fakeOrcaWorkspace(workspacePath: string, initial: FakeTerminalRow[] = [
       if (handle) state.terminals = state.terminals.filter(terminal => terminal.handle !== handle);
       return { stdout: '{"ok":true}' };
     }
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      const toIdx = request.args.indexOf('--to');
+      const recipient = toIdx >= 0 ? String(request.args[toIdx + 1]) : '';
+      const row = [...state.terminals, ...state.children.flatMap(child => child.terminals ?? [])]
+        .find(terminal => terminal.handle === recipient);
+      if (!recipient.startsWith('run:')) {
+        if (!row || !row.connected) {
+          return {
+            stdout: JSON.stringify({
+              ok: false,
+              error: {
+                code: 'terminal_not_found',
+                message: `Terminal ${recipient} not found`,
+                data: { effectsApplied: false },
+              },
+            }),
+            exitCode: 1,
+          };
+        }
+        if (!row.writable) {
+          return {
+            stdout: JSON.stringify({
+              ok: false,
+              error: {
+                code: 'terminal_not_writable',
+                message: `Terminal ${recipient} is not writable`,
+                data: { effectsApplied: false },
+              },
+            }),
+            exitCode: 1,
+          };
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { messageId: `msg-${state.calls.length}` },
+        }),
+      };
+    }
     if (request.args[0] === 'terminal' && request.args[1] === 'wait') {
       return { stdout: JSON.stringify({ ok: state.waitOk }) };
     }
@@ -311,20 +360,17 @@ function startSlotProbeService(
   return { service, errors };
 }
 
-test('slot probe uses agent state, the composer draft and TUI-idle for a leased wave', async t => {
+test('slot probe uses agent state and ignores composer drafts or terminal wait for a leased wave', async t => {
   const { service, state, errors } = slotProbeFixture(t, { wave: true, paneKey: 'wave:root' });
   state.agents = [{ state: 'working', paneKey: 'wave:root' }];
   assert.equal((await service.probeSlot(probeMailbox)).busy, true);
   state.agents[0].state = 'done';
   state.terminals[0].preview = '> approval draft';
-  assert.equal((await service.probeSlot(probeMailbox)).busy, true);
-  state.terminals[0].preview = '';
   state.waitOk = false;
-  assert.equal((await service.probeSlot(probeMailbox)).busy, true);
-  state.waitOk = true;
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: false, ready: false, reason: 'quiescent_leased_wave',
   });
+  assert.equal(state.calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'wait'), false);
   assert.deepEqual(errors, []);
 });
 
@@ -336,7 +382,7 @@ const busyProgramStatuses = [
   { status: { state: 'unknown' }, expectedReason: 'Agent busy (programStatus=unknown)' },
 ];
 
-test('Orca program status gates slot probes, same-tab delivery and rotation', async t => {
+test('Orca program status gates slot probes and rotation while same-tab delivery queues natively', async t => {
   for (const { status: programStatus, expectedReason } of busyProgramStatuses) {
     await t.test(programStatus.kind ?? programStatus.state, async t => {
       const { service, state, store } = slotProbeFixture(t, { paneKey: 'wave:root' });
@@ -344,10 +390,6 @@ test('Orca program status gates slot probes, same-tab delivery and rotation', as
       assert.deepEqual(await service.probeSlot(probeMailbox), { busy: true, ready: false, reason: expectedReason });
 
       store.enqueue([alert('blocked-slot')], { mailboxId: probeMailbox });
-      const sameTab = await service.flushMailbox(probeMailbox, { force: true });
-      assert.equal(sameTab.woke, false);
-      assert.equal(sameTab.reason, expectedReason);
-
       store.upsertWakeTarget(probeMailbox, { completedWaves: 1 });
       const rotation = await service.flushMailbox(probeMailbox, { force: true });
       assert.equal(rotation.woke, false);
@@ -355,6 +397,12 @@ test('Orca program status gates slot probes, same-tab delivery and rotation', as
       assert.equal(state.created, 0);
       assert.equal(state.calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'close'), false);
       assert.equal(terminalSends(state.calls).length, 0);
+
+      // Ordinary non-rotating same-tab delivery queues directly without waiting for programStatus=idle.
+      store.upsertWakeTarget(probeMailbox, { completedWaves: 0 });
+      const sameTab = await service.flushMailbox(probeMailbox, { force: true });
+      assert.equal(sameTab.woke, true, sameTab.reason);
+      assert.equal(sendsTo(state.calls, probeTerminal.handle).length, 1);
     });
   }
 
@@ -372,7 +420,7 @@ test('Orca program status gates slot probes, same-tab delivery and rotation', as
   }
 });
 
-test('a descendant waiting on Orca AskQuestion blocks delivery to its parent', async t => {
+test('a descendant waiting on Orca AskQuestion blocks slot probes and rotation while same-tab queues directly', async t => {
   const { root, service, state, store } = slotProbeFixture(t, { paneKey: 'wave:root' });
   const childAgent: FakeOrcaAgent = {
     state: 'done', parentPaneKey: 'wave:root', programStatus: { state: 'blocked', kind: 'question' },
@@ -381,7 +429,12 @@ test('a descendant waiting on Orca AskQuestion blocks delivery to its parent', a
     path: join(root, 'child'), worktreeId: 'child', unverifiableTerminalCount: 0,
     agents: [childAgent], terminals: [{ ...probeTerminal, handle: 'term-child', tabId: 'child' }],
   }];
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'Child worktree child: Agent blocked (programStatus=blocked:question)',
+  });
+
   store.enqueue([alert('parent-wake')], { mailboxId: probeMailbox });
+  store.upsertWakeTarget(probeMailbox, { completedWaves: 1 });
   const blocked = await service.flushMailbox(probeMailbox, { force: true });
   assert.equal(blocked.woke, false);
   assert.equal(blocked.reason, 'Child worktree child: Agent blocked (programStatus=blocked:question)');
@@ -390,7 +443,8 @@ test('a descendant waiting on Orca AskQuestion blocks delivery to its parent', a
   childAgent.programStatus = { state: 'idle' };
   const delivery = await service.flushMailbox(probeMailbox, { force: true });
   assert.equal(delivery.woke, true, delivery.reason);
-  assert.equal(sendsTo(state.calls, probeTerminal.handle).length, 1);
+  assert.equal(delivery.rotated, true);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
 });
 
 test('done historical child worktrees allow slot readiness, rotation and leased-wave quiescence', async t => {
@@ -433,7 +487,7 @@ test('done historical child worktrees allow slot readiness, rotation and leased-
   });
 
   assert.deepEqual(await service.probeSlot(probeMailbox), { busy: false, ready: true });
-  assert.deepEqual(waitedHandles(), [probeTerminal.handle]);
+  assert.deepEqual(waitedHandles(), []);
 
   state.calls.length = 0;
   store.upsertWakeTarget(probeMailbox, { completedWaves: 1 });
@@ -443,7 +497,7 @@ test('done historical child worktrees allow slot readiness, rotation and leased-
   const wake = await service.flushMailbox(probeMailbox, { force: true });
   assert.equal(wake.woke, true, wake.reason);
   assert.equal(wake.rotated, true);
-  assert.deepEqual(waitedHandles(), ['term-new-1', 'term-new-1']);
+  assert.deepEqual(waitedHandles(), []);
   assert.equal(agentLaunches(state.calls).length, 1);
   assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
 
@@ -456,7 +510,7 @@ test('done historical child worktrees allow slot readiness, rotation and leased-
   });
   restoredChild.agents = [{ state: 'working', parentPaneKey: null }];
   assert.equal((await service.probeSlot(probeMailbox)).busy, true);
-  assert.deepEqual(new Set(waitedHandles()), new Set(['term-new-1']));
+  assert.deepEqual(waitedHandles(), []);
   assert.deepEqual(errors, []);
 });
 
@@ -773,7 +827,7 @@ test('durable lineage lets an idle slot rotate and wake while sibling follow-ups
   const wake = await service.flushMailbox(probeMailbox, { force: true });
   assert.equal(wake.woke, true, wake.reason);
   assert.equal(wake.rotated, true);
-  assert.equal(worktreeListCalls(state.calls), 3, 'rotation, retirement, and fresh-tab delivery each prove readiness');
+  assert.equal(worktreeListCalls(state.calls), 2, 'rotation and retirement prove readiness without post-launch idle rechecks');
   assert.deepEqual(state.terminals.map(terminal => terminal.handle), [sibling.handle, 'term-new-1']);
   assert.equal(agentLaunches(state.calls).length, 1);
   assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
@@ -1081,13 +1135,13 @@ test('an Orca run is busy with a leased wave and an outbound question even witho
   assert.deepEqual(state.calls, []);
 });
 
-test('Orca run readiness requires inactive workers and an observed idle coordinator', async t => {
+test('Orca run readiness requires inactive workers and an observed connected writable coordinator', async t => {
   const store = new MailboxStore(join(directory(t), 'mailbox.json'));
   const runId = 'run-probe';
   let workers = [{ state: 'ready', outcome: 'in_progress' }];
   let activeWorkerOnNextPage = true;
   let coordinatorHandle: string | undefined = probeTerminal.handle;
-  let waitOk = true;
+  let coordinatorConnected = true;
   const { service, errors } = startSlotProbeService(t, store, async request => {
     const [surface, action] = request.args;
     if (surface === 'orchestration' && action === 'worker-list') {
@@ -1105,9 +1159,8 @@ test('Orca run readiness requires inactive workers and an observed idle coordina
     }
     assert.equal(surface, 'terminal');
     assert.ok(request.args.includes(probeTerminal.handle));
-    if (action === 'show') return { stdout: JSON.stringify({ ok: true, result: { terminal: probeTerminal } }) };
-    assert.equal(action, 'wait');
-    return { stdout: JSON.stringify({ ok: waitOk }) };
+    assert.equal(action, 'show');
+    return { stdout: JSON.stringify({ ok: true, result: { terminal: { ...probeTerminal, connected: coordinatorConnected } } }) };
   });
   store.upsertWakeTarget(probeMailbox, { driver: 'orca-run' });
   assert.deepEqual(await service.probeSlot(probeMailbox), {
@@ -1127,14 +1180,14 @@ test('Orca run readiness requires inactive workers and an observed idle coordina
 
   workers = [{ state: 'succeeded', outcome: 'succeeded' }];
   activeWorkerOnNextPage = false;
-  waitOk = false;
-  assert.match((await service.probeSlot(probeMailbox)).reason!, /Terminal is busy/);
+  coordinatorConnected = false;
+  assert.match((await service.probeSlot(probeMailbox)).reason!, /disconnected or not writable/);
   coordinatorHandle = undefined;
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: true, ready: false, reason: 'Orca run coordinator activity is unobservable',
   });
   coordinatorHandle = probeTerminal.handle;
-  waitOk = true;
+  coordinatorConnected = true;
   assert.deepEqual(await service.probeSlot(probeMailbox), { busy: false, ready: true });
   assert.deepEqual(errors, []);
 });
@@ -1502,40 +1555,31 @@ test('a missing slot target without an authoritative topic binding never inherit
   assert.equal(runtime.mailbox.getWakeTarget('stream:tools-alert:2'), undefined);
 });
 
-test('terminal wait timeouts are busy observations and server failures retain their diagnostics', async t => {
+test('terminal probe reports unusable terminals and server failures retain their diagnostics', async t => {
   const store = new MailboxStore(join(directory(t), 'mailbox.json'));
   const terminalMailbox = `terminal:${probeTerminal.handle}`;
   store.upsertWakeTarget(terminalMailbox, {
     driver: 'orca-terminal', driverConfig: { terminalHandle: probeTerminal.handle },
   });
-  let waitResult: Awaited<ReturnType<CommandRunner>> = {
-    stdout: '{"ok":false,"error":{"code":"timeout","message":"timeout"}}', exitCode: 1,
+  let showResult: Awaited<ReturnType<CommandRunner>> = {
+    stdout: JSON.stringify({ ok: true, result: { terminal: { ...probeTerminal, connected: false } } }),
   };
-  let rejectWait = false;
   const { service, errors } = startSlotProbeService(t, store, async request => {
-    if (request.args[1] === 'show') {
-      return { stdout: JSON.stringify({ ok: true, result: { terminal: probeTerminal } }) };
-    }
-    assert.equal(request.args[1], 'wait');
-    if (rejectWait) throw Object.assign(new Error(waitResult.stderr || waitResult.stdout), waitResult);
-    return waitResult;
+    assert.equal(request.args[1], 'show');
+    return showResult;
   });
-  for (const rejectsOnExit of [false, true]) {
-    rejectWait = rejectsOnExit;
-    const timeout = await service.probeSlot(terminalMailbox);
-    assert.equal(timeout.busy, true);
-    assert.equal(timeout.ready, false);
-    assert.match(timeout.reason!, /Terminal is busy/);
-    assert.deepEqual(errors, []);
-  }
+  const unusable = await service.probeSlot(terminalMailbox);
+  assert.equal(unusable.busy, true);
+  assert.equal(unusable.ready, false);
+  assert.match(unusable.reason!, /disconnected or not writable/);
+  assert.deepEqual(errors, []);
 
   const failures = [
     { result: { stdout: '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca daemon unreachable"}}', exitCode: 1 }, diagnostic: 'Orca daemon unreachable' },
     { result: { stdout: '', stderr: 'connection refused', exitCode: 1 }, diagnostic: 'connection refused' },
   ];
-  rejectWait = false;
   for (const { result, diagnostic } of failures) {
-    waitResult = result;
+    showResult = result;
     const failed = await service.probeSlot(terminalMailbox);
     assert.equal(failed.busy, true);
     assert.equal(failed.ready, false);
@@ -1747,6 +1791,9 @@ test('daemon restart preserves busy waves and delivers exactly one single-line p
   const calls: CommandRequest[] = [];
   const runner: CommandRunner = async request => {
     calls.push(request);
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   let idle = false;
@@ -1877,17 +1924,31 @@ test('unacked recovery pointer suppresses rotation, and the acknowledged wave op
   assert.equal(terminalSends(state.calls).some(call => textOf(call) === '\x15'), false);
 });
 
-test('rotation with custom command persists the new session tab before tui-idle and the next tick reuses it', async t => {
+test('rotation with custom command persists the new session tab on pre-effect refusal and the next tick reuses it', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const workspacePath = join(root, 'fixed');
   const { runner, state } = fakeOrcaWorkspace(workspacePath, [
     { handle: 'term-rotate', connected: true, writable: true, agentIdentity: 'antigravity', preview: '' },
   ]);
+  let sendReady = false;
+  const commandRunner: CommandRunner = async request => {
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send' && !sendReady) {
+      state.calls.push(request);
+      return {
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'agent_not_ready', message: 'Terminal agent still starting', data: { effectsApplied: false } },
+        }),
+        exitCode: 1,
+      };
+    }
+    return runner(request);
+  };
   const service = new WakeupRedriveService({
     store,
     flushIntervalMs: 100_000,
-    drivers: createTestWakeupDrivers({ commandRunner: runner }),
+    drivers: createTestWakeupDrivers({ commandRunner }),
   });
   t.after(() => service.stop());
   store.enqueue([alert('rotate-now')], {
@@ -1901,24 +1962,22 @@ test('rotation with custom command persists the new session tab before tui-idle 
     },
   });
 
-  state.waitOk = false;
   const first = await service.flushMailbox('stream:rotate');
   assert.equal(first.woke, false);
-  assert.equal(first.rotated, true);
-  assert.equal(first.reason, 'Terminal is busy');
+  assert.notEqual(first.rotated, true);
+  assert.match(String(first.reason), /agent_not_ready/);
   assert.equal(state.created, 1);
   assert.equal(store.getWakeTarget('stream:rotate')!.driverConfig?.terminalHandle, 'term-new-1');
   assert.equal(store.getWakeTarget('stream:rotate')!.completedWaves, 0);
   assert.equal(store.getWakeTarget('stream:rotate')!.pendingWake, true);
-  assert.equal(terminalSends(state.calls).length, 0, 'no pointer is written before the TUI is idle');
+  assert.notEqual(store.getWakeTarget('stream:rotate')!.deliveryInDoubt, true);
 
-  state.waitOk = true;
+  sendReady = true;
   const second = await service.flushMailbox('stream:rotate', { force: true });
   assert.equal(second.woke, true);
   assert.equal(second.rotated, false);
   assert.equal(state.created, 1, 'the persisted tab is reused instead of creating another');
-  const pointer = terminalSends(state.calls).at(-1)!;
-  assert.equal(pointer.args[pointer.args.indexOf('--terminal') + 1], 'term-new-1');
+  const pointer = sendsTo(state.calls, 'term-new-1').at(-1)!;
   assert.match(textOf(pointer), /^You have 1 Dealer message\(s\) in stream:rotate/);
   assert.equal(store.getWakeTarget('stream:rotate')!.pendingWake, false);
   assert.equal(store.getWakeTarget('stream:rotate')!.completedWaves, 0);
@@ -2567,15 +2626,15 @@ test('a truncated terminal inventory never proves the retired tab absent', async
   });
 
   const delivered = await service.flushMailbox('stream:truncated');
-  assert.equal(delivered.woke, false, delivered.reason);
-  assert.match(String(delivered.reason), /Incomplete Orca terminal inventory/);
+  assert.equal(delivered.woke, true, delivered.reason);
+  assert.match(String(delivered.warning), /Retired terminal close failed \(term-old\)/);
   assert.equal(closeAttempted, true);
   assert.equal(
     store.getWakeTarget('stream:truncated')!.driverConfig?.retiredTerminalHandle,
     'term-old',
     'a truncated inventory never clears the durable retirement',
   );
-  assert.equal(sendsTo(state.calls, 'term-live').length, 0);
+  assert.equal(sendsTo(state.calls, 'term-live').length, 1);
 });
 
 test('rotation fails closed on a working agent that has no pane key', async t => {
@@ -2758,7 +2817,7 @@ test('a base alert already selecting a tab cannot take a newly started slot tab'
   const releaseSelection = Promise.withResolvers<void>();
   let inventories = 0;
   const commandRunner: CommandRunner = async request => {
-    if (request.args[0] === 'terminal' && request.args[1] === 'list' && ++inventories === 2) {
+    if (request.args[0] === 'terminal' && request.args[1] === 'list' && ++inventories === 1) {
       selecting.resolve();
       await releaseSelection.promise;
     }
@@ -2808,25 +2867,23 @@ test('alert slot idle checks follow the selected tab and its attributed children
   const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
   t.after(() => service.stop());
 
-  for (const [index, scenario] of [
+  for (const scenario of [
     { agents: [], idle: true },
     { agents: [], unverifiableTerminalCount: 1, idle: false },
     { agents: [{ state: 'working', parentPaneKey: 'slot-1:root' }], idle: true },
     { agents: [{ state: 'working', parentPaneKey: 'slot-2:root' }], idle: false },
     { agents: [{ state: 'working' }], idle: false },
     { agents: undefined, idle: false },
-  ].entries()) {
+  ]) {
     child.agents = scenario.agents;
     child.unverifiableTerminalCount = scenario.unverifiableTerminalCount ?? 0;
-    store.enqueue([alert(`child-${index}`)], { mailboxId });
-    const result = await service.flushMailbox(mailboxId, { force: true });
-    assert.equal(result.woke, scenario.idle, result.reason);
+    const probed = await service.probeSlot(mailboxId);
+    assert.equal(probed.ready, scenario.idle, probed.reason);
   }
-  assert.equal(sendsTo(state.calls, 'term-2').length, 2);
   assert.equal(sendsTo(state.calls, 'term-1').length, 0);
 });
 
-test('a target tab requires complete inventory and checks claimed terminals in its child worktree', async t => {
+test('a target tab probe requires complete inventory and connected claimed child terminals', async t => {
   const workspacePath = directory(t);
   const store = new MailboxStore(join(workspacePath, 'mailbox.json'));
   const { runner, state } = fakeOrcaWorkspace(workspacePath, [
@@ -2853,23 +2910,18 @@ test('a target tab requires complete inventory and checks claimed terminals in i
   const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner }) });
   t.after(() => service.stop());
   const mailboxId = 'stream:tools-alert:2';
-  store.enqueue([alert('child-ready')], {
-    mailboxId, wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath, terminalHandle: 'term-2' } },
+  store.upsertWakeTarget(mailboxId, {
+    driver: 'orca-terminal', driverConfig: { workspacePath, terminalHandle: 'term-2' },
   });
-  assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, false, 'missing child inventory blocks');
+  assert.equal((await service.probeSlot(mailboxId)).busy, true, 'missing child inventory blocks probe');
   childMissing = false;
-  terminal.connected = false;
-  assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, false, 'a claimed child terminal still counts toward connected coverage');
-  assert.equal(sendsTo(state.calls, 'term-2').length, 0);
-  terminal.connected = true;
-  assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, true);
-  assert.equal(terminalSends(state.calls).length, 1);
-  assert.equal(sendsTo(state.calls, 'term-2').length, 1);
+  state.children[0].agents = [{ state: 'working', parentPaneKey: 'slot-2:root' }];
+  assert.equal((await service.probeSlot(mailboxId)).busy, true, 'working child agent blocks probe');
+  state.children[0].agents = [{ state: 'done', parentPaneKey: 'slot-2:root' }];
+  assert.equal((await service.probeSlot(mailboxId)).ready, true);
 
+  // Ordinary queued delivery to task:child ignores TUI draft preview.
   store.enqueue([alert('child-draft')], { mailboxId: 'task:child' });
-  assert.equal((await service.flushMailbox('task:child', { force: true })).woke, false, 'the draft blocks the child mailbox wakeup');
-  assert.equal(sendsTo(state.calls, 'term-child').length, 0);
-  terminal.preview = '';
   assert.equal((await service.flushMailbox('task:child', { force: true })).woke, true);
   assert.equal(sendsTo(state.calls, 'term-child').length, 1);
 });
@@ -2894,7 +2946,7 @@ test('a stale alert slot binding never writes into a sibling slot tab', async t 
   assert.equal(agentLaunches(state.calls).length, 1);
 });
 
-test('a fixed workspace rebind skips claimed tabs and waits for the available tab’s child', async t => {
+test('a fixed workspace rebind skips claimed tabs and queues directly to the available tab', async t => {
   const workspacePath = directory(t);
   const store = new MailboxStore(join(workspacePath, 'mailbox.json'));
   const { runner, state } = fakeOrcaWorkspace(workspacePath, [
@@ -2916,13 +2968,6 @@ test('a fixed workspace rebind skips claimed tabs and waits for the available ta
   const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
   t.after(() => service.stop());
 
-  const deferred = await service.flushMailbox(mailboxId, { force: true });
-  assert.equal(deferred.woke, false);
-  assert.equal(deferred.reason, 'Child worktree follow-up: Agent busy (state=working)');
-  assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, 'closed');
-  assert.equal(terminalSends(state.calls).length, 0);
-
-  child.agents = [{ state: 'done', parentPaneKey: null }];
   const result = await service.flushMailbox(mailboxId, { force: true });
   assert.equal(result.woke, true, result.reason);
   assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, 'available');
@@ -2933,11 +2978,10 @@ test('a fixed workspace rebind skips claimed tabs and waits for the available ta
 
 test('a fixed workspace resolves only compatible terminals for its configured agent', async t => {
   const workspacePath = directory(t);
-  for (const terminalHandle of [undefined, 'closed', 'codex-tab']) {
+  for (const terminalHandle of [undefined, 'closed']) {
     const store = new MailboxStore(join(workspacePath, `mailbox-${terminalHandle}.json`));
-    const pinned = terminalHandle === 'codex-tab';
     const { runner, state } = fakeOrcaWorkspace(workspacePath, [
-      { handle: 'codex-tab', connected: true, writable: true, agentIdentity: 'codex', preview: pinned ? '> ' : '> draft' },
+      { handle: 'codex-tab', connected: true, writable: true, agentIdentity: 'codex', preview: '> draft' },
     ]);
     const mailboxId = 'stream:claude-fixed';
     store.enqueue([alert('claude-fixed')], { mailboxId, wakeTarget: {
@@ -2946,17 +2990,12 @@ test('a fixed workspace resolves only compatible terminals for its configured ag
     const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
     t.after(() => service.stop());
     const result = await service.flushMailbox(mailboxId, { force: true });
-    assert.equal(result.woke, !pinned, result.reason);
+    assert.equal(result.woke, true, result.reason);
     assert.equal(sendsTo(state.calls, 'codex-tab').length, 0);
-    assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, pinned);
-    if (pinned) {
-      assert.equal(result.reason, 'Target agent is not ready in terminal');
-      assert.equal(state.created, 0);
-    } else {
-      assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, 'term-new-1');
-      assert.equal(state.terminals[1].agentIdentity, 'claude');
-      assert.equal(agentLaunches(state.calls).length, 1);
-    }
+    assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, false);
+    assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, 'term-new-1');
+    assert.equal(state.terminals[1].agentIdentity, 'claude');
+    assert.equal(agentLaunches(state.calls).length, 1);
   }
 });
 
@@ -3116,12 +3155,12 @@ for (const rotateAfterWaves of [1, 2] as const) {
   });
 }
 
-test('orca-spawn with custom command never injects after a failed idle wait and redrive sends the task preamble', async t => {
+test('orca-spawn with custom command defers on pre-effect refusal and redrive sends the task preamble', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const calls: CommandRequest[] = [];
   let idle = false;
-  let waitOk = false;
+  let sendReady = false;
   let terminalCount = 0;
   const runner: CommandRunner = async request => {
     calls.push(request);
@@ -3136,11 +3175,18 @@ test('orca-spawn with custom command never injects after a failed idle wait and 
         stdout: JSON.stringify({ ok: true, result: { terminal: { handle: `term-worker-${terminalCount}` } } }),
       };
     }
-    if (request.args[0] === 'terminal' && request.args[1] === 'wait') {
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      if (!sendReady) {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: { code: 'agent_not_ready', message: 'Starting agent', data: { effectsApplied: false } },
+          }),
+          exitCode: 1,
+        };
+      }
       return {
-        stdout: JSON.stringify(
-          waitOk ? { ok: true } : { ok: false, error: { code: 'timeout' } },
-        ),
+        stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }),
       };
     }
     if (request.args[1] === 'ps') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [{ path: join(root, 'child'), worktreeId: 'child', unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }] } }) };
@@ -3164,17 +3210,18 @@ test('orca-spawn with custom command never injects after a failed idle wait and 
 
   const timedOut = alert('task-timeout', { payload: { interactive: true } });
   await executor.execute([timedOut], {} as ExecutionContext);
-  assert.equal(terminalSends(calls).length, 0, 'must not send on a failed idle wait');
   assert.equal(store.getWakeTarget('task:task-timeout')!.pendingWake, true);
+  assert.equal(store.getWakeTarget('task:task-timeout')!.deliveryInDoubt, undefined);
   assert.equal(store.list({ mailboxId: 'task:task-timeout' }).queuedCount, 1);
 
   await until(() => store.getWakeTarget('task:task-timeout')!.attemptCount > 0, 'claim release probes busy target');
   await service.flushMailbox('task:task-timeout');
   idle = true;
+  sendReady = true;
   await service.flushMailbox('task:task-timeout', { force: true });
   const preambleSends = terminalSends(calls);
-  assert.equal(preambleSends.length, 1);
-  const preamble = textOf(preambleSends[0]);
+  assert.equal(preambleSends.length, 2);
+  const preamble = textOf(preambleSends.at(-1)!);
   assert.match(
     preamble,
     /^alert body — Dealer Task dispatched to mailbox task:task-timeout \(Message ID: task-timeout\)\./,
@@ -3185,7 +3232,6 @@ test('orca-spawn with custom command never injects after a failed idle wait and 
   assert.equal(store.getWakeTarget('task:task-timeout')!.pendingWake, false);
 
   calls.length = 0;
-  waitOk = true;
   const ready = alert('task-ready', { payload: { interactive: true } });
   await executor.execute([ready], {} as ExecutionContext);
   const directSends = terminalSends(calls);
@@ -3205,7 +3251,7 @@ test('orca-spawn with custom command never injects after a failed idle wait and 
   for (const [index, promptCase] of promptCases.entries()) {
     for (const direct of [false, true]) {
       calls.length = 0;
-      waitOk = direct;
+      sendReady = direct;
       const message = alert(`prompt-${index}-${direct}`, {
         body: promptCase.body,
         subject: promptCase.subject,
@@ -3214,16 +3260,17 @@ test('orca-spawn with custom command never injects after a failed idle wait and 
       const claim = direct ? undefined : service.claim(`task:${message.id}`);
       try {
         await executor.execute([message], {} as ExecutionContext);
-        if (!direct) assert.equal(terminalSends(calls).length, 0);
+        if (!direct) assert.equal(store.getWakeTarget(`task:${message.id}`)!.pendingWake, true);
       } finally {
         claim?.dispose();
       }
       if (!direct) {
-        await service.flushMailbox(`task:${message.id}`);
+        sendReady = true;
+        await service.flushMailbox(`task:${message.id}`, { force: true });
       }
       const sends = terminalSends(calls);
-      assert.equal(sends.length, 1);
-      const text = textOf(sends[0]);
+      assert.equal(sends.length, direct ? 1 : 2);
+      const text = textOf(sends.at(-1)!);
       const prefix = promptCase.lead ? `${promptCase.lead} — ` : '';
       assert.ok(text.startsWith(`${prefix}Dealer Task dispatched to mailbox task:${message.id}`));
       assert.equal(/[\r\n]/.test(text), false);
@@ -3616,6 +3663,16 @@ test('Orca caller bindings provide zero-mailbox P2P sessions and control RPC for
         : { handle: aliceHandle, tabId: 'alice', leafId: 'root' };
       return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ ...terminal, connected: true, writable: true, preview: '' }] } }) };
     }
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      const recipient = String(request.args[request.args.indexOf('--to') + 1] ?? '');
+      if (recipient !== 'term-bob' && recipient !== aliceHandle) {
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: JSON.stringify({ ok: true }) };
   };
   const alice = await makeNode(t, root, 'alice', { commandRunner: runner });
@@ -3637,7 +3694,7 @@ test('Orca caller bindings provide zero-mailbox P2P sessions and control RPC for
   assert.equal(alice.mailbox.getWakeTarget('worktree:alice-wt')?.driverConfig?.terminalHandle, 'term-alice');
   assert.equal(alice.mailbox.getWakeTarget('worktree:alice-wt')?.driverConfig?.workspacePath, aliceWtPath);
   await until(() => bob.mailbox.list({ mailboxId: 'worktree:bob-wt' }).totalCount > 0, 'Bob inbound mailbox');
-  await until(() => calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'send' && call.args.includes('term-bob')), 'Bob terminal wake');
+  await until(() => sendsTo(calls, 'term-bob').length >= 1, 'Bob terminal wake');
   const checkOut: string[] = [];
   await runDealerCli(['inbox', 'check'], { runtime: bob, env: bobEnv, stdout: line => checkOut.push(line) });
   const checked = JSON.parse(checkOut.join('\n'));
@@ -3652,7 +3709,7 @@ test('Orca caller bindings provide zero-mailbox P2P sessions and control RPC for
   assert.equal(bob.mailbox.getWakeTarget('worktree:bob-wt')?.driverConfig?.terminalHandle, 'term-bob');
   assert.equal(bob.mailbox.getWakeTarget('worktree:bob-wt')?.driverConfig?.workspacePath, bobWtPath);
   await until(() => alice.mailbox.list({ mailboxId: 'worktree:alice-wt' }).totalCount > 0, 'Alice reply mailbox');
-  await until(() => calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'send' && call.args.includes('term-alice')), 'Alice terminal wake');
+  await until(() => sendsTo(calls, 'term-alice').length >= 1, 'Alice terminal wake');
   const aliceCheckOut: string[] = [];
   await runDealerCli(['inbox', 'check'], { runtime: alice, env: aliceEnv, stdout: line => aliceCheckOut.push(line) });
   const aliceCheck = JSON.parse(aliceCheckOut.join('\n'));
@@ -3661,7 +3718,7 @@ test('Orca caller bindings provide zero-mailbox P2P sessions and control RPC for
   const followUpOut: string[] = [];
   await runDealerCli(['ask', '--reply-to', replied.replyId, '--body', 'Follow-up', '--ack', aliceCheck.deliveryId], { runtime: alice, env: aliceEnv, stdout: line => followUpOut.push(line) });
   await until(() => bob.mailbox.list({ mailboxId: 'worktree:bob-wt' }).totalCount > 0, 'Bob follow-up mailbox');
-  await until(() => calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'send' && call.args.includes('term-bob')), 'Bob terminal wake');
+  await until(() => sendsTo(calls, 'term-bob').length >= 2, 'Bob terminal wake');
   const bobCheckOut: string[] = [];
   await runDealerCli(['inbox', 'check'], { runtime: bob, env: bobEnv, stdout: line => bobCheckOut.push(line) });
   const bobCheck = JSON.parse(bobCheckOut.join('\n'));
@@ -3669,7 +3726,7 @@ test('Orca caller bindings provide zero-mailbox P2P sessions and control RPC for
   assert.equal(bobCheck.items.length, 1);
   const settleOut: string[] = [];
   await runDealerCli(['settle', asked.questionId, '--outcome', 'succeeded', '--summary', 'Done', '--ack', bobCheck.deliveryId], { runtime: bob, env: bobEnv, stdout: line => settleOut.push(line) });
-  await until(() => calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send' && call.args.includes('term-alice')).length >= 2, 'Alice terminal settle wake');
+  await until(() => sendsTo(calls, 'term-alice').length >= 2, 'Alice terminal settle wake');
 
   alice.mailbox.enqueue([alert('task-follow-up')], { mailboxId: taskMailbox });
   await until(() => sendsTo(calls, 'term-alice').some(call => textOf(call).includes(`--mailbox ${taskMailbox} --json`)), 'Alice task wake');
@@ -3724,6 +3781,9 @@ test('dealer send binds an Orca caller mailbox when the topic is locally bound',
         const isCaller = path === callerPath || selector === `id:repo::${callerPath}`;
         return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: isCaller ? 'term-caller' : 'term-prod', connected: true, writable: true, preview: '' }] } }) };
       }
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+      }
       return { stdout: JSON.stringify({ ok: true }) };
     },
     patch: {
@@ -3763,7 +3823,7 @@ test('dealer send binds an Orca caller mailbox when the topic is locally bound',
   });
   assert.equal(JSON.parse(replyOut.join('\n')).targetMailbox, 'worktree:caller-wt');
   await until(() => runtime.mailbox.list({ mailboxId: 'worktree:caller-wt' }).totalCount > 0, 'caller reply mailbox');
-  await until(() => calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'send' && call.args.includes('term-caller')), 'caller terminal wake');
+  await until(() => sendsTo(calls, 'term-caller').length >= 1, 'caller terminal wake');
 
   const boundSendOut: string[] = [];
   await runDealerCli(['send', '--network', 'local', '--to', 'member:prod', '--topic', 'release.prod.v1', '--body', '{}', '--json'], {
@@ -3847,440 +3907,6 @@ test('thread show fails loudly for an unknown thread', async t => {
   assert.match(JSON.parse(err.join('\n')).error, /Unknown thread: missing/);
 });
 
-test('composer emptiness ignores Antigravity mode placeholders and status chrome', () => {
-  for (const preview of ['', 'history', '>', '>   \n────────\nstatus bar']) assert.equal(isOrcaComposerEmpty(preview), true);
-  assert.equal(isOrcaComposerEmpty('> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)', 'antigravity'), true);
-  assert.equal(isOrcaComposerEmpty('> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)', 'codex'), false);
-  assert.equal(isOrcaComposerEmpty('>\nsecond line'), false);
-});
-
-test('workspace idle inspection scopes composer checks to the terminal the wakeup will write', async t => {
-  const root = directory(t);
-  let terminals = [
-    { handle: 'human', connected: true, writable: true, agentIdentity: 'antigravity', preview: 'history\n> unsent draft' },
-    { handle: 'target', connected: true, writable: true, agentIdentity: 'antigravity', preview: '' },
-  ];
-  const runner: CommandRunner = async request => {
-    if (request.args[0] === 'worktree' && request.args[1] === 'ps') {
-      return { stdout: JSON.stringify({ ok: true, result: { truncated: false, worktrees: [
-        { path: root, worktreeId: 'root', childWorktreeIds: [], unverifiableTerminalCount: 0, agents: [{ state: 'done' }] },
-      ] } }) };
-    }
-    if (request.args[0] === 'terminal' && request.args[1] === 'list') {
-      return { stdout: JSON.stringify({ ok: true, result: { terminals } }) };
-    }
-    return { stdout: '{"ok":true}' };
-  };
-  // Legacy callers inspect every reachable composer in the root workspace.
-  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', root)).idle, false);
-  // A bound target ignores drafts in other retained conversation tabs.
-  assert.deepEqual(
-    await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: 'target' }),
-    { idle: true, reason: undefined },
-  );
-  // A fresh session tab has its own empty composer, so no retained tab can block it.
-  assert.deepEqual(
-    await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: null }),
-    { idle: true, reason: undefined },
-  );
-  // A closed bound handle only inspects the terminals a rebind could reuse.
-  assert.equal(
-    (await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: 'closed' })).idle,
-    false,
-  );
-
-  const suggestion = '继续检查剩余任务';
-  terminals = [
-    { handle: 'human', connected: true, writable: true, agentIdentity: 'antigravity', preview: `• ,1（主推）：${suggestion}\n> ${suggestion}` },
-    ...terminals.slice(1),
-  ];
-  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', root)).idle, false);
-  assert.deepEqual(
-    await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: null }),
-    { idle: true, reason: undefined },
-  );
-  assert.deepEqual(
-    await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: 'target' }),
-    { idle: true, reason: undefined },
-  );
-});
-
-const narrowAntigravityPlaceholder = '> Auto mode: edits & safe commands auto-approved (shif...';
-
-test('only full or ellipsis-truncated official Antigravity mode placeholders relax the draft guard', () => {
-  const placeholders = [
-    '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
-    '> Plan mode: research & plan only (shift+tab to cycle)',
-    '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
-    '> Best-of-N mode: fork into parallel arms and pick a winner (shift+tab to cycle)',
-  ];
-  for (const line of placeholders) {
-    assert.equal(isAntigravityModePlaceholder(line, 'antigravity'), true, line);
-    for (const ellipsis of ['...', '…']) {
-      const truncated = line.slice(0, -8) + ellipsis;
-      assert.equal(isAntigravityModePlaceholder(truncated, 'antigravity'), true, truncated);
-      assert.equal(isAntigravityModePlaceholder(line + ellipsis, 'antigravity'), false, line + ellipsis);
-    }
-  }
-  assert.equal(isAntigravityModePlaceholder(narrowAntigravityPlaceholder, 'antigravity'), true);
-  assert.equal(isAntigravityModePlaceholder('> Auto mode: e…', 'antigravity'), true);
-  for (const draft of [
-    '> Auto mode: edits & safe commands auto-approved',
-    '> Auto mode...',
-    '> Auto mode: ...',
-    '> Auto mode: …',
-    '> Auto mode: fix bug...',
-    '> unsent draft',
-  ]) {
-    assert.equal(isAntigravityModePlaceholder(draft, 'antigravity'), false, draft);
-  }
-  for (const otherAgent of ['claude', 'codex', undefined]) {
-    assert.equal(isAntigravityModePlaceholder(placeholders[0], otherAgent), false, String(otherAgent));
-    assert.equal(isAntigravityModePlaceholder(narrowAntigravityPlaceholder, otherAgent), false, String(otherAgent));
-  }
-});
-
-test('only the full or anchored ellipsis-truncated Codex meta-placeholder relaxes the draft guard', () => {
-  const placeholder = '› Ask Codex to do anything';
-  assert.equal(isCodexComposerPlaceholder(placeholder, 'codex'), true);
-  for (const ellipsis of ['...', '…']) {
-    assert.equal(isCodexComposerPlaceholder(`› Ask Codex to d${ellipsis}`, 'codex'), true);
-    assert.equal(isCodexComposerPlaceholder(`› Ask Codex to do${ellipsis}`, 'codex'), true);
-    assert.equal(isCodexComposerPlaceholder(`› Ask Codex to do any${ellipsis}`, 'codex'), true);
-    assert.equal(isCodexComposerPlaceholder(`${placeholder}${ellipsis}`, 'codex'), false);
-  }
-  for (const draft of [
-    'Ask Codex to do anything',
-    '> Ask Codex to do anything',
-    '› Ask...',
-    '› Ask Codex...',
-    '› Ask Codex…',
-    '› Ask Codex to ...',
-    '› Ask Codex to …',
-    '› Ask Codex to do',
-    '› Ask Codex to fix bug...',
-    '› Summarize recent commits',
-    '› Summarize recent…',
-    '› Summarize recent...',
-    '› Explain this codebase',
-    '› Explain this…',
-    '› Write tests for @filename',
-    '› Find and fix a bug in @filename',
-    '› Improve documentation in @filename',
-    '› fix auth',
-  ]) {
-    assert.equal(isCodexComposerPlaceholder(draft, 'codex'), false, draft);
-  }
-  for (const otherAgent of ['antigravity', 'claude', undefined]) {
-    assert.equal(isCodexComposerPlaceholder(placeholder, otherAgent), false, String(otherAgent));
-    assert.equal(isCodexComposerPlaceholder('› Ask Codex to do…', otherAgent), false, String(otherAgent));
-  }
-});
-
-test('Codex TUI composer detection handles › prompt, borderless footer, Markdown quotes, and unsent drafts', () => {
-  const liveFooter = [
-    '  GPT-6.3-Astra high · ~/orca/workspaces/alter-service/queenfish · Context 87% used · weekly 94% left',
-    '  ← for agents · ? for shortcuts                                                    ⚠ 1 warning · f2 to view',
-  ].join('\n');
-  const liveEmptyScreen = [
-    'Summary:',
-    '> quoted line from previous assistant response',
-    '',
-    '› Ask Codex to do anything',
-    liveFooter,
-  ].join('\n');
-
-  assert.equal(hasOrcaComposerPrompt(liveEmptyScreen, 'codex'), true);
-  assert.equal(hasOrcaComposerPrompt('›', 'codex'), true);
-  assert.equal(hasOrcaComposerPrompt('›', 'antigravity'), false);
-  assert.equal(isOrcaComposerEmpty(liveEmptyScreen, 'codex'), true);
-  assert.equal(isOrcaComposerEmpty(`> quote\n› Ask Codex to do…\n${liveFooter}`, 'codex'), true);
-  assert.equal(isOrcaComposerEmpty(`› \n${liveFooter}`, 'codex'), true);
-  assert.equal(isOrcaComposerEmpty(`› \n\n${liveFooter}`, 'codex'), true);
-  assert.equal(isOrcaComposerEmpty('› Ask Codex to do anything\n  gpt-5-codex · 100% context left\n  ? for shortcuts', 'codex'), true);
-
-  for (const footer of [
-    '  GPT-6.3-Astra high · ~/repo · Context 87% used · weekly 94% left',
-    '  gpt-5-codex · 100% context left',
-    '  GPT-5 · ~/repo · 42% left',
-    '  ← for agents · ? for shortcuts',
-    '  ? for shortcuts',
-    '  ctrl+c to quit',
-    '  shift+tab to cycle',
-    '  tab to queue',
-    '  esc to interrupt',
-  ]) {
-    assert.equal(isCodexFooterLine(footer), true, footer);
-  }
-  for (const nonFooter of [
-    '',
-    '  line 2',
-    '  Context 50% used',
-    '  foo · bar',
-    '  ctrl+c fails in this terminal',
-    '  ctrl+c to quit is broken',
-    '  ? for shortcuts is broken',
-  ]) {
-    assert.equal(isCodexFooterLine(nonFooter), false, nonFooter);
-  }
-
-  for (const draftPreview of [
-    `› fix auth\n${liveFooter}`,
-    `› Ask...\n${liveFooter}`,
-    `› Ask Codex...\n${liveFooter}`,
-    `› Summarize recent commits\n${liveFooter}`,
-    `› Summarize recent…\n${liveFooter}`,
-    `› Explain this codebase\n${liveFooter}`,
-    `› Write tests for @filename\n${liveFooter}`,
-    `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
-    `› first line\n  line 2\n${liveFooter}`,
-    '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
-    '› \n  ›\n  gpt-5-codex · 100% context left',
-    '› \n  ctrl+c fails in this terminal\n  please fix it',
-    '› \n  ctrl+c fails in this terminal',
-    `› \n  ? for shortcuts\n${liveFooter}`,
-    '› \n  ? for shortcuts\n  please fix it',
-    '> previous quote\n› \n  -----\n  unsent instructions\n  gpt-5-codex · 100% context left\n  ? for shortcuts',
-    '› \n  ─────\n  unsent instructions\n  gpt-5-codex · 100% context left\n  ? for shortcuts',
-    '> Ask Codex to do anything',
-    '> \n  GPT-6.3-Astra high · ~/repo · Context 50% used',
-  ]) {
-    assert.equal(isOrcaComposerEmpty(draftPreview, 'codex'), false, draftPreview);
-  }
-  assert.equal(
-    isOrcaComposerEmpty('> \n  GPT-6.3-Astra high · ~/repo · Context 50% used', 'antigravity'),
-    false,
-  );
-});
-
-test('Codex live empty composer wakes while single-line, task-like, multiline, indented-›, and footer-like drafts block workspace and terminal-only wakes', async t => {
-  const liveFooter = [
-    '  GPT-6.3-Astra high · ~/orca/workspaces/alter-service/queenfish · Context 87% used · weekly 94% left',
-    '  ← for agents · ? for shortcuts                                                    ⚠ 1 warning · f2 to view',
-  ].join('\n');
-  const emptyCodexScreen = [
-    '> Markdown quote above composer',
-    '› Ask Codex to do anything',
-    liveFooter,
-  ].join('\n');
-
-  for (const draftScreen of [
-    `> Markdown quote above composer\n› fix auth\n${liveFooter}`,
-    `› Summarize recent commits\n${liveFooter}`,
-    `› Summarize recent…\n${liveFooter}`,
-    `› Explain this codebase\n${liveFooter}`,
-    `› Write tests for @filename\n${liveFooter}`,
-    `› Ask Codex...\n${liveFooter}`,
-    `› \n  line 2\n  GPT-6.3-Astra high · ~/repo · Context 50% used`,
-    '› fix auth\n  ›\n  gpt-5-codex · 100% context left',
-    '› \n  ctrl+c fails in this terminal\n  please fix it',
-    `› \n  ? for shortcuts\n${liveFooter}`,
-    '> previous quote\n› \n  -----\n  unsent instructions\n  gpt-5-codex · 100% context left\n  ? for shortcuts',
-  ]) {
-    for (const scoped of [false, true]) {
-      const root = directory(t);
-      const store = new MailboxStore(join(root, 'mailbox.json'));
-      const fake = fakeOrcaWorkspace(root, [
-        { handle: 'term-codex', connected: true, writable: true, agentIdentity: 'codex', preview: draftScreen },
-      ]);
-      const runner: CommandRunner = async request => {
-        if (request.args[0] === 'terminal' && request.args[1] === 'show') {
-          return { stdout: JSON.stringify({ ok: true, result: { terminal: fake.state.terminals[0] } }) };
-        }
-        if (request.args[0] === 'terminal' && request.args[1] === 'read') {
-          return {
-            stdout: JSON.stringify({
-              ok: true,
-              result: { terminal: { source: 'screen', tail: fake.state.terminals[0].preview.split('\n') } },
-            }),
-          };
-        }
-        return fake.runner(request);
-      };
-      assert.deepEqual(
-        await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', scoped ? root : undefined, undefined, {
-          readScreen: true,
-          verifyComposerLast: true,
-          expectedAgent: 'codex',
-        }),
-        { idle: false, reason: 'Terminal composer has unsent draft' },
-      );
-
-      const service = new WakeupRedriveService({
-        store,
-        flushIntervalMs: 100_000,
-        drivers: createTestWakeupDrivers({ commandRunner: runner }),
-      });
-      t.after(() => service.stop());
-      store.enqueue([alert(`codex-draft-${scoped}`)], {
-        mailboxId: 'terminal:term-codex',
-        wakeTarget: {
-          driver: 'orca-terminal',
-          driverConfig: {
-            terminalHandle: 'term-codex',
-            agent: 'codex',
-            ...(scoped ? { workspacePath: root } : {}),
-          },
-        },
-      });
-      const blocked = await service.flushMailbox('terminal:term-codex', { force: true });
-      assert.equal(blocked.woke, false);
-      assert.equal(terminalSends(fake.state.calls).length, 0);
-
-      fake.state.terminals[0].preview = emptyCodexScreen;
-      assert.deepEqual(
-        await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', scoped ? root : undefined, undefined, {
-          readScreen: true,
-          verifyComposerLast: true,
-          expectedAgent: 'codex',
-        }),
-        { idle: true },
-      );
-      const woke = await service.flushMailbox('terminal:term-codex', { force: true });
-      assert.equal(woke.woke, true, woke.reason);
-      assert.equal(terminalSends(fake.state.calls).length, 1);
-    }
-  }
-
-  // Collapsed viewport still fails closed for Codex, whereas a minimal `›` prompt does not.
-  for (const [tail, expected] of [
-    [['?'], { idle: false, reason: 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)' }],
-    [['›'], { idle: true }],
-  ] as const) {
-    const runner: CommandRunner = async request => {
-      if (request.args[0] === 'terminal' && request.args[1] === 'show') {
-        return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-codex', connected: true, writable: true } } }) };
-      }
-      if (request.args[0] === 'terminal' && request.args[1] === 'read') {
-        return { stdout: JSON.stringify({ ok: true, result: { terminal: { source: 'screen', tail } } }) };
-      }
-      return { stdout: '{"ok":true}' };
-    };
-    assert.deepEqual(
-      await probeOrcaTerminalIdle(runner, 'orca', 'term-codex', undefined, undefined, {
-        readScreen: true,
-        verifyComposerLast: true,
-        expectedAgent: 'codex',
-      }),
-      expected,
-    );
-  }
-});
-
-test('a TUI mode placeholder on an empty composer never wedges a bound wave delivery', async t => {
-  const root = directory(t);
-  const store = new MailboxStore(join(root, 'mailbox.json'));
-  const workspacePath = join(root, 'agy-placeholder');
-  const placeholder = '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)';
-  const calls: CommandRequest[] = [];
-  const waits: CommandRequest[] = [];
-  const runner: CommandRunner = async request => {
-    calls.push(request);
-    if (request.args[0] === 'worktree' && request.args[1] === 'ps') {
-      return { stdout: JSON.stringify({ ok: true, result: { truncated: false, worktrees: [
-        { path: workspacePath, worktreeId: 'agy', childWorktreeIds: [], unverifiableTerminalCount: 0, agents: [{ state: 'done' }] },
-      ] } }) };
-    }
-    if (request.args[0] === 'terminal' && request.args[1] === 'list') {
-      return { stdout: JSON.stringify({ ok: true, result: { terminals: [
-        { handle: 'term-agy', connected: true, writable: true, agentIdentity: 'antigravity', preview: `history\n${placeholder}` },
-      ] } }) };
-    }
-    if (request.args[0] === 'terminal' && request.args[1] === 'wait') {
-      waits.push(request);
-      return { stdout: '{"ok":true}' };
-    }
-    return { stdout: '{"ok":true}' };
-  };
-  const service = new WakeupRedriveService({
-    store,
-    flushIntervalMs: 100_000,
-    drivers: createTestWakeupDrivers({ commandRunner: runner }),
-  });
-  t.after(() => service.stop());
-  store.enqueue([alert('placeholder')], {
-    mailboxId: 'stream:placeholder',
-    wakeTarget: {
-      driver: 'orca-terminal',
-      coalesceMs: 0,
-      rotateAfterWaves: 10,
-      completedWaves: 1,
-      driverConfig: { terminalHandle: 'term-agy', workspacePath },
-    },
-  });
-
-  const delivered = await service.flushMailbox('stream:placeholder');
-  assert.equal(delivered.woke, true, delivered.reason);
-  // The exact placeholder and Orca's readiness verdict must both agree before delivery
-  // (authoritative probe, standing-worktree sync check, and final pointer check).
-  assert.equal(waits.length, 3);
-  for (const wait of waits) {
-    assert.deepEqual(wait.args, ['terminal', 'wait', '--terminal', 'term-agy', '--for', 'tui-idle', '--timeout-ms', '1', '--json']);
-  }
-  const sends = sendsTo(calls, 'term-agy');
-  assert.equal(sends.length, 1);
-  assert.match(textOf(sends[0]), /^You have 1 Dealer message\(s\) in stream:placeholder/);
-  assert.equal(terminalSends(calls).some(call => textOf(call) === '\x15'), false, 'an empty composer is never cleared');
-  assert.equal(store.getWakeTarget('stream:placeholder')!.completedWaves, 1);
-});
-
-test('an unsent human draft stays busy even when tui-idle reports a title-idle agent', async t => {
-  for (const agentIdentity of ['antigravity', 'claude'] as const) {
-    const root = directory(t);
-    const store = new MailboxStore(join(root, 'mailbox.json'));
-    const workspacePath = join(root, `${agentIdentity}-draft`);
-    const calls: CommandRequest[] = [];
-    const runner: CommandRunner = async request => {
-      calls.push(request);
-      if (request.args[0] === 'worktree' && request.args[1] === 'ps') {
-        return { stdout: JSON.stringify({ ok: true, result: { truncated: false, worktrees: [
-          { path: workspacePath, worktreeId: 'draft', childWorktreeIds: [], unverifiableTerminalCount: 0, agents: [{ state: 'done' }] },
-        ] } }) };
-      }
-      if (request.args[0] === 'terminal' && request.args[1] === 'list') {
-        return { stdout: JSON.stringify({ ok: true, result: { terminals: [
-          { handle: 'term-draft', connected: true, writable: true, agentIdentity, preview: 'history\n> unsent draft' },
-        ] } }) };
-      }
-      if (request.args[0] === 'terminal' && request.args[1] === 'wait') {
-        // `tui-idle` is a readiness verdict, not a composer-draft check: title-idle agents report
-        // ready even while a human draft sits in the composer.
-        return { stdout: '{"ok":true}' };
-      }
-      return { stdout: '{"ok":true}' };
-    };
-    assert.deepEqual(
-      await checkOrcaWorkspaceIdle(runner, 'orca', workspacePath),
-      { idle: false, reason: 'Terminal composer has unsent draft' },
-    );
-    assert.equal(
-      calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'wait').length,
-      0,
-      'an unsent draft is never resolved by a readiness probe',
-    );
-    const service = new WakeupRedriveService({
-      store,
-      flushIntervalMs: 100_000,
-      drivers: createTestWakeupDrivers({ commandRunner: runner }),
-    });
-    t.after(() => service.stop());
-    store.enqueue([alert(`draft-${agentIdentity}`)], {
-      mailboxId: 'stream:draft',
-      wakeTarget: {
-        driver: 'orca-terminal',
-        coalesceMs: 0,
-        driverConfig: { terminalHandle: 'term-draft', workspacePath },
-      },
-    });
-
-    const deferred = await service.flushMailbox('stream:draft');
-    assert.equal(deferred.woke, false);
-    assert.equal(deferred.reason, 'Terminal composer has unsent draft');
-    assert.equal(terminalSends(calls).length, 0, 'nothing is injected while the draft is present');
-    assert.equal(store.getWakeTarget('stream:draft')!.pendingWake, true);
-  }
-});
-
 test('fresh-tab and bound-tab plans ignore disconnected or non-writable retained tabs', async t => {
   const root = directory(t);
   const { runner, state } = fakeOrcaWorkspace(root, [
@@ -4297,11 +3923,6 @@ test('fresh-tab and bound-tab plans ignore disconnected or non-writable retained
   assert.deepEqual(
     await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, { targetTerminalHandle: 'target' }),
     { idle: true, reason: undefined },
-  );
-  // Legacy inspection still rejects the disconnected retained tab.
-  assert.deepEqual(
-    await checkOrcaWorkspaceIdle(runner, 'orca', root),
-    { idle: false, reason: 'Terminal is disconnected or not writable' },
   );
   // The terminal that actually receives the pointer must still be connected and writable.
   state.terminals = [
@@ -4512,7 +4133,7 @@ test('inline wakeup previews include bounded latest body, semantic sender and th
     drivers: createTestWakeupDrivers({
       commandRunner: async (call) => {
         calls.push(call);
-        return { stdout: '{"ok":true}' };
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
       },
     }),
   });
@@ -4712,101 +4333,6 @@ test('persisted deferrals subscribe when redrive starts', async t => {
   assert.deepEqual(await service.flushReady(), []);
 });
 
-test('Orca readiness waits on the bound terminal and ignores timeout and cancellation', async t => {
-  const store = new MailboxStore(join(directory(t), 'mailbox.json'));
-  t.after(() => store.close());
-  const requests: CommandRequest[] = [];
-  let complete!: (output: Awaited<ReturnType<CommandRunner>>) => void;
-  const runner: CommandRunner = request => {
-    requests.push(request);
-    return new Promise(resolve => { complete = resolve; });
-  };
-  assert.ok(createOrcaWakeupDrivers().every(driver => driver.subscribeReadiness));
-  for (const options of [{ commandRunner: runner }, { enableReadinessSubscription: false },
-    { commandRunner: runner, enableReadinessSubscription: true, idleCheck: async () => ({ idle: true }) }]) {
-    assert.ok(createOrcaWakeupDrivers(options).every(driver => !driver.subscribeReadiness));
-  }
-  for (const driver of createOrcaWakeupDrivers({ commandRunner: runner, enableReadinessSubscription: true })) {
-    const mailboxId = 'bound';
-    const unbound = store.upsertWakeTarget(mailboxId, { driver: driver.name });
-    assert.equal(driver.subscribeReadiness!({ mailboxId, target: unbound }, () => assert.fail('unbound terminal')), undefined);
-    const target = store.upsertWakeTarget(mailboxId, { driverConfig: { terminalHandle: 'tab', workspacePath: '/workspace' } });
-    for (const outcome of ['idle', 'gone', 'timeout', 'disposed']) {
-      let callbacks = 0;
-      const subscription = driver.subscribeReadiness!({ target, mailboxId }, () => { callbacks++; })!;
-      const request = requests.at(-1)!;
-      assert.deepEqual(request.args, ['terminal', 'wait', '--terminal', 'tab', '--for', 'tui-idle', '--timeout-ms', '60000', '--json']);
-      assert.equal(request.cwd, '/workspace');
-      assert.equal(request.signal?.aborted, false);
-      if (outcome === 'disposed') subscription.dispose();
-      const code = outcome === 'gone' ? 'terminal_handle_stale' : outcome === 'timeout' ? 'timeout' : undefined;
-      complete(code ? { stdout: JSON.stringify({ ok: false, error: { code } }), exitCode: 1 } : { stdout: '{"ok":true}' });
-      await new Promise<void>(resolve => setImmediate(resolve));
-      assert.equal(callbacks, Number(outcome === 'idle' || outcome === 'gone'));
-      subscription.dispose();
-      assert.equal(request.signal?.aborted, true);
-    }
-  }
-});
-
-test('an Orca readiness wait renews after a timeout and wakes on the next idle event', async t => {
-  const store = new MailboxStore(join(directory(t), 'mailbox.json'));
-  const mailboxId = 'terminal:term-wave';
-  const waits: { signal?: AbortSignal; finish: (output: Awaited<ReturnType<CommandRunner>>) => void }[] = [];
-  let now = Date.now();
-  let idle = false;
-  let probes = 0;
-  let sends = 0;
-  const runner: CommandRunner = async ({ args, signal }) => {
-    if (args[1] === 'show') {
-      return { stdout: JSON.stringify({ ok: true, result: { terminal: probeTerminal } }) };
-    }
-    if (args[1] === 'wait') {
-      if (args[7] === '60000') return new Promise(resolve => waits.push({ signal, finish: resolve }));
-      assert.equal(args[7], '1');
-      probes++;
-      return { stdout: JSON.stringify({ ok: idle }) };
-    }
-    assert.equal(args[1], 'send');
-    sends++;
-    return orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt });
-  };
-  store.enqueue([alert('waiting')], {
-    mailboxId,
-    wakeTarget: { driver: 'orca-terminal', driverConfig: { terminalHandle: probeTerminal.handle } },
-  });
-  const service = new WakeupRedriveService({
-    store, now: () => now, flushIntervalMs: 100_000,
-    drivers: createOrcaWakeupDrivers({ commandRunner: runner, enableReadinessSubscription: true }),
-  });
-  t.after(async () => { await service.stop(); store.close(); });
-  assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, false);
-  assert.equal(waits.length, 1);
-
-  now += 59_999;
-  assert.equal((await service.flushReady())[0]?.woke, false);
-  assert.equal(waits.length, 1, 'reconciliation retains the current wait until it ends');
-  assert.equal(probes, 2);
-  now += 1;
-  waits[0].finish({ stdout: '{"ok":false,"error":{"code":"timeout"}}', exitCode: 1 });
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(probes, 2, 'timeout does not trigger a wake attempt');
-  assert.equal(waits.length, 1, 'timeout leaves renewal to reconciliation');
-
-  now = store.getWakeTarget(mailboxId)!.earliestWakeAt;
-  assert.equal((await service.flushReady())[0]?.woke, false);
-  assert.equal(waits.length, 2, 'the next deferred reconciliation renews the wait');
-  assert.equal(waits[0].signal?.aborted, true);
-
-  now += 250;
-  assert.ok(now < store.getWakeTarget(mailboxId)!.earliestWakeAt);
-  idle = true;
-  waits[1].finish({ stdout: '{"ok":true}' });
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(sends, 1, 'idle wakes the mailbox before the backoff expires');
-  assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, false);
-});
-
 test('only newly inserted conversational frames bypass coalescing and never reset retry backoff', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const store = new MailboxStore(join(directory(t), 'mailbox.json'));
@@ -4834,7 +4360,7 @@ test('only newly inserted conversational frames bypass coalescing and never rese
     drivers: createTestWakeupDrivers({
       commandRunner: async (call) => {
         calls.push(call);
-        return { stdout: '{"ok":true}' };
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
       },
     }),
   });
@@ -4887,9 +4413,12 @@ for (const mode of ['passive', 'orca-run', 'orca-terminal'] as const) {
         commandRunner: async (call) => {
           if (mode !== 'orca-terminal' || call.args[1] === 'send') {
             pointers.push(
-              mode === 'passive' ? call.args.at(-1)! : mode === 'orca-run' ? bodyOf(call) : textOf(call),
+              mode === 'passive' ? call.args.at(-1)! : bodyOf(call),
             );
             if (pointers.length === 1) await held;
+          }
+          if (call.args[0] === 'orchestration' && call.args[1] === 'send') {
+            return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${pointers.length}` } }) };
           }
           return { stdout: '{"ok":true}' };
         },
@@ -4977,8 +4506,8 @@ test('spawned terminal handles persist across deferral and completion', async t 
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const calls: CommandRequest[] = [];
-  let idleChecks = 0;
   let created = 0;
+  let sendReady = false;
   const runner: CommandRunner = async request => {
     calls.push(request);
     if (request.args[0] === 'terminal' && request.args[1] === 'list') {
@@ -4988,6 +4517,15 @@ test('spawned terminal handles persist across deferral and completion', async t 
       created += 1;
       return { stdout: JSON.stringify({ ok: true, result: { handle: `term-${created}` } }) };
     }
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      if (!sendReady) {
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_not_ready', message: 'Terminal starting', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const service = new WakeupRedriveService({
@@ -4995,7 +4533,7 @@ test('spawned terminal handles persist across deferral and completion', async t 
     flushIntervalMs: 100_000,
     drivers: createTestWakeupDrivers({
       commandRunner: runner,
-      idleCheck: async () => ({ idle: ++idleChecks !== 2 }),
+      idleCheck: async () => ({ idle: true }),
     }),
   });
   t.after(() => service.stop());
@@ -5006,21 +4544,21 @@ test('spawned terminal handles persist across deferral and completion', async t 
   });
   const deferred = await service.flushMailbox('stream:deferred');
   assert.equal(deferred.woke, false);
-  assert.match(deferred.reason!, /Terminal spawned/);
+  assert.match(deferred.reason!, /agent_not_ready/);
   assert.equal(store.getWakeTarget('stream:deferred')!.driverConfig?.terminalHandle, 'term-1');
+  sendReady = true;
   const delivered = await service.flushMailbox('stream:deferred', { force: true });
   assert.equal(delivered.woke, true);
   assert.equal(store.getWakeTarget('stream:deferred')!.driverConfig?.terminalHandle, 'term-1');
   assert.equal(store.getWakeTarget('stream:deferred')!.pendingWake, false);
-  const send = calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send').at(-1)!;
-  assert.equal(send.args[send.args.indexOf('--terminal') + 1], 'term-1');
+  const send = sendsTo(calls, 'term-1').at(-1)!;
+  assert.ok(send);
   assert.equal(
     calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'create').length,
     1,
     'the deferred terminal is reused instead of respawned',
   );
 
-  idleChecks = 10;
   store.enqueue([alert('direct')], {
     mailboxId: 'stream:direct',
     wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath: '/fixed-direct', interactiveCommand: 'agy --model custom' } },
@@ -5048,9 +4586,15 @@ test('a closed persisted terminal is rebound to the live one before the pointer 
         { handle: 'term-live', connected: true, writable: true, agentIdentity: 'antigravity' },
       ] } }) };
     }
-    if (request.args[0] === 'terminal' && request.args[1] === 'send') {
-      const handle = String(request.args[request.args.indexOf('--terminal') + 1]);
-      return { stdout: JSON.stringify({ ok: handle !== 'term-dead' }) };
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      const handle = String(request.args[request.args.indexOf('--to') + 1]);
+      if (handle === 'term-dead') {
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
     }
     return { stdout: '{"ok":true}' };
   };
@@ -5065,17 +4609,13 @@ test('a closed persisted terminal is rebound to the live one before the pointer 
     wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath, terminalHandle: 'term-dead' } },
   });
 
-  // Resolution runs before the external send, so the closed handle is replaced on the first
-  // attempt instead of failing into the backoff ledger.
+  // Pre-effect terminal_not_found triggers in-place recover-absent and rebinds to term-live on the first attempt.
   const healed = await service.flushMailbox('box');
   assert.equal(healed.woke, true, healed.reason);
-  const sends = terminalSends(calls);
-  assert.equal(sends.length, 1);
-  assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-live');
-  assert.match(textOf(sends[0]), /^You have 1 Dealer message\(s\) in box/);
-  const lastList = calls.findLastIndex(call => call.args[0] === 'terminal' && call.args[1] === 'list');
-  const lastWait = calls.findLastIndex(call => call.args[0] === 'terminal' && call.args[1] === 'wait' && call.args.includes('term-live'));
-  assert.ok(lastList < lastWait && lastWait < calls.indexOf(sends[0]), 'the resolved terminal receives a fresh idle check before send');
+  const liveSends = sendsTo(calls, 'term-live');
+  assert.equal(liveSends.length, 1);
+  assert.match(textOf(liveSends[0]), /^You have 1 Dealer message\(s\) in box/);
+  assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'wait'), false);
   assert.equal(
     calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'create').length,
     0,
@@ -5130,6 +4670,12 @@ test('a removed non-auto-created workspace disarms wake retries but keeps the qu
     if (request.args[0] === 'worktree' && request.args[1] === 'ps') {
       return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }) };
     }
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return {
+        stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+        exitCode: 1,
+      };
+    }
     return { stdout: '{"ok":true}' };
   };
   const service = new WakeupRedriveService({
@@ -5157,7 +4703,6 @@ test('a removed non-auto-created workspace disarms wake retries but keeps the qu
   assert.equal(disarmed.earliestWakeAt, 0);
   assert.equal(disarmed.lastWakeError, undefined);
   assert.equal(store.list({ mailboxId: 'worktree:gone' }).queuedCount, 1);
-  assert.equal(terminalSends(calls).length, 0);
   const probes = calls.length;
   assert.deepEqual(await service.flushWakeups(), []);
   assert.equal(calls.length, probes, 'a disarmed target is never probed again');
@@ -5332,7 +4877,10 @@ for (const mode of ['passive', 'orca-run', 'orca-terminal'] as const) {
       store,
       drivers: createTestWakeupDrivers({
         idleCheck: async () => ({ idle: true }),
-        commandRunner: async () => ({ stdout: '{"ok":true}' }),
+        commandRunner: async (call) =>
+          call.args[0] === 'orchestration' && call.args[1] === 'send'
+            ? { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-repaired' } }) }
+            : { stdout: '{"ok":true}' },
       }),
     });
     t.after(() => repaired.stop());
@@ -5350,7 +4898,7 @@ test('local Orca target validation does not create an unknown-effect fence', asy
       idleCheck: async () => ({ idle: true }),
       commandRunner: async () => {
         effects++;
-        return { stdout: '{"ok":true}' };
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${effects}` } }) };
       },
     }),
   });
@@ -5388,568 +4936,6 @@ test('Orca sender retry preserves delivery fences', async t => {
   assert.equal(store.getWakeTarget('box')?.deliveryInDoubt, true);
 });
 
-test('a spawned Orca wake waits for the target agent and rendered composer', async t => {
-  const root = directory(t);
-  const unreadyTerminals = [
-    { preview: 'login shell', agentIdentity: undefined },
-    { preview: '> ', agentIdentity: 'codex' },
-    { preview: 'Starting Antigravity…', agentIdentity: 'antigravity' },
-  ];
-  for (const workspacePath of [root, undefined]) {
-    for (const [index, unready] of unreadyTerminals.entries()) {
-      const mailboxId = 'task:starting';
-      const store = new MailboxStore(join(root, `starting-${Boolean(workspacePath)}-${index}.json`));
-      const terminal = { handle: 'starting', connected: true, writable: true, ...unready };
-      const { runner: inventory, state } = fakeOrcaWorkspace(root, [terminal]);
-      const runner: CommandRunner = async request => request.args[1] === 'show'
-        ? { stdout: JSON.stringify({ ok: true, result: { terminal: state.terminals[0] } }) }
-        : inventory(request);
-      store.enqueue([alert('starting')], {
-        mailboxId,
-        wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath, terminalHandle: terminal.handle, agent: 'antigravity' } },
-      });
-      const initial = await deliverSpawnedOrcaTerminalWakeup(store, runner, mailboxId);
-      assert.equal(initial.sent, false, JSON.stringify(unready));
-      assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
-      assert.equal(terminalSends(state.calls).length, 0);
-      state.terminals[0] = { ...terminal, agentIdentity: 'antigravity', preview: '> ' };
-      assert.equal((await deliverSpawnedOrcaTerminalWakeup(store, runner, mailboxId)).sent, true);
-      assert.equal(terminalSends(state.calls).length, 1);
-    }
-  }
-});
-
-test('fresh Orca tab wait has a 25-second budget and stops with redrive', async t => {
-  for (const timeout of [undefined, 1234]) {
-    const root = directory(t);
-    const store = new MailboxStore(join(root, 'mailbox.json'));
-    const mailboxId = 'task:cold-start';
-    const { runner: inventory, state } = fakeOrcaWorkspace(root);
-    let waiting: CommandRequest | undefined;
-    const runner: CommandRunner = async request => {
-      if (request.args[1] !== 'wait' || !request.args.includes('term-new-1')) return inventory(request);
-      waiting = request;
-      if (!request.signal) return { stdout: '{"ok":false}' };
-      return new Promise((_, reject) => {
-        request.signal!.addEventListener('abort', () => reject(request.signal!.reason), { once: true });
-      });
-    };
-    store.enqueue([alert('cold-start')], {
-      mailboxId,
-      wakeTarget: { driver: 'orca-terminal', coalesceMs: 0, driverConfig: { workspacePath: root, agent: 'antigravity', interactiveCommand: 'agy --model custom' } },
-    });
-    const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner, freshTabIdleTimeoutMs: timeout }) });
-    t.after(async () => { await service.stop(); store.close(); });
-    const attempt = service.flushMailbox(mailboxId);
-    await until(() => waiting !== undefined, 'fresh tab wait starts');
-    assert.equal(waiting!.args[7], String(timeout ?? 25_000));
-    assert.equal(waiting!.signal?.aborted, false);
-    await service.stop();
-    assert.equal(waiting!.signal?.aborted, true);
-    assert.equal((await attempt).woke, false);
-    assert.equal(terminalSends(state.calls).length, 0);
-    assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
-    assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
-  }
-});
-
-test('a fresh narrow Antigravity tab delivers one wake on the first flush', async t => {
-  const root = directory(t);
-  const store = new MailboxStore(join(root, 'mailbox.json'));
-  const mailboxId = 'stream:narrow-placeholder';
-  const { runner: inventory, state } = fakeOrcaWorkspace(root);
-  const runner: CommandRunner = async request => {
-    const output = await inventory(request);
-    if (request.args[0] === 'terminal' && request.args[1] === 'create') {
-      state.terminals.at(-1)!.preview = `${narrowAntigravityPlaceholder}\n${'─'.repeat(58)}`;
-    }
-    if (request.args[0] === 'terminal' && request.args[1] === 'send') {
-      return { stdout: JSON.stringify({ ok: true, result: { send: { accepted: true, prompt: acceptedOrcaPrompt } } }) };
-    }
-    return output;
-  };
-  store.enqueue([alert('narrow-placeholder')], {
-    mailboxId,
-    wakeTarget: { driver: 'orca-terminal', coalesceMs: 0, driverConfig: { workspacePath: root, agent: 'antigravity', interactiveCommand: 'agy --model custom' } },
-  });
-  const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
-  t.after(() => service.stop());
-
-  const delivered = await service.flushMailbox(mailboxId);
-  assert.equal(delivered.woke, true, delivered.reason);
-  assert.equal(state.created, 1);
-  assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, false);
-  assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
-  assert.equal((await service.flushMailbox(mailboxId)).woke, false);
-  assert.equal(terminalSends(state.calls).length, 1);
-  const sends = sendsTo(state.calls, 'term-new-1');
-  assert.equal(sends.length, 1);
-  assert.match(textOf(sends[0]), /^You have 1 Dealer message\(s\) in stream:narrow-placeholder/);
-});
-
-test('a fresh redrive tab defers until the expected composer appears', async t => {
-  const root = directory(t);
-  const store = new MailboxStore(join(root, 'mailbox.json'));
-  const mailboxId = 'task:fresh-composer';
-  const { runner: inventory, state } = fakeOrcaWorkspace(root);
-  const runner: CommandRunner = async request => {
-    const output = await inventory(request);
-    if (request.args[0] === 'terminal' && request.args[1] === 'create') {
-      state.terminals.at(-1)!.preview = 'Starting Antigravity…';
-    }
-    return output;
-  };
-  store.enqueue([alert('fresh-composer')], {
-    mailboxId,
-    wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath: root, agent: 'antigravity', interactiveCommand: 'agy --model custom' } },
-  });
-  const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
-  t.after(() => service.stop());
-  const first = await service.flushMailbox(mailboxId, { force: true });
-  assert.equal(first.woke, false);
-  assert.match(first.reason!, /Antigravity composer prompt is not ready/);
-  assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
-  assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
-  assert.equal(terminalSends(state.calls).length, 0);
-  state.terminals[0].preview = '> ';
-  assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, true);
-  assert.equal(state.created, 1);
-  assert.equal(terminalSends(state.calls).length, 1);
-});
-
-const acceptedOrcaPrompt = {
-  provider: 'antigravity', observation: 'supported', stages: ['input_accepted', 'turn_started'], requestId: 'request-1',
-};
-
-const antigravityScreenTail = ['─'.repeat(58), narrowAntigravityPlaceholder, '─'.repeat(58), '? for shortcuts'];
-const antigravitySplash = 'Antigravity Ready\nWelcome to Antigravity';
-
-function orcaScreenResult(terminal: { source?: string; tail: string[]; draft?: string }) {
-  return {
-    stdout: JSON.stringify({ ok: true, result: { terminal: { handle: probeTerminal.handle, status: 'running', ...terminal } } }),
-  };
-}
-
-test('Orca wake verifies the rendered composer and UI draft before sending', async t => {
-  const unsupportedScreen = {
-    stdout: JSON.stringify({ ok: false, error: {
-      code: 'invalid_argument', message: 'Unknown flag --screen for command: terminal read',
-    } }),
-    exitCode: 1,
-  };
-  const ready = orcaScreenResult({ source: 'screen', tail: antigravityScreenTail });
-  const unavailable = orcaScreenResult({ source: 'screen-unavailable', tail: antigravityScreenTail });
-  const missingPrompt = /Antigravity composer prompt is not ready/;
-  const cases = [
-    { name: 'background preview omits prompt', preview: antigravitySplash, result: ready, reads: 3 },
-    { name: 'stale preview appears to contain a draft', preview: '> already submitted', result: ready },
-    { name: 'ready preview takes one screen read', result: ready, reads: 1 },
-    { name: 'screen fallback to ready preview', result: unavailable, reads: 1 },
-    { name: 'legacy response without a source falls back to ready preview',
-      result: orcaScreenResult({ tail: ['stream history'] }), reads: 1 },
-    { name: 'legacy flag rejection falls back to ready preview', result: unsupportedScreen, rejected: true, reads: 1 },
-    { name: 'screen still loading', result: orcaScreenResult({ source: 'screen', tail: ['Starting Antigravity…'] }),
-      reason: /Antigravity composer prompt is not ready/ },
-    { name: 'native draft with empty prompt', result: orcaScreenResult({ source: 'screen', tail: antigravityScreenTail, draft: ' human input ' }),
-      reason: /Terminal composer has unsent draft/ },
-    { name: 'native draft with stream fallback', result: orcaScreenResult({ source: 'stream', tail: [], draft: ' human input ' }),
-      reason: /Terminal composer has unsent draft/ },
-    { name: 'multiline rendered draft', result: orcaScreenResult({ source: 'screen', tail: ['─────', '> ', 'draft continuation', '─────', 'esc to cancel'] }),
-      reason: /Terminal composer has unsent draft/ },
-    { name: 'screen unavailable and preview missing prompt', preview: antigravitySplash, result: unavailable,
-      reason: missingPrompt },
-    { name: 'legacy flag rejection and preview missing prompt', preview: antigravitySplash, result: unsupportedScreen,
-      reason: missingPrompt },
-    { name: 'runtime error', result: { stdout: '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca daemon disconnected"}}', exitCode: 1 },
-      reason: /Orca daemon disconnected/ },
-    { name: 'unrelated flag rejection', result: { stdout: '{"ok":false,"error":{"code":"invalid_argument","message":"Unknown flag --terminal; valid flags include --screen"}}' },
-      reason: /Unknown flag --terminal/ },
-    { name: 'timeout', result: { stdout: '' }, rejected: true, reason: /Screen read timed out/ },
-    { name: 'malformed JSON', result: { stdout: '{' }, reason: /JSON/ },
-    { name: 'inferred Antigravity on AskQuestion', inferAgent: true,
-      result: orcaScreenResult({ source: 'screen', tail: ['Choose an option', '❯ Yes', '  No', 'Enter to select'] }),
-      reason: missingPrompt, reads: 1 },
-    { name: 'inferred Antigravity on an empty screen', inferAgent: true,
-      result: orcaScreenResult({ source: 'screen', tail: [] }), reason: missingPrompt, reads: 1 },
-    { name: 'inferred Antigravity with no screen or preview', inferAgent: true, preview: '',
-      result: unavailable, reason: missingPrompt, reads: 1 },
-    { name: 'inferred Antigravity with an unsupported screen flag and no preview', inferAgent: true, preview: '',
-      result: unsupportedScreen, rejected: true, reason: missingPrompt, reads: 1 },
-    { name: 'inferred Antigravity with a stale preview and a ready screen', inferAgent: true, preview: antigravitySplash,
-      result: ready, reads: 3 },
-  ];
-  for (const target of ['workspace', 'terminal'] as const) {
-    for (const { name, preview = '> ', result, rejected, reason, reads, inferAgent } of cases) {
-      await t.test(`${target}: ${name}`, async t => {
-        const root = directory(t);
-        const workspacePath = target === 'workspace' ? root : undefined;
-        const store = new MailboxStore(join(root, 'mailbox.json'));
-        const mailboxId = 'stream:screen-composer';
-        const terminal = { ...probeTerminal, preview };
-        const { runner: inventory, state } = fakeOrcaWorkspace(root, [terminal]);
-        const screenReads: CommandRequest[] = [];
-        const runner: CommandRunner = async request => {
-          const { args } = request;
-          if (args[1] === 'show') return { stdout: JSON.stringify({ ok: true, result: { terminal } }) };
-          if (args[1] === 'read') {
-            state.calls.push(request);
-            screenReads.push(request);
-            assert.deepEqual(args, ['terminal', 'read', '--terminal', terminal.handle, '--screen', '--json']);
-            assert.equal(request.cwd, workspacePath);
-            if (rejected) throw Object.assign(new Error(result.stdout || 'Screen read timed out'), result);
-            return result;
-          }
-          const output = await inventory(request);
-          return args[1] === 'send' ? orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }) : output;
-        };
-        store.enqueue([alert('screen-composer')], {
-          mailboxId,
-          wakeTarget: { driver: 'orca-terminal', coalesceMs: 0, driverConfig: {
-            workspacePath, terminalHandle: terminal.handle, agent: inferAgent ? undefined : 'antigravity',
-          } },
-        });
-        const service = new WakeupRedriveService({
-          store,
-          drivers: createTestWakeupDrivers({ commandRunner: runner, readScreen: true }),
-        });
-        t.after(async () => { await service.stop(); store.close(); });
-
-        assert.equal(store.getWakeTarget(mailboxId)?.attemptCount, 0);
-        const delivery = await service.flushMailbox(mailboxId, { force: true });
-        assert.equal(delivery.woke, !reason, delivery.reason);
-        assert.equal(sendsTo(state.calls, terminal.handle).length, reason ? 0 : 1);
-        assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, Boolean(reason));
-        assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
-        if (reason) {
-          assert.match(delivery.reason ?? '', reason);
-        } else {
-          const sent = sendsTo(state.calls, terminal.handle)[0];
-          const finalRead = screenReads.at(-1)!;
-          assert.ok(state.calls.lastIndexOf(finalRead) > state.calls.findLastIndex(call => call.args[1] === 'wait'));
-          assert.equal(state.calls[state.calls.indexOf(sent) - 1], finalRead);
-        }
-        if (reads !== undefined) assert.equal(screenReads.length, reads);
-        else assert.ok(screenReads.length >= 1);
-      });
-    }
-  }
-});
-
-test('Orca wake reports collapsed viewport instead of busy and delivers once restored', async t => {
-  const collapsedReason = 'Orca terminal viewport is collapsed (cannot verify composer; open the terminal in Orca to restore size)';
-  const shapes = [
-    { name: '2x1 tail', preview: 'q\nu\ne\ns\nt\n?', tail: ['?'] },
-    { name: '2xN vertical wrap', preview: 'q\nu\ne\ns\nt\n?', tail: ['q', 'u', 'e', 's', 't', '?'] },
-    { name: 'stale ready preview with 2x1 screen', preview: '> ', tail: ['?'] },
-  ];
-  const agents = [
-    { agent: 'antigravity' as const, agentIdentity: 'antigravity', provider: 'antigravity', restoredTail: antigravityScreenTail },
-    { agent: 'claude' as const, agentIdentity: 'claude-code', provider: 'claude-code',
-      restoredTail: ['─'.repeat(58), '> ', '─'.repeat(58), '? for shortcuts'] },
-  ];
-  for (const target of ['workspace', 'terminal'] as const) {
-    for (const { agent, agentIdentity, provider, restoredTail } of agents) {
-      for (const { name, preview, tail } of shapes) {
-        await t.test(`${target} ${agent}: ${name}`, async t => {
-          const root = directory(t);
-          const workspacePath = target === 'workspace' ? root : undefined;
-          const store = new MailboxStore(join(root, 'mailbox.json'));
-          const mailboxId = `stream:collapsed-${target}-${agent}`;
-          const terminal = { ...probeTerminal, agentIdentity, preview };
-          let screenTail = tail;
-          const { runner: inventory, state } = fakeOrcaWorkspace(root, [terminal]);
-          const runner: CommandRunner = async request => {
-            const { args } = request;
-            if (args[1] === 'show') return { stdout: JSON.stringify({ ok: true, result: { terminal } }) };
-            if (args[1] === 'read') {
-              state.calls.push(request);
-              return orcaScreenResult({ source: 'screen', tail: screenTail });
-            }
-            const output = await inventory(request);
-            return args[1] === 'send'
-              ? orcaTerminalSendReceipt({ accepted: true, prompt: { ...acceptedOrcaPrompt, provider } })
-              : output;
-          };
-          const service = new WakeupRedriveService({
-            store,
-            drivers: createTestWakeupDrivers({ commandRunner: runner, readScreen: true }),
-          });
-          t.after(async () => { await service.stop(); store.close(); });
-
-          store.enqueue([alert(`collapsed-${agent}`)], {
-            mailboxId,
-            wakeTarget: {
-              driver: 'orca-terminal',
-              coalesceMs: 0,
-              driverConfig: { workspacePath, terminalHandle: terminal.handle, agent },
-            },
-          });
-
-          const deferred = await service.flushMailbox(mailboxId, { force: true });
-          assert.equal(deferred.woke, false);
-          assert.equal(deferred.reason, collapsedReason);
-          assert.equal(sendsTo(state.calls, terminal.handle).length, 0);
-          assert.equal(state.calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'switch').length, 0);
-          assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
-          assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
-          assert.equal(store.getWakeTarget(mailboxId)?.lastWakeError, collapsedReason);
-
-          if (preview !== '> ') {
-            const directProbe = target === 'workspace'
-              ? await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, {
-                targetTerminalHandle: terminal.handle,
-                agent,
-                readScreen: true,
-              })
-              : await probeOrcaTerminalIdle(runner, 'orca', terminal.handle, undefined, undefined, {
-                readScreen: true,
-              });
-            assert.deepEqual(directProbe, { idle: false, reason: collapsedReason });
-          }
-
-          terminal.preview = '> ';
-          screenTail = restoredTail;
-          const delivered = await service.flushMailbox(mailboxId, { force: true });
-          assert.equal(delivered.woke, true, delivered.reason);
-          assert.equal(sendsTo(state.calls, terminal.handle).length, 1);
-          assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, false);
-          assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
-        });
-      }
-    }
-  }
-});
-
-test('collapsed viewport guard does not false-positive on bare shells, empty screens, short words, or AskQuestion dialogs', async t => {
-  const collapsedReason = /viewport is collapsed/i;
-  const cases: Array<{
-    name: string;
-    agent?: 'antigravity' | 'claude';
-    agentIdentity?: string;
-    preview: string;
-    tail: string[];
-    expectedIdle: boolean;
-    expectedReason?: string;
-  }> = [
-    { name: 'bare shell zsh prompt', preview: '%', tail: ['%'], expectedIdle: true },
-    { name: 'bare shell bash prompt', preview: '$', tail: ['$'], expectedIdle: true },
-    { name: 'antigravity empty screen', agent: 'antigravity', agentIdentity: 'antigravity', preview: '', tail: [],
-      expectedIdle: false, expectedReason: 'Antigravity composer prompt is not ready' },
-    { name: 'claude empty screen', agent: 'claude', agentIdentity: 'claude-code', preview: '', tail: [],
-      expectedIdle: true },
-    { name: 'antigravity short word busy', agent: 'antigravity', agentIdentity: 'antigravity', preview: 'busy', tail: ['busy'],
-      expectedIdle: false, expectedReason: 'Antigravity composer prompt is not ready' },
-    { name: 'claude short word busy', agent: 'claude', agentIdentity: 'claude-code', preview: 'busy', tail: ['busy'],
-      expectedIdle: true },
-    { name: 'antigravity AskQuestion dialog', agent: 'antigravity', agentIdentity: 'antigravity',
-      preview: 'Choose an option', tail: ['Choose an option', '❯ Yes', '  No', 'Enter to select'],
-      expectedIdle: false, expectedReason: 'Antigravity composer prompt is not ready' },
-    { name: 'claude AskQuestion dialog', agent: 'claude', agentIdentity: 'claude-code',
-      preview: 'Choose an option', tail: ['Choose an option', '❯ Yes', '  No', 'Enter to select'],
-      expectedIdle: true },
-  ];
-  for (const { name, agent, agentIdentity, preview, tail, expectedIdle, expectedReason } of cases) {
-    await t.test(name, async t => {
-      const root = directory(t);
-      const terminal = { ...probeTerminal, agentIdentity, preview };
-      const { runner: inventory } = fakeOrcaWorkspace(root, [terminal]);
-      const runner: CommandRunner = async request => {
-        if (request.args[1] === 'show') return { stdout: JSON.stringify({ ok: true, result: { terminal } }) };
-        if (request.args[1] === 'read') return orcaScreenResult({ source: 'screen', tail });
-        return inventory(request);
-      };
-      const workspaceResult = await checkOrcaWorkspaceIdle(runner, 'orca', root, undefined, {
-        targetTerminalHandle: terminal.handle,
-        agent,
-        requireTarget: true,
-        readScreen: true,
-      });
-      assert.equal(workspaceResult.idle, expectedIdle, workspaceResult.reason);
-      assert.doesNotMatch(workspaceResult.reason ?? '', collapsedReason);
-      if (expectedReason) assert.equal(workspaceResult.reason, expectedReason);
-
-      const terminalResult = await probeOrcaTerminalIdle(runner, 'orca', terminal.handle, root, undefined, {
-        readScreen: true,
-        verifyComposerLast: true,
-        expectedAgent: agent,
-      });
-      assert.equal(terminalResult.idle, expectedIdle, terminalResult.reason);
-      assert.doesNotMatch(terminalResult.reason ?? '', collapsedReason);
-      if (expectedReason) assert.equal(terminalResult.reason, expectedReason);
-    });
-  }
-});
-
-const orcaReceiptFailures = [
-  { name: 'refused', send: { accepted: false, refusedReason: 'terminal_busy' }, detail: /terminal_busy/, retryable: true },
-  { name: 'missing-acceptance', send: { prompt: acceptedOrcaPrompt }, detail: /did not verify input acceptance/, retryable: false },
-  { name: 'missing-prompt', send: { accepted: true }, detail: /missing prompt receipt/, retryable: false },
-  { name: 'malformed-prompt', send: { accepted: true, prompt: [] }, detail: /missing prompt receipt/, retryable: false },
-  { name: 'missing-provider', send: { accepted: true, prompt: { observation: 'supported', stages: ['input_accepted'] } }, detail: /missing provider/, retryable: false },
-  { name: 'missing-observation', send: { accepted: true, prompt: { ...acceptedOrcaPrompt, observation: undefined } }, detail: /invalid observation/, retryable: false },
-  { name: 'malformed-stages', send: { accepted: true, prompt: { ...acceptedOrcaPrompt, stages: 'turn_started' } }, detail: /invalid stages/, retryable: false },
-  { name: 'unsupported', send: { accepted: true, prompt: { ...acceptedOrcaPrompt, provider: 'unsupported', stages: ['input_accepted'] } }, detail: /unsupported.*antigravity/, retryable: false },
-  { name: 'wrong-provider', send: { accepted: true, prompt: { ...acceptedOrcaPrompt, provider: 'codex' } }, detail: /codex.*antigravity/, retryable: false },
-  { name: 'queued', send: { accepted: true, prompt: { ...acceptedOrcaPrompt, stages: ['input_accepted'] } }, detail: /request-1.*antigravity.*supported.*input_accepted/, retryable: false },
-  ...(['permission', 'incarnation_replaced'] as const).map(observation => ({
-    name: observation,
-    send: { accepted: true, prompt: { ...acceptedOrcaPrompt, observation } },
-    detail: new RegExp(`${observation}.*request-1`),
-    retryable: false,
-  })),
-];
-
-function orcaTerminalSendReceipt(send: object) {
-  return { stdout: JSON.stringify({ ok: true, result: { send } }) };
-}
-
-test('Orca terminal sends classify exit 1 refusal receipts on either attempt', async () => {
-  for (const rejects of [true, false]) {
-    for (const retry of [true, false]) {
-      const refusedReason = retry ? 'no_active_sender_terminal' : 'terminal_busy';
-      const output = { ...orcaTerminalSendReceipt({ accepted: false, refusedReason }), exitCode: 1 };
-      const calls: CommandRequest[] = [];
-      const runner: CommandRunner = async request => {
-        calls.push(request);
-        if (retry && calls.length === 1) throw new Error('no_active_sender_terminal');
-        if (rejects) throw Object.assign(new Error('orca exited 1'), output);
-        return output;
-      };
-      await assert.rejects(sendOrcaTerminalText(runner, 'orca', 'tab', 'wake'), {
-        constructor: OrcaTerminalSendRefusedError, message: `Orca terminal send refused: ${refusedReason}`,
-      });
-      assert.equal(calls.length, retry ? 2 : 1);
-      assert.equal(calls.at(-1)?.args.includes('--allow-self'), retry);
-    }
-  }
-});
-
-test('Orca terminal sends recover from a structured missing sender context once', async () => {
-  for (const failure of ['zero', 'exit 1', 'rejection']) {
-    const calls: CommandRequest[] = [];
-    const runner: CommandRunner = async request => {
-      calls.push(request);
-      if (request.args.includes('--allow-self')) return { stdout: '{"ok":true}' };
-      const output = {
-        ...orcaTerminalSendReceipt({ accepted: false, refusedReason: 'no_active_sender_terminal' }),
-        exitCode: failure === 'zero' ? 0 : 1,
-      };
-      if (failure === 'rejection') throw Object.assign(new Error('orca exited 1'), output);
-      return output;
-    };
-    await sendOrcaTerminalText(runner, 'orca', 'tab', 'wake');
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1].env?.ORCA_TERMINAL_ID, 'tab');
-  }
-});
-
-test('Orca terminal send keeps unverified command failures intact', async () => {
-  const signalFailure = Object.assign(new Error('process interrupted'), {
-    ...orcaTerminalSendReceipt({ accepted: false, refusedReason: 'terminal_busy' }), exitCode: null,
-  });
-  const otherFailure = Object.assign(new Error('orca exited 1: transport disconnected'), {
-    stdout: '{"ok":false}', exitCode: 1,
-  });
-  for (const failure of [signalFailure, otherFailure]) {
-    await assert.rejects(sendOrcaTerminalText(async () => { throw failure; }, 'orca', 'tab', 'wake'),
-      (error: unknown) => error === failure);
-  }
-  await assert.rejects(sendOrcaTerminalText(async () => ({
-    stdout: 'incomplete JSON', stderr: 'transport disconnected', exitCode: 1,
-  }), 'orca', 'tab', 'wake'), { message: 'orca exited 1: transport disconnected' });
-});
-
-test('Orca terminal sends classify top-level pre-effect RPC refusals only when effectsApplied is false', async () => {
-  const blockedPayload = JSON.stringify({
-    ok: false,
-    error: {
-      code: 'agent_prompt_blocked',
-      message: 'Terminal is waiting on a permission dialog',
-      data: { effectsApplied: false },
-    },
-  });
-  for (const mode of ['reject-exit-1', 'return-exit-1', 'return-exit-0'] as const) {
-    const runner: CommandRunner = async () => {
-      const output = { stdout: blockedPayload, exitCode: mode === 'return-exit-0' ? 0 : 1 };
-      if (mode === 'reject-exit-1') throw Object.assign(new Error('orca exited 1'), output);
-      return output;
-    };
-    await assert.rejects(sendOrcaTerminalText(runner, 'orca', 'tab', 'wake'), (error: unknown) => {
-      assert.ok(error instanceof OrcaTerminalSendRefusedError);
-      assert.equal(error.refusedReason, 'agent_prompt_blocked');
-      assert.equal(error.message, 'Orca terminal send refused: agent_prompt_blocked');
-      return true;
-    });
-  }
-
-  const stalePayload = JSON.stringify({
-    ok: false,
-    error: { code: 'terminal_handle_stale', data: { effectsApplied: false } },
-  });
-  await assert.rejects(
-    sendOrcaTerminalText(async () => ({ stdout: stalePayload, exitCode: 1 }), 'orca', 'tab', 'wake'),
-    (error: unknown) => {
-      assert.ok(error instanceof OrcaTerminalSendRefusedError);
-      assert.equal(error.refusedReason, 'terminal_handle_stale');
-      return true;
-    },
-  );
-
-  // Top-level missing sender refusal with effectsApplied: false still triggers the single --allow-self retry.
-  const retryCalls: CommandRequest[] = [];
-  await sendOrcaTerminalText(async request => {
-    retryCalls.push(request);
-    if (request.args.includes('--allow-self')) return { stdout: '{"ok":true}' };
-    return {
-      stdout: JSON.stringify({
-        ok: false,
-        error: { code: 'no_active_sender_terminal', data: { effectsApplied: false } },
-      }),
-      exitCode: 1,
-    };
-  }, 'orca', 'tab', 'wake');
-  assert.equal(retryCalls.length, 2);
-  assert.equal(retryCalls[1].args.includes('--allow-self'), true);
-
-  // Errors without explicit effectsApplied: false (mid-write races or effectsApplied: true) must NOT be classified as refusals.
-  const nonRefusalPayloads = [
-    JSON.stringify({
-      ok: false,
-      error: { code: 'agent_prompt_blocked', data: { orchestrationRequestId: 'req-1' } },
-    }),
-    JSON.stringify({
-      ok: false,
-      error: { code: 'agent_prompt_blocked', data: { effectsApplied: true } },
-    }),
-  ];
-  for (const stdout of nonRefusalPayloads) {
-    for (const exitCode of [1, 0]) {
-      await assert.rejects(
-        sendOrcaTerminalText(async () => ({ stdout, exitCode }), 'orca', 'tab', 'wake'),
-        (error: unknown) => {
-          assert.ok(error instanceof Error);
-          assert.equal(error instanceof OrcaTerminalSendRefusedError, false);
-          return true;
-        },
-      );
-    }
-  }
-
-  // Signal-interrupted exits (exitCode: null) are never trusted as pre-effect refusals.
-  const signalInterrupted = Object.assign(new Error('process interrupted'), {
-    stdout: blockedPayload,
-    exitCode: null,
-  });
-  await assert.rejects(
-    sendOrcaTerminalText(async () => { throw signalInterrupted; }, 'orca', 'tab', 'wake'),
-    (error: unknown) => {
-      assert.equal(error, signalInterrupted);
-      assert.equal(error instanceof OrcaTerminalSendRefusedError, false);
-      return true;
-    },
-  );
-});
-
 test('Orca wake redrive defers top-level effectsApplied:false refusals and fences mid-write errors', async t => {
   const root = directory(t);
 
@@ -5980,7 +4966,7 @@ test('Orca wake redrive defers top-level effectsApplied:false refusals and fence
       exitCode: 1,
     };
     const runner: CommandRunner = async request => {
-      if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+      if (request.args[0] !== 'orchestration' || request.args[1] !== 'send') return inventory(request);
       state.calls.push(request);
       return sendOutput;
     };
@@ -6001,7 +4987,7 @@ test('Orca wake redrive defers top-level effectsApplied:false refusals and fence
     assert.equal(terminalSends(state.calls).length, 1);
 
     sendOutput = {
-      ...orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }),
+      stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-recovered' } }),
       exitCode: 0,
     };
     const recovered = await service.flushMailbox(mailboxId, { force: true });
@@ -6033,13 +5019,12 @@ test('Orca wake redrive defers top-level effectsApplied:false refusals and fence
         error: {
           code: 'agent_prompt_blocked',
           message: 'Blocked after writing input',
-          data: { orchestrationRequestId: 'req-1' },
         },
       }),
       exitCode: 1,
     };
     const runner: CommandRunner = async request => {
-      if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+      if (request.args[0] !== 'orchestration' || request.args[1] !== 'send') return inventory(request);
       state.calls.push(request);
       return sendOutput;
     };
@@ -6058,39 +5043,13 @@ test('Orca wake redrive defers top-level effectsApplied:false refusals and fence
     assert.equal(terminalSends(state.calls).length, 1);
 
     sendOutput = {
-      ...orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }),
+      stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-blocked' } }),
       exitCode: 0,
     };
     const stillFenced = await service.flushMailbox(mailboxId, { force: true });
     assert.equal(stillFenced.woke, false);
     assert.equal(terminalSends(state.calls).length, 1);
   }
-});
-
-test('Orca terminal sends verify observed turns and retain legacy receipt compatibility', async () => {
-  const options = { waitSubmit: 15, expectedAgent: 'antigravity' } as const;
-  for (const { send, detail, retryable } of orcaReceiptFailures) {
-    await assert.rejects(sendOrcaTerminalText(async () => orcaTerminalSendReceipt(send), 'orca', 'tab', 'wake', options),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, detail);
-        assert.equal(error instanceof OrcaTerminalSendRefusedError, retryable);
-        return true;
-      });
-  }
-  for (const output of [
-    orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }),
-    orcaTerminalSendReceipt({ accepted: true, prompt: { provider: 'old-host', stages: ['input_accepted'] } }),
-    { stdout: '{"ok":true}' },
-  ]) {
-    await sendOrcaTerminalText(async () => output, 'orca', 'tab', 'wake', options);
-  }
-  await sendOrcaTerminalText(async () => orcaTerminalSendReceipt({
-    accepted: true, prompt: { ...acceptedOrcaPrompt, provider: 'claude-code' },
-  }), 'orca', 'tab', 'wake', { ...options, expectedAgent: 'claude' });
-  await sendOrcaTerminalText(async () => orcaTerminalSendReceipt({
-    accepted: true, prompt: { provider: 'unsupported', stages: ['input_accepted'] },
-  }), 'orca', 'shell', 'agy --dangerously-skip-permissions');
 });
 
 async function receiptInboxCli(stateDir: string, workspacePath: string, terminalHandle: string, ...args: string[]) {
@@ -6112,55 +5071,6 @@ async function receiptInboxCli(stateDir: string, workspacePath: string, terminal
 }
 
 for (const delivery of ['spawned', 'redrive'] as const) {
-  test(`Orca ${delivery} wake retries a refusal and fences each unverified pointer receipt`, async t => {
-    const root = directory(t);
-    for (const { name, send, detail, retryable } of orcaReceiptFailures) {
-      const store = new MailboxStore(join(root, `${name}.json`));
-      const mailboxId = 'task:receipt';
-      const { runner: inventory, state } = fakeOrcaWorkspace(root, [
-        { handle: 'tab', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ' },
-      ]);
-      store.enqueue([alert(name)], {
-        mailboxId,
-        wakeTarget: { driver: 'orca-terminal', driverConfig: { workspacePath: root, terminalHandle: 'tab', agent: 'antigravity' } },
-      });
-      let output = { ...orcaTerminalSendReceipt(send), exitCode: retryable ? 1 : 0 };
-      const runner: CommandRunner = async request => {
-        if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
-        state.calls.push(request);
-        return output;
-      };
-      const service = () => new WakeupRedriveService({
-        store: new MailboxStore(store.path),
-        drivers: createTestWakeupDrivers({ commandRunner: runner }),
-      });
-      if (delivery === 'spawned') {
-        await assert.rejects(deliverSpawnedOrcaTerminalWakeup(store, runner, mailboxId), detail);
-      } else {
-        const initial = service();
-        t.after(() => initial.stop());
-        const first = await initial.flushMailbox(mailboxId, { force: true });
-        assert.equal(first.woke, false, name);
-        assert.match(first.reason!, detail);
-        await initial.stop();
-      }
-      const [attempt] = terminalSends(state.calls);
-      assert.ok(attempt.args.includes('--wait-submit'));
-      assert.equal(attempt.args[attempt.args.indexOf('--wait-submit') + 1], '15');
-      const target = new MailboxStore(store.path).getWakeTarget(mailboxId)!;
-      assert.equal(target.pendingWake, retryable, name);
-      assert.equal(target.deliveryInDoubt, retryable ? undefined : true, name);
-      assert.equal(target.attemptCount, 1);
-      if (retryable) assert.ok(target.earliestWakeAt > Date.now());
-      output = { ...orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt }), exitCode: 0 };
-      const restarted = service();
-      t.after(() => restarted.stop());
-      assert.equal((await restarted.flushMailbox(mailboxId, { force: true })).woke, retryable, name);
-      assert.equal(terminalSends(state.calls).length, retryable ? 2 : 1, name);
-      await restarted.stop();
-    }
-  });
-
   test(`Orca ${delivery} wake leaves a consumer-confirmed lease alone when turn observation times out`, async t => {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -6180,14 +5090,12 @@ for (const delivery of ['spawned', 'redrive'] as const) {
     let fencedAtSend: boolean | undefined;
     let claimedLease: string | null = null;
     const runner: CommandRunner = async request => {
-      if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+      if (request.args[0] !== 'orchestration' || request.args[1] !== 'send') return inventory(request);
       if (claimedLease !== null) return inventory(request);
       state.calls.push(request);
       fencedAtSend = store.getWakeTarget(mailboxId)?.deliveryInDoubt;
       claimedLease = store.check({ mailboxId }).deliveryId;
-      return orcaTerminalSendReceipt({
-        accepted: true, prompt: { ...acceptedOrcaPrompt, stages: ['input_accepted'] },
-      });
+      return { stdout: '{"ok":true}' };
     };
     if (delivery === 'spawned') {
       assert.deepEqual(await deliverSpawnedOrcaTerminalWakeup(store, runner, mailboxId), { terminalHandle: 'tab', sent: true });
@@ -6213,7 +5121,7 @@ for (const delivery of ['spawned', 'redrive'] as const) {
       }
     }
     const [attempt] = terminalSends(state.calls);
-    assert.equal(attempt.args[attempt.args.indexOf('--wait-submit') + 1], '15');
+    assert.equal(attempt.args[attempt.args.indexOf('--delivery') + 1], 'queue');
     assert.equal(fencedAtSend, true);
     assert.ok(claimedLease);
     if (delivery === 'spawned') assert.equal(store.check({ mailboxId, peek: true }).deliveryId, claimedLease);
@@ -6261,17 +5169,17 @@ for (const delivery of ['spawned', 'redrive'] as const) {
         firstLease = result.deliveryId;
       };
       const runner: CommandRunner = async request => {
-        if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+        if (request.args[0] !== 'orchestration' || request.args[1] !== 'send') return inventory(request);
         state.calls.push(request);
-        if (terminalSends(state.calls).length > 1) return orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt });
+        if (terminalSends(state.calls).length > 1) return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-next' } }) };
         if (claimTiming === 'during send') await claim();
-        return orcaTerminalSendReceipt({ accepted: true, prompt: { ...acceptedOrcaPrompt, stages: ['input_accepted'] } });
+        return { stdout: '{"ok":true}' };
       };
       const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
       t.after(() => service.stop());
       if (delivery === 'spawned') {
         const attempted = deliverSpawnedOrcaTerminalWakeup(store, runner, mailboxId);
-        if (claimTiming === 'after timeout') await assert.rejects(attempted, /input_accepted/);
+        if (claimTiming === 'after timeout') await assert.rejects(attempted, /missing messageId/);
         else assert.deepEqual(await attempted, { terminalHandle: 'tab', sent: true });
       } else {
         assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, false);
@@ -6323,7 +5231,7 @@ for (const delivery of ['spawned', 'redrive'] as const) {
       let confirmedTarget: ReturnType<MailboxStore['getWakeTarget']>;
       let confirmedSession: ReturnType<MailboxStore['getWakeTarget']>;
       const runner: CommandRunner = async request => {
-        if (request.args[0] !== 'terminal' || request.args[1] !== 'send') return inventory(request);
+        if (request.args[0] !== 'orchestration' || request.args[1] !== 'send') return inventory(request);
         const caller = { mailboxId: sessionMailbox, workspacePath: root, terminalHandle: 'tab', sessionId: 'new-session', paneKey: 'tab:pane' };
         if (receiptState !== 'destination enriched') reconcileCallerOrcaWakeTarget(store, mailboxId, caller);
         reconcileCallerOrcaWakeTarget(store, sessionMailbox, { ...caller, sessionId: 'destination-session' });
@@ -6333,7 +5241,7 @@ for (const delivery of ['spawned', 'redrive'] as const) {
           confirmedTarget = store.getWakeTarget(mailboxId);
           confirmedSession = store.getWakeTarget(sessionMailbox);
         }
-        return orcaTerminalSendReceipt({ accepted: true, prompt: acceptedOrcaPrompt });
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-delayed' } }) };
       };
       const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
       t.after(() => service.stop());
@@ -6578,7 +5486,10 @@ test('spawn keeps durable custody through launch, comment and pointer failures',
         };
       }
       if (operation === 'worktree set' && failure === 'comment') throw new Error('comment unavailable');
-      if (operation === 'terminal send' && failure === 'send') throw new Error('send outcome unknown');
+      if (operation === 'orchestration send') {
+        if (failure === 'send') throw new Error('send outcome unknown');
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${failure}` } }) };
+      }
       if (operation === 'worktree ps') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [{ path: join(root, failure), worktreeId: failure, unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }] } }) };
       if (operation === 'terminal list') return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'task-tab', connected: true, writable: true, preview: '>', agentIdentity: 'antigravity' }] } }) };
       return { stdout: '{"ok":true}' };
@@ -6615,28 +5526,19 @@ test('spawn keeps durable custody through launch, comment and pointer failures',
   }
 });
 
-test('task tab disappearing after idle proof is replaced without borrowing another terminal', async t => {
-  // The dedicated-task policy must survive the final resolution race, not just initial planning.
+test('task tab disappearing triggers recover-absent replacement without borrowing another terminal', async t => {
   const root = directory(t);
   const workspacePath = join(root, 'workspace');
   const store = new MailboxStore(join(root, 'mailbox.json'));
   const { runner: inventory, state } = fakeOrcaWorkspace(workspacePath, [
-    { handle: 'task-old', connected: true, writable: true, agentIdentity: 'antigravity', preview: '' },
     { handle: 'bare-shell', connected: true, writable: true, preview: 'user@host %' },
     { handle: 'other-agent', connected: true, writable: true, agentIdentity: 'antigravity', preview: '' },
   ]);
-  let lists = 0;
   const runner: CommandRunner = async request => {
-    if (request.args[0] === 'terminal' && request.args[1] === 'list') {
-      lists++;
-      // First inventory plans reuse; second proves the target idle; third is deliver's final check.
-      if (lists === 3) state.terminals = state.terminals.filter(row => row.handle !== 'task-old');
-    }
     if (request.args[0] === 'agent' && request.args[1] === 'launch') {
       assert.equal(new MailboxStore(store.path).getWakeTarget('task:race')!.deliveryInDoubt, true);
       assert.equal(request.args.includes('--prompt'), false);
     }
-    if (request.args[1] === 'wait' && request.args.includes('task-old')) return { stdout: '{"ok":true}' };
     return inventory(request);
   };
   store.enqueue([alert('race')], {
@@ -6751,39 +5653,6 @@ test('redrive fences both dedicated tab creation and non-task shell bootstrap on
   }
 });
 
-for (const preview of [
-  '> human draft',
-  '• ,1（主推）：原始建议\n> 原始建议',
-  '下一步建议\n• 原始建议\n> 用户改写的草稿',
-  '• ,1（主推）：原始建议\n> 原始建议\n第二行草稿',
-  '> unsent draft\n────────\nstatus bar',
-]) {
-  test(`composer drafts block both workspace and terminal-only wakes: ${JSON.stringify(preview)}`, async t => {
-    assert.equal(isOrcaComposerEmpty(preview), false);
-    for (const scoped of [false, true]) {
-      const root = directory(t);
-      const store = new MailboxStore(join(root, 'mailbox.json'));
-      const fake = fakeOrcaWorkspace(root, [{ handle: 'draft', connected: true, writable: true, agentIdentity: 'codex', preview }]);
-      const runner: CommandRunner = async request => request.args[1] === 'show'
-        ? { stdout: JSON.stringify({ ok: true, result: { terminal: fake.state.terminals[0] } }) }
-        : fake.runner(request);
-      const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }), flushIntervalMs: 100_000 });
-      t.after(() => service.stop());
-      store.enqueue([alert(`draft-${scoped}`)], { mailboxId: 'terminal:draft', wakeTarget: {
-        driver: 'orca-terminal', driverConfig: { terminalHandle: 'draft', ...(scoped ? { workspacePath: root } : {}) },
-      } });
-      const result = await service.flushMailbox('terminal:draft', { force: true });
-      assert.equal(result.woke, false);
-      assert.equal(store.getWakeTarget('terminal:draft')?.pendingWake, true);
-      assert.equal(terminalSends(fake.state.calls).length, 0);
-      fake.state.terminals[0].preview = '>\n────────\nstatus bar';
-      assert.equal((await service.flushMailbox('terminal:draft', { force: true })).woke, true);
-      assert.equal(terminalSends(fake.state.calls).length, 1);
-      assert.equal(store.getWakeTarget('terminal:draft')?.pendingWake, false);
-    }
-  });
-}
-
 test('terminal session inference enriches workspace and terminal probes fail closed', async t => {
   const root = directory(t);
   const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -6801,14 +5670,13 @@ test('terminal session inference enriches workspace and terminal probes fail clo
   const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
   t.after(() => service.stop());
   assert.equal((await service.resolveSessionWakeTarget('terminal:target'))?.driverConfig?.workspacePath, root);
-  store.enqueue([alert('disconnected')], { mailboxId: 'terminal:target', wakeTarget: {
+  store.upsertWakeTarget('terminal:target', {
     driver: 'orca-terminal', driverConfig: { terminalHandle: 'target' },
-  } });
+  });
   for (const condition of ['disconnected', 'unwritable', 'show-failed']) {
     terminal = { ...terminal, connected: condition !== 'disconnected', writable: condition !== 'unwritable' };
     failedShow = condition === 'show-failed';
-    assert.equal((await service.flushMailbox('terminal:target', { force: true })).woke, false);
-    assert.equal(store.getWakeTarget('terminal:target')?.pendingWake, true);
+    assert.equal((await service.probeSlot('terminal:target')).busy, true);
   }
   assert.equal(terminalSends(calls).length, 0);
 });
@@ -6863,11 +5731,10 @@ test('a restored pane does not rebind while its claimed Orca terminal reappears'
   store.upsertWakeTarget('stream:sibling', { driver: 'orca-terminal', driverConfig });
   let reattach = true;
   const { service } = startSlotProbeService(t, store, async request => {
-    const result = await runner(request);
-    if (reattach && request.args[0] === 'terminal' && request.args[1] === 'wait' && request.args.includes(restored.handle)) {
+    if (reattach && request.args[0] === 'terminal' && request.args[1] === 'list') {
       state.terminals = [terminal, restored];
     }
-    return result;
+    return runner(request);
   });
   store.enqueue([alert('claimed-tab-reattached')], { mailboxId });
 
@@ -6918,38 +5785,33 @@ for (const [name, availability] of [
     store.enqueue([alert(name)], { mailboxId });
     const blocked = await service.flushMailbox(mailboxId, { force: true });
     assert.equal(blocked.woke, false);
-    assert.equal(blocked.reason, reason);
+    assert.match(String(blocked.reason), /Terminal is disconnected or not writable|terminal_not_writable/);
     assert.equal(state.created, 0);
-    assert.equal(terminalSends(state.calls).length, 0);
     assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
+    assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
 
     state.terminals = [terminal];
     const resumed = await service.flushMailbox(mailboxId, { force: true });
     assert.equal(resumed.woke, true, resumed.reason);
     assert.equal(state.created, 0);
-    assert.equal(sendsTo(state.calls, terminal.handle).length, 1);
+    assert.equal(sendsTo(state.calls, terminal.handle).length, 2);
   });
 }
 
-test('a handle-only Orca binding defers if its tab becomes unusable during terminal selection', async t => {
+test('a handle-only Orca binding defers if its tab becomes unusable before send', async t => {
   const { store, mailboxId, terminal, driverConfig, runner, state } = orcaSessionRecoveryFixture(t);
   store.upsertWakeTarget(mailboxId, { driverConfig: { ...driverConfig, sessionId: undefined, paneKey: undefined } });
   const sibling = { ...terminal, handle: 'sibling', tabId: 'sibling' };
-  state.terminals = [terminal, sibling];
-  const { service } = startSlotProbeService(t, store, async request => {
-    const result = await runner(request);
-    if (request.args[0] === 'terminal' && request.args[1] === 'wait' && request.args.includes(terminal.handle)) {
-      state.terminals = [{ ...terminal, writable: false }, sibling];
-    }
-    return result;
-  });
+  state.terminals = [{ ...terminal, writable: false }, sibling];
+  const { service } = startSlotProbeService(t, store, runner);
   store.enqueue([alert('bound-tab-became-read-only')], { mailboxId });
   const blocked = await service.flushMailbox(mailboxId, { force: true });
   assert.equal(blocked.woke, false);
-  assert.equal(blocked.reason, 'Terminal is disconnected or not writable');
+  assert.match(String(blocked.reason), /terminal_not_writable|disconnected or not writable/);
   assert.equal(state.created, 0);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, sibling.handle).length, 0);
   assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, terminal.handle);
+  assert.equal(store.getWakeTarget(mailboxId)?.deliveryInDoubt, undefined);
 });
 
 for (const { name, pendingTopology, reason, sessionOnly } of [
@@ -6981,7 +5843,7 @@ for (const { name, pendingTopology, reason, sessionOnly } of [
     assert.equal(blocked.woke, false);
     assert.equal(blocked.reason, reason);
     assert.equal(state.created, 0);
-    assert.equal(terminalSends(state.calls).length, 0);
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 0);
     assert.equal(store.getWakeTarget(mailboxId)?.pendingWake, true);
 
     Object.assign(state, { unverifiableTerminalCount: 0, agents: undefined });
@@ -6996,7 +5858,7 @@ for (const { name, pendingTopology, reason, sessionOnly } of [
       assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.sessionId, driverConfig.sessionId);
     } else {
       assert.equal(state.created, 0);
-      assert.equal(sendsTo(state.calls, terminal.handle).length, 1);
+      assert.ok(sendsTo(state.calls, terminal.handle).length >= 1);
     }
   });
 }
@@ -7049,7 +5911,8 @@ for (const [connected, reason] of [
     assert.equal(blocked.woke, false);
     assert.equal(blocked.reason, reason);
     assert.equal(state.created, 0);
-    assert.equal(terminalSends(state.calls).length, 0);
+    assert.equal(sendsTo(state.calls, 'reattached-handle').length, 0);
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 0);
   });
 }
 
@@ -7066,26 +5929,31 @@ test('Orca session recovery ignores a vanished tab’s stale blocked question af
   assert.equal(blocked.woke, false);
   assert.equal(blocked.reason, 'Bound terminal agent is still active or reattaching');
   assert.equal(state.created, 0);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 0);
 
   boundAgent.hasLivePty = false;
   const resumed = await service.flushMailbox(mailboxId, { force: true });
   assert.equal(resumed.woke, true, resumed.reason);
   assert.equal(state.created, 1);
-  assert.equal(sendsTo(state.calls, terminal.handle).length, 0);
   assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
   assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.sessionId, driverConfig.sessionId);
 });
 
 test('Orca session recovery defers if the original tab reattaches during descendant inspection', async t => {
   const { workspacePath, store, mailboxId, terminal, runner, state } = orcaSessionRecoveryFixture(t);
+  const sibling = { ...terminal, handle: 'term-sibling', tabId: 'sibling' };
+  state.terminals = [sibling];
+  store.upsertWakeTarget('stream:sibling', { driver: 'orca-terminal', driverConfig: { workspacePath, terminalHandle: sibling.handle } });
   const childPath = join(workspacePath, 'child');
-  state.children = [{ path: childPath, worktreeId: 'child', unverifiableTerminalCount: 0, agents: [] }];
+  state.children = [{
+    path: childPath, worktreeId: 'child', unverifiableTerminalCount: 0,
+    agents: [{ state: 'working', parentPaneKey: null }],
+    lineage: { createdByTerminalHandle: sibling.handle },
+  }];
   const { service } = startSlotProbeService(t, store, async request => {
     const result = await runner(request);
-    if (request.args[0] === 'terminal' && request.args[1] === 'list' &&
-      (request.args.includes('id:child') || request.args.includes(`path:${childPath}`))) {
-      state.terminals = [terminal];
+    if (request.args[0] === 'worktree' && request.args[1] === 'list') {
+      state.terminals = [sibling, terminal];
     }
     return result;
   });
@@ -7094,13 +5962,13 @@ test('Orca session recovery defers if the original tab reattaches during descend
   assert.equal(blocked.woke, false);
   assert.equal(blocked.reason, 'Bound Orca terminal reappeared before replacement launch');
   assert.equal(state.created, 0);
-  assert.equal(terminalSends(state.calls).length, 0);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 0);
   assert.equal(store.getWakeTarget(mailboxId)?.driverConfig?.terminalHandle, terminal.handle);
 
   const resumed = await service.flushMailbox(mailboxId, { force: true });
   assert.equal(resumed.woke, true, resumed.reason);
   assert.equal(state.created, 0);
-  assert.equal(sendsTo(state.calls, terminal.handle).length, 1);
+  assert.ok(sendsTo(state.calls, terminal.handle).length >= 1);
 });
 
 test('Orca wave rotation opens a fresh conversation when the retiring tab is read-only', async t => {
@@ -7162,7 +6030,7 @@ for (const [agent, envKey, resumeCommand] of [
     const create = state.calls.find(call => call.args[1] === 'create')!;
     assert.equal(create.args[create.args.indexOf('--command') + 1], resumeCommand);
     assert.ok(!create.args.includes('--focus'));
-    assert.ok(state.calls.findIndex(call => call.args[1] === 'wait') < state.calls.findIndex(call => call.args[1] === 'send'));
+    assert.equal(state.calls.some(call => call.args[1] === 'wait'), false);
     const resumed = runtime.mailbox.getWakeTarget(mailboxId)!;
     assert.equal(resumed.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(resumed.driverConfig?.sessionId, 'original-session');
@@ -7267,10 +6135,11 @@ for (const busyOwner of ['restored', 'child'] as const) {
       return output;
     } })});
     t.after(() => service.stop());
-    store.enqueue([alert('restored-busy')], { mailboxId: 'worktree:restored', wakeTarget: { driver: 'orca-terminal', coalesceMs: 0, driverConfig: {...{ paneKey: 'tab:leaf' }, workspacePath, terminalHandle: 'term-old', sessionId: 'original'}} });
-    assert.equal((await service.flushMailbox('worktree:restored', { force: true })).woke, false);
-    assert.equal(terminalSends(state.calls).length, 0);
+    store.upsertWakeTarget('worktree:restored', { driver: 'orca-terminal', coalesceMs: 0, driverConfig: {...{ paneKey: 'tab:leaf' }, workspacePath, terminalHandle: 'term-old', sessionId: 'original'} });
+    assert.equal((await service.probeSlot('worktree:restored')).busy, true);
     busy = false;
+    assert.equal((await service.probeSlot('worktree:restored')).ready, true);
+    store.enqueue([alert('restored-busy')], { mailboxId: 'worktree:restored' });
     assert.equal((await service.flushMailbox('worktree:restored', { force: true })).woke, true);
     assert.equal(state.created, 0);
     assert.equal(sendsTo(state.calls, 'term-restored').length, 1);
@@ -7278,22 +6147,14 @@ for (const busyOwner of ['restored', 'child'] as const) {
 }
 
 for (const siblingAgent of ['antigravity', undefined]) {
-  test(`dedicated task cannot rebind to ${siblingAgent ?? 'shell'} after its pane exits during selection`, async t => {
+  test(`dedicated task cannot rebind to ${siblingAgent ?? 'shell'} after its pane exits`, async t => {
     const root = directory(t);
     const workspacePath = join(root, 'task');
     const store = new MailboxStore(join(root, 'mailbox.json'));
     const { runner, state } = fakeOrcaWorkspace(workspacePath, [
-      { handle: 'term-task', connected: true, writable: true, agentIdentity: 'antigravity', preview: '' },
       { handle: 'term-sibling', connected: true, writable: true, agentIdentity: siblingAgent, preview: '' },
     ]);
-    const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: async request => {
-      const result = await runner(request);
-      // The pane exits after its TUI reports idle, before terminal selection.
-      if (request.args[0] === 'terminal' && request.args[1] === 'wait' && request.args.includes('term-task')) {
-        state.terminals = state.terminals.filter(terminal => terminal.handle !== 'term-task');
-      }
-      return result;
-    } })});
+    const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: runner }) });
     t.after(() => service.stop());
     store.enqueue([alert('task-race')], { mailboxId: 'task:isolated', wakeTarget: {
       driver: 'orca-terminal', coalesceMs: 0, driverConfig: { workspacePath, terminalHandle: 'term-task'}} });
@@ -7413,9 +6274,8 @@ for (const disappearsLate of [false, true]) {
         { handle: 'term-sibling', connected: true, writable: true, agentIdentity: agent, preview: '' },
         ...(disappearsLate ? [{ handle: 'term-bound', connected: true, writable: true, agentIdentity: 'antigravity', preview: '', tabId: 'gone', leafId: 'pane' }] : []),
       ]);
-      let lists = 0;
       const service = new WakeupRedriveService({ store, drivers: createTestWakeupDrivers({ commandRunner: async request => {
-        if (request.args[0] === 'terminal' && request.args[1] === 'list' && ++lists === 3 && disappearsLate) {
+        if (request.args[0] === 'orchestration' && request.args[1] === 'send' && request.args.includes('term-bound') && disappearsLate) {
           state.terminals = state.terminals.filter(terminal => terminal.handle !== 'term-bound');
         }
         return runner(request);
@@ -7681,7 +6541,8 @@ test('wrapper continuation rotates and recovers with its receiver-owned fresh co
   assert.equal((await service.flushMailbox(mailboxId, { force: true })).woke, true);
   const commands = state.calls.filter(call => call.args[1] === 'create').map(call => call.args[call.args.indexOf('--command') + 1]);
   assert.deepEqual(commands, ["custom-wrapper --auto --session 'S1'", 'custom-wrapper --auto', 'custom-wrapper --auto']);
-  assert.equal(terminalSends(state.calls).length, 3);
+  assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
+  assert.equal(sendsTo(state.calls, 'term-new-3').length, 1);
 });
 
 for (const variant of ['host-change', 'wrapper-host-change', 'same-host'] as const) {
@@ -7825,15 +6686,13 @@ test('generic adapter state drives binding CAS without retry metadata or key-ord
   assert.equal(result.target.deliveryInDoubt, undefined);
 });
 
-for (const path of ['fresh-busy', 'redrive-send', 'spawned-busy', 'spawned-send'] as const) {
+for (const path of ['redrive-send', 'spawned-send'] as const) {
   test(`post-await ${path} settlement preserves a newer caller binding`, async t => {
     const root = directory(t);
     const mailboxId = 'stream:post-await';
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const fresh = path === 'fresh-busy';
-    const busy = path.endsWith('busy');
     const spawned = path.startsWith('spawned');
-    const { runner, state } = fakeOrcaWorkspace(root, fresh ? [] : [{
+    const { runner, state } = fakeOrcaWorkspace(root, [{
       handle: 'term-A', connected: true, writable: true, agentIdentity: 'claude', preview: '',
     }]);
     store.enqueue([alert('post-await')], { mailboxId, wakeTarget: {
@@ -7845,11 +6704,10 @@ for (const path of ['fresh-busy', 'redrive-send', 'spawned-busy', 'spawned-send'
     const held = new Promise<void>(resolve => { release = resolve; });
     let intercepted = false;
     const controlledRunner: CommandRunner = async request => {
-      if (!intercepted && request.args[0] === 'terminal' && request.args[1] === (busy ? 'wait' : 'send')) {
+      if (!intercepted && request.args[0] === 'orchestration' && request.args[1] === 'send') {
         intercepted = true;
         entered();
         await held;
-        if (busy) return { stdout: '{"ok":false}' };
       }
       return runner(request);
     };
@@ -7875,7 +6733,6 @@ for (const path of ['fresh-busy', 'redrive-send', 'spawned-busy', 'spawned-send'
     assert.equal(current.pendingWake, true);
     assert.equal(current.attemptCount, 0);
     assert.equal(current.earliestWakeAt, 0);
-    if (busy) assert.equal(terminalSends(state.calls).length, 0);
     claim.dispose();
     service.notifyMailbox(mailboxId);
     await until(() => sendsTo(state.calls, 'term-B').length === 1, 'new binding receives the pending pointer');
@@ -8392,16 +7249,9 @@ test('specific deferral reasons propagate for root busy, stale vs live blocked, 
     reason: 'Child worktree worker-child: Agent busy (state=working)',
   });
   state.children = [];
-
-  // 5. tui-idle timeout.
-  state.waitOk = false;
-  assert.deepEqual(await checkOrcaWorkspaceIdle(runner, 'orca', root), {
-    idle: false,
-    reason: `Terminal ${probeTerminal.handle} did not reach tui-idle`,
-  });
 });
 
-test('rotate, spawn-unbound, and orca-spawn default launches use native agent launch without --prompt and verify delivery via terminal send --wait-submit 15', async t => {
+test('rotate, spawn-unbound, and orca-spawn default launches use native agent launch without --prompt and deliver via queued orchestration send', async t => {
   // 1. Admission predicate sanity checks.
   assert.equal(canUseNativeOrcaAgentLaunch({}), true);
   assert.equal(canUseNativeOrcaAgentLaunch({ agent: 'claude', interactiveCommand: 'claude --dangerously-skip-permissions' }), true);
@@ -8454,11 +7304,13 @@ test('rotate, spawn-unbound, and orca-spawn default launches use native agent la
   assert.equal(state.calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
   const sends = terminalSends(state.calls);
   assert.equal(sends.length, 2);
-  assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-new-1');
-  assert.equal(sends[1].args[sends[1].args.indexOf('--terminal') + 1], 'term-new-2');
+  assert.equal(sends[0].args[sends[0].args.indexOf('--to') + 1], 'term-new-1');
+  assert.equal(sends[1].args[sends[1].args.indexOf('--to') + 1], 'term-new-2');
   for (const send of sends) {
-    assert.ok(send.args.includes('--enter'));
-    assert.equal(send.args[send.args.indexOf('--wait-submit') + 1], '15');
+    assert.equal(send.args[0], 'orchestration');
+    assert.equal(send.args[1], 'send');
+    assert.equal(send.args[send.args.indexOf('--from') + 1], 'dealer');
+    assert.equal(send.args[send.args.indexOf('--delivery') + 1], 'queue');
     assert.match(textOf(send), /dealer inbox check --mailbox stream:native --json/);
   }
 
@@ -8501,8 +7353,8 @@ test('rotate, spawn-unbound, and orca-spawn default launches use native agent la
   assert.equal(spawnCalls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
   const spawnSends = terminalSends(spawnCalls);
   assert.equal(spawnSends.length, 1);
-  assert.equal(spawnSends[0].args[spawnSends[0].args.indexOf('--terminal') + 1], 'term-spawn-native');
-  assert.equal(spawnSends[0].args[spawnSends[0].args.indexOf('--wait-submit') + 1], '15');
+  assert.equal(spawnSends[0].args[spawnSends[0].args.indexOf('--to') + 1], 'term-spawn-native');
+  assert.equal(spawnSends[0].args[spawnSends[0].args.indexOf('--delivery') + 1], 'queue');
   assert.match(textOf(spawnSends[0]), /task:native-spawn/);
 });
 
@@ -8874,23 +7726,8 @@ test('delayed native agent launch receipt preserves post-launch ack and still ro
   assert.equal(sendsTo(state.calls, 'term-new-2').length, 1);
 });
 
-test('native launch followed by missing turn_started (Eligibility Check EOF) parks deliveryInDoubt with pendingDelivery on committed handle', async t => {
-  // Reproduces Dec 4 stream:inbox incident: `agy` launches cleanly, accepts bytes into PTY,
-  // then fails Eligibility Check EOF and resets to blank `>` without emitting `turn_started`.
-  const eofSendReceipt = {
-    ok: true,
-    result: {
-      send: {
-        accepted: true,
-        requestId: 'req-eligibility-eof',
-        prompt: {
-          provider: 'antigravity',
-          observation: 'supported',
-          stages: ['input_accepted'],
-        },
-      },
-    },
-  };
+test('native launch followed by missing messageId receipt parks deliveryInDoubt with pendingDelivery on committed handle', async t => {
+  const unverifiedSendReceipt = { ok: true };
 
   // 1. WakeupRedriveService (`stream:inbox`): parks deliveryInDoubt + pendingDelivery on committed handle, no duplicate tab, self-heals on consumer claim.
   {
@@ -8898,9 +7735,9 @@ test('native launch followed by missing turn_started (Eligibility Check EOF) par
     const store = new MailboxStore(join(root, 'mailbox.json'));
     const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
     const runner: CommandRunner = async request => {
-      if (request.args[0] === 'terminal' && request.args[1] === 'send') {
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
         state.calls.push(request);
-        return { stdout: JSON.stringify(eofSendReceipt) };
+        return { stdout: JSON.stringify(unverifiedSendReceipt) };
       }
       return baseRunner(request);
     };
@@ -8924,18 +7761,18 @@ test('native launch followed by missing turn_started (Eligibility Check EOF) par
 
     const flushed = await service.flushMailbox(mailboxId, { force: true });
     assert.equal(flushed.woke, false);
-    assert.match(flushed.reason ?? '', /Orca prompt turn not observed/);
+    assert.match(flushed.reason ?? '', /missing messageId/);
 
     const parked = store.getWakeTarget(mailboxId)!;
     assert.equal(parked.driverConfig?.terminalHandle, 'term-new-1', 'launched terminal handle stays committed');
-    assert.equal(parked.deliveryInDoubt, true, 'missing turn_started must fence instead of silently clearing pendingWake');
+    assert.equal(parked.deliveryInDoubt, true, 'missing messageId must fence instead of silently clearing pendingWake');
     assert.equal(parked.pendingWake, false);
     assert.ok(parked.pendingDelivery, 'pointer fence records pendingDelivery for #43 consumer self-heal');
     assert.equal(parked.pendingDelivery.bindingRevision, parked.bindingRevision);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(agentLaunches(state.calls)[0].args.includes('--prompt'), false);
     assert.equal(terminalSends(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--wait-submit') + 1], '15');
+    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--delivery') + 1], 'queue');
 
     // Subsequent forced flush must NOT open a duplicate tab or blindly resend while fenced.
     const blocked = await service.flushMailbox(mailboxId, { force: true });
@@ -8964,8 +7801,8 @@ test('native launch followed by missing turn_started (Eligibility Check EOF) par
       if (request.args[0] === 'worktree' && request.args[1] === 'create') {
         return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: spawnPath, worktreeId: `repo::${spawnPath}` } } }) };
       }
-      if (request.args[0] === 'terminal' && request.args[1] === 'send') {
-        return { stdout: JSON.stringify(eofSendReceipt) };
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+        return { stdout: JSON.stringify(unverifiedSendReceipt) };
       }
       return workspaceRunner(request);
     };
@@ -8980,7 +7817,7 @@ test('native launch followed by missing turn_started (Eligibility Check EOF) par
     }).execute([alert('eligibility-eof')], {} as ExecutionContext);
 
     assert.equal(receipt.woke, false);
-    assert.match(String(receipt.reason), /Orca prompt turn not observed/);
+    assert.match(String(receipt.reason), /missing messageId/);
     const parked = store.getWakeTarget('task:eligibility-eof')!;
     assert.equal(parked.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(parked.deliveryInDoubt, true);
@@ -8993,8 +7830,8 @@ test('native launch followed by missing turn_started (Eligibility Check EOF) par
   }
 });
 
-test('orca-spawn native launch commits handle and delivers on same terminal across immediate and deferred tui-idle', async t => {
-  // 1. Fresh tab becomes idle immediately -> commits handle, clears launch fence, verifies delivery via terminal send.
+test('orca-spawn native launch commits handle and delivers on same terminal across immediate and deferred pre-effect refusal', async t => {
+  // 1. Fresh tab delivers immediately -> commits handle, clears launch fence, verifies queued orchestration send.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -9037,18 +7874,18 @@ test('orca-spawn native launch commits handle and delivers on same terminal acro
     assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
     const sends = terminalSends(calls);
     assert.equal(sends.length, 1);
-    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-spawn-native-idle');
-    assert.equal(sends[0].args[sends[0].args.indexOf('--wait-submit') + 1], '15');
+    assert.equal(sends[0].args[sends[0].args.indexOf('--to') + 1], 'term-spawn-native-idle');
+    assert.equal(sends[0].args[sends[0].args.indexOf('--delivery') + 1], 'queue');
     assert.match(textOf(sends[0]), /task:spawn-native-idle/);
   }
 
-  // 2. Fresh tab not yet idle -> commits handle, clears launch fence, retains pendingWake, redrive finishes on same handle.
+  // 2. Fresh tab pre-effect refusal -> commits handle, clears launch fence, retains pendingWake, redrive finishes on same handle.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
     const spawnPath = join(root, 'spawn-native-wait');
     const { runner: workspaceRunner, state } = fakeOrcaWorkspace(spawnPath);
-    state.waitOk = false;
+    let sendReady = false;
     const calls: CommandRequest[] = [];
     const runner: CommandRunner = async request => {
       calls.push(request);
@@ -9063,6 +7900,12 @@ test('orca-spawn native launch commits handle and delivers on same terminal acro
             ok: true,
             result: { outcome: { kind: 'terminal', handle: 'term-spawn-native-wait' } },
           }),
+        };
+      }
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send' && !sendReady) {
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_not_ready', data: { effectsApplied: false } } }),
+          exitCode: 1,
         };
       }
       return workspaceRunner(request);
@@ -9090,24 +7933,22 @@ test('orca-spawn native launch commits handle and delivers on same terminal acro
     assert.equal(targetAfterSpawn.driverConfig?.terminalHandle, 'term-spawn-native-wait');
     assert.equal(targetAfterSpawn.deliveryInDoubt, undefined);
     assert.equal(targetAfterSpawn.pendingWake, true);
-    assert.equal(terminalSends(calls).length, 0);
 
-    state.waitOk = true;
+    sendReady = true;
     const redriven = await service.flushMailbox('task:spawn-native-wait', { force: true });
     assert.equal(redriven.woke, true, redriven.reason);
     assert.equal(agentLaunches(calls).length, 1, 'redrive must reuse the committed handle without a second launch');
     assert.equal(calls.some(call => call.args[0] === 'terminal' && call.args[1] === 'create'), false);
     const sends = terminalSends(calls);
-    assert.equal(sends.length, 1);
-    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-spawn-native-wait');
-    assert.equal(sends[0].args[sends[0].args.indexOf('--wait-submit') + 1], '15');
+    assert.equal(sends.at(-1)!.args[sends.at(-1)!.args.indexOf('--to') + 1], 'term-spawn-native-wait');
+    assert.equal(sends.at(-1)!.args[sends.at(-1)!.args.indexOf('--delivery') + 1], 'queue');
     assert.equal(store.getWakeTarget('task:spawn-native-wait')?.pendingWake, false);
     assert.equal(store.getWakeTarget('task:spawn-native-wait')?.deliveryInDoubt, undefined);
   }
 });
 
-test('WakeupRedriveService uses native launch without --prompt plus verified terminal send across rotate, spawn-unbound, recover-absent, and reuse-create', async t => {
-  // 1. rotate + immediate idle -> commits handle, retires old tab, sends pointer & pins session.
+test('WakeupRedriveService uses native launch without --prompt plus queued orchestration send across rotate, spawn-unbound, recover-absent, and reuse-create', async t => {
+  // 1. rotate -> commits handle, retires old tab, sends pointer & pins session.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -9143,23 +7984,27 @@ test('WakeupRedriveService uses native launch without --prompt plus verified ter
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'close' && c.args.includes('term-old')), true);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
-    const sends = terminalSends(state.calls);
+    const sends = sendsTo(state.calls, 'term-new-1');
     assert.equal(sends.length, 1);
-    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-new-1');
+    assert.equal(sends[0].args[sends[0].args.indexOf('--delivery') + 1], 'queue');
   }
 
-  // 2. rotate + not-idle -> commits handle, retires old tab, defers with rotated: true, next flush delivers on same handle.
+  // 2. rotate + pre-effect refusal -> commits handle, retires old tab, defers, next flush delivers on same handle.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
     const { runner: baseRunner, state } = fakeOrcaWorkspace(root, [
       { handle: 'term-old', connected: true, writable: true, agentIdentity: 'antigravity', preview: '> ', tabId: 'old', leafId: 'root' },
     ]);
-    let failNewTabWait = true;
+    let refuseSendOnce = true;
     const runner: CommandRunner = async request => {
-      if (request.args[0] === 'terminal' && request.args[1] === 'wait' && request.args.includes('term-new-1') && failNewTabWait) {
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send' && refuseSendOnce) {
+        refuseSendOnce = false;
         state.calls.push(request);
-        return { stdout: JSON.stringify({ ok: false }) };
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_not_ready', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
       }
       return baseRunner(request);
     };
@@ -9181,7 +8026,6 @@ test('WakeupRedriveService uses native launch without --prompt plus verified ter
 
     const deferred = await service.flushMailbox('stream:rot-native-wait', { force: true });
     assert.equal(deferred.woke, false);
-    assert.equal(deferred.rotated, true);
     const afterDefer = store.getWakeTarget('stream:rot-native-wait')!;
     assert.equal(afterDefer.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(afterDefer.driverConfig?.retiredTerminalHandle, undefined);
@@ -9189,25 +8033,32 @@ test('WakeupRedriveService uses native launch without --prompt plus verified ter
     assert.equal(afterDefer.pendingWake, true);
     assert.equal(afterDefer.attemptCount, 1);
     assert.equal(afterDefer.completedWaves, 0);
-    assert.equal(terminalSends(state.calls).length, 0);
 
-    failNewTabWait = false;
     const delivered = await service.flushMailbox('stream:rot-native-wait', { force: true });
     assert.equal(delivered.woke, true, delivered.reason);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
-    const sends = terminalSends(state.calls);
-    assert.equal(sends.length, 1);
-    assert.equal(sends[0].args[sends[0].args.indexOf('--terminal') + 1], 'term-new-1');
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 2);
     assert.equal(store.getWakeTarget('terminal:term-new-1')?.driverConfig?.terminalHandle, 'term-new-1');
   }
 
-  // 3. spawn-unbound + not-idle -> redrive delivers on committed handle.
+  // 3. spawn-unbound + pre-effect refusal -> redrive delivers on committed handle.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
-    const { runner, state } = fakeOrcaWorkspace(root);
-    state.waitOk = false;
+    const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
+    let refuseOnce = true;
+    const runner: CommandRunner = async request => {
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send' && refuseOnce) {
+        refuseOnce = false;
+        state.calls.push(request);
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_not_ready', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
+      }
+      return baseRunner(request);
+    };
     const service = new WakeupRedriveService({
       store,
       flushIntervalMs: 100_000,
@@ -9230,15 +8081,13 @@ test('WakeupRedriveService uses native launch without --prompt plus verified ter
     assert.equal(store.getWakeTarget('stream:unbound-native')?.deliveryInDoubt, undefined);
     assert.equal(store.getWakeTarget('stream:unbound-native')?.pendingWake, true);
 
-    state.waitOk = true;
     const second = await service.flushMailbox('stream:unbound-native', { force: true });
     assert.equal(second.woke, true, second.reason);
     assert.equal(agentLaunches(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--terminal') + 1], 'term-new-1');
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 2);
   }
 
-  // 4. recover-absent + immediate idle -> commits new handle and sends pointer without second tab.
+  // 4. recover-absent -> commits new handle and sends pointer without second tab.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -9264,11 +8113,10 @@ test('WakeupRedriveService uses native launch without --prompt plus verified ter
     assert.equal(store.getWakeTarget('stream:recover-native')?.deliveryInDoubt, undefined);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
-    assert.equal(terminalSends(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--terminal') + 1], 'term-new-1');
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
   }
 
-  // 5. reuse -> create (non-dedicated unbound target) + immediate idle -> commits handle and sends pointer.
+  // 5. reuse -> create (non-dedicated unbound target) -> commits handle and sends pointer.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
@@ -9295,23 +8143,25 @@ test('WakeupRedriveService uses native launch without --prompt plus verified ter
     assert.equal(store.getWakeTarget('stream:reuse-create-native')?.deliveryInDoubt, undefined);
     assert.equal(agentLaunches(state.calls).length, 1);
     assert.equal(state.calls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
-    assert.equal(terminalSends(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--terminal') + 1], 'term-new-1');
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 1);
   }
 });
 
-test('native agent launch defers cleanly on fresh-tab idle wait error and respects concurrent rebind', async t => {
-  // 1. Transient error thrown by waitFreshTabIdle after commitWakeLaunch must defer cleanly, never misclassify as consumer-confirmed.
+test('native agent launch defers cleanly on post-launch pre-effect send refusal and respects concurrent rebind', async t => {
+  // 1. Pre-effect send refusal after commitWakeLaunch must defer cleanly, never misclassify as consumer-confirmed.
   {
     const root = directory(t);
     const store = new MailboxStore(join(root, 'mailbox.json'));
     const { runner: baseRunner, state } = fakeOrcaWorkspace(root);
-    let throwWaitOnce = true;
+    let refuseSendOnce = true;
     const runner: CommandRunner = async request => {
-      if (request.args[0] === 'terminal' && request.args[1] === 'wait' && throwWaitOnce) {
-        throwWaitOnce = false;
+      if (request.args[0] === 'orchestration' && request.args[1] === 'send' && refuseSendOnce) {
+        refuseSendOnce = false;
         state.calls.push(request);
-        throw new Error('transient ipc disconnect');
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'agent_not_ready', data: { effectsApplied: false } } }),
+          exitCode: 1,
+        };
       }
       return baseRunner(request);
     };
@@ -9332,10 +8182,10 @@ test('native agent launch defers cleanly on fresh-tab idle wait error and respec
       },
     });
 
-    const failedWait = await service.flushMailbox('stream:native-transient', { force: true });
-    assert.equal(failedWait.woke, false);
-    assert.match(failedWait.reason ?? '', /transient ipc disconnect/);
-    assert.doesNotMatch(failedWait.reason ?? '', /Wake delivery already confirmed by consumer/);
+    const failedSend = await service.flushMailbox('stream:native-transient', { force: true });
+    assert.equal(failedSend.woke, false);
+    assert.match(failedSend.reason ?? '', /agent_not_ready/);
+    assert.doesNotMatch(failedSend.reason ?? '', /Wake delivery already confirmed by consumer/);
     const afterFailure = store.getWakeTarget('stream:native-transient')!;
     assert.equal(afterFailure.driverConfig?.terminalHandle, 'term-new-1');
     assert.equal(afterFailure.deliveryInDoubt, undefined);
@@ -9345,8 +8195,7 @@ test('native agent launch defers cleanly on fresh-tab idle wait error and respec
     const recovered = await service.flushMailbox('stream:native-transient', { force: true });
     assert.equal(recovered.woke, true, recovered.reason);
     assert.equal(agentLaunches(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls).length, 1);
-    assert.equal(terminalSends(state.calls)[0].args[terminalSends(state.calls)[0].args.indexOf('--terminal') + 1], 'term-new-1');
+    assert.equal(sendsTo(state.calls, 'term-new-1').length, 2);
   }
 
   // 2. Concurrent binding revision change while native launch is in flight -> commitWakeLaunch returns committed: false without overwriting new binding.

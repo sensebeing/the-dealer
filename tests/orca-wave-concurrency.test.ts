@@ -195,25 +195,14 @@ function createFakeOrcaRunner(state: FakeOrcaState): CommandRunner {
       return ok({ outcome: { kind: 'terminal', handle } });
     }
 
-    if (args[0] === 'terminal' && args[1] === 'send') {
-      const handle = args[args.indexOf('--terminal') + 1];
-      const text = args[args.indexOf('--text') + 1] ?? '';
-      const term = state.terminals.get(handle);
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      const handle = args[args.indexOf('--to') + 1];
+      const text = args[args.indexOf('--body') + 1] ?? '';
       state.sentPointers.push({ handle, text });
-      return ok({
-        send: {
-          accepted: true,
-          prompt: {
-            provider: term?.agent ?? 'codex',
-            observation: 'supported',
-            stages: ['input_accepted', 'turn_started'],
-            requestId: `req-${state.sentPointers.length}`,
-          },
-        },
-      });
+      return ok({ messageId: `msg-${state.sentPointers.length}` });
     }
 
-    if (args[0] === 'worktree' && args[1] === 'comment') {
+    if (args[0] === 'worktree' && (args[1] === 'comment' || args[1] === 'set')) {
       return ok({ updated: true });
     }
 
@@ -398,7 +387,7 @@ test('2. busy-slot spillover routes new threads to stream:inbox:2 (active lease 
   const runner = createFakeOrcaRunner(orcaState);
   const wakeup = new WakeupRedriveService({
     store,
-    drivers: createOrcaWakeupDrivers({ commandRunner: runner, freshTabIdleTimeoutMs: 500, readScreen: false }),
+    drivers: createOrcaWakeupDrivers({ commandRunner: runner }),
     flushIntervalMs: 60_000,
     canInheritSlotTarget: (mailboxId, baseMailboxId) =>
       baseMailboxId === 'stream:inbox' && (mailboxId === 'stream:inbox:2' || mailboxId === 'stream:inbox:3'),
