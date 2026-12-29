@@ -72,11 +72,11 @@ function envelope(id: string, patch: Partial<MessageEnvelope> = {}): MessageEnve
 }
 
 function terminalSends(calls: readonly CommandRequest[]): CommandRequest[] {
-  return calls.filter(call => call.args[0] === 'terminal' && call.args[1] === 'send');
+  return calls.filter(call => call.args[0] === 'orchestration' && call.args[1] === 'send');
 }
 
 function terminalOf(call: CommandRequest): string {
-  return String(call.args[call.args.indexOf('--terminal') + 1]);
+  return String(call.args[call.args.indexOf('--to') + 1]);
 }
 
 async function spawnPeers(t: TestContext) {
@@ -109,6 +109,7 @@ async function spawnPeers(t: TestContext) {
           connected: true, writable: true, preview: '>',
         }],
       });
+      case 'orchestration send': return reply({ messageId: `msg-${calls.length}` });
       default: return { stdout: '{"ok":true}' };
     }
   };
@@ -355,6 +356,9 @@ test('thread replies wake the originating worktree session instead of the topic 
   const calls: CommandRequest[] = [];
   const runner: CommandRunner = async request => {
     calls.push(request);
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const wakeup = new WakeupRedriveService({

@@ -3,6 +3,7 @@ import type { CommandRunner } from '../subprocess/index.ts';
 import type { MailboxCheckResult } from '../mailbox/store.ts';
 import { normalizeOrcaSessionId } from './chat.ts';
 import { normalizeOrcaWorktreeId, orcaMutationRunner, readOrcaBotChats, readOrcaBotList, readOrcaWorktreePs } from './inventories.ts';
+import { isRecord } from './workspace.ts';
 import type { SupportedOrcaAgent } from './workspace.ts';
 
 const MAX_BOT_CHAT_TITLE_LENGTH = 64;
@@ -23,10 +24,6 @@ export interface OrcaBotChatRecord { id: string; title?: string; lastActivityAt?
 export interface ResolvedOrcaBot extends OrcaBotRecord { worktreeId: string; workspacePath: string; openChats: OrcaBotChatRecord[]; homeChatId?: string }
 export interface OrcaBotChatCloseResult { chatId: string; title?: string; status: 'closed' | 'already-closed' | 'refused'; reason?: string }
 export interface OrcaBotChatOpenResult { bot: string; chatId: string; sessionId: string; title?: string; focused?: boolean }
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function parseOrcaJsonOk(stdout: string, label: string): Record<string, unknown> {
   let parsed: unknown;

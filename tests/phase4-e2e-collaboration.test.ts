@@ -195,6 +195,9 @@ test('Phase 4: polling, CAS dedup, durable busy waves and run-managed delivery a
   let idle = false;
   const runner = async (request: CommandRequest) => {
     calls.push(request);
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const alice = await node(t, root, 'alice');
@@ -401,6 +404,9 @@ test('Phase 4: wave streams resolve distinct workspace terminals with single-lin
       createdByWorkspace.get(workspaceOf(request))!.push(handle);
       return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle } } }) };
     }
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const worker = await node(t, root, 'worker', {
@@ -438,41 +444,26 @@ test('Phase 4: wave streams resolve distinct workspace terminals with single-lin
   await worker.emitter.emit(streamInput(workspaceB, 'B first', 1, 'Wave B in progress'));
 
   const launches = calls.filter(c => c.args[0] === 'agent' && c.args[1] === 'launch');
-  const sends = calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'send');
-  const textOf = (call: CommandRequest) => call.args[call.args.indexOf('--text') + 1];
-  const handleOf = (call: CommandRequest) => call.args[call.args.indexOf('--terminal') + 1];
+  const sends = calls.filter(c => c.args[0] === 'orchestration' && c.args[1] === 'send');
+  const textOf = (call: CommandRequest) => call.args[call.args.indexOf('--body') + 1];
+  const handleOf = (call: CommandRequest) => call.args[call.args.indexOf('--to') + 1];
   // `rotateAfterWaves: 1` launches each workspace's first wave natively (without --prompt) and
-  // verifies every prompt delivery through `terminal send --enter --wait-submit 15`.
+  // delivers wakeups via Orca native queued `orchestration send --from dealer --delivery queue`.
   assert.equal(launches.length, 2, 'one independent native launch per workspace wave');
   assert.ok(launches.every(c => !c.args.includes('--prompt')));
   const aSends = sends.filter(c => handleOf(c) === 'term-created-1');
   const bSends = sends.filter(c => handleOf(c) === 'term-created-2');
   assert.equal(aSends.length, 2);
-  assert.ok(aSends.every(c => !/[\r\n]/.test(textOf(c)) && c.args.includes('--enter') && c.args.includes('--wait-submit')));
+  assert.ok(aSends.every(c => !/[\r\n]/.test(textOf(c)) && c.args.includes('--delivery') && c.args.includes('queue')));
   assert.ok(aSends.some(c => /^You have 1 Dealer message\(s\) in stream:/.test(textOf(c))));
   assert.ok(aSends.some(c => /^You have 2 Dealer message\(s\) in stream:/.test(textOf(c))));
   assert.equal(bSends.length, 1);
   assert.match(textOf(bSends[0]), /^You have 1 Dealer message\(s\) in stream:/);
   assert.equal(calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'create').length, 0);
+  assert.equal(calls.filter(c => c.args[0] === 'terminal' && c.args[1] === 'send').length, 0);
   assert.equal(sends.some(c => handleOf(c) === 'term-a' || handleOf(c) === 'term-b'), false);
   assert.equal(sends.some(c => textOf(c) === '/new'), false);
   assert.equal(sends.some(c => textOf(c) === '\x15'), false);
-  assert.ok(
-    calls.some(
-      c =>
-        c.args[0] === 'terminal' &&
-        c.args[1] === 'list' &&
-        (c.args.includes(`id:worktree-${workspaceA}`) || c.args.includes(`path:${workspaceA}`)),
-    ),
-  );
-  assert.ok(
-    calls.some(
-      c =>
-        c.args[0] === 'terminal' &&
-        c.args[1] === 'list' &&
-        (c.args.includes(`id:worktree-${workspaceB}`) || c.args.includes(`path:${workspaceB}`)),
-    ),
-  );
   assert.ok(calls.some(c => c.args[0] === 'worktree' && c.args[1] === 'ps' && c.cwd === workspaceA));
   assert.ok(calls.some(c => c.args[0] === 'worktree' && c.args[1] === 'ps' && c.cwd === workspaceB));
   assert.ok(

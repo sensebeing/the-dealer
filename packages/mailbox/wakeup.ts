@@ -208,8 +208,9 @@ export function recordWakeFailure(
   error: unknown,
   now = Date.now(),
   patch: Partial<WakeTargetState> = {},
+  deliveryToken?: string,
 ): void {
-  store.deferWakeAttempt(mailboxId, undefined, error, now, patch);
+  store.deferWakeAttempt(mailboxId, undefined, error, now, patch, undefined, deliveryToken);
 }
 
 /** This attempt already settled its launch fence; the redrive loop must not settle it twice. */
@@ -222,13 +223,16 @@ export function settleWakeDeliveryFailure(
   error: unknown,
   now = Date.now(),
   expectedRevision?: number,
+  deliveryToken?: string,
 ): boolean {
   if (error instanceof CommandNotStartedError) {
-    if (expectedRevision !== undefined) return store.deferWakeAttempt(mailboxId, expectedRevision, error, now).superseded;
-    else recordWakeFailure(store, mailboxId, error, now);
+    if (expectedRevision !== undefined) {
+      return store.deferWakeAttempt(mailboxId, expectedRevision, error, now, {}, undefined, deliveryToken).superseded;
+    }
+    recordWakeFailure(store, mailboxId, error, now, {}, deliveryToken);
     return false;
   }
-  store.parkWakeDelivery(mailboxId, error);
+  store.parkWakeDelivery(mailboxId, error, deliveryToken);
   return false;
 }
 
@@ -595,6 +599,8 @@ export class WakeupRedriveService {
   private async flushInternal(mailboxId: string, force: boolean): Promise<WakeupFlushResult> {
     let target: WakeTargetState | undefined;
     let initialRevision = 0;
+    let attemptDeliveryToken: string | undefined;
+    let attemptFenceRevision: number | undefined;
     try {
       if (this.stopped) return noWake(mailboxId, 'passive', 'Wakeup service stopped');
       target = this.store.getWakeTarget(mailboxId);
@@ -645,8 +651,29 @@ export class WakeupRedriveService {
       }
       const driver = this.drivers.get(target.driver);
       if (!driver) return this.defer(mailboxId, initialRevision, `Unsupported wakeup driver: ${target.driver}`);
+      const attemptStore: MailboxStore = Object.assign(Object.create(this.store), {
+        tryBeginWakeDelivery: (id: string, expectedRevision?: number, options?: Parameters<MailboxStore['tryBeginWakeDelivery']>[2]) => {
+          const res = this.store.tryBeginWakeDelivery(id, expectedRevision, options);
+          if (res.kind === 'fenced' && normalizeMailboxId(id) === mailboxId) {
+            attemptDeliveryToken = res.deliveryToken;
+            attemptFenceRevision = res.target.bindingRevision ?? initialRevision;
+          }
+          return res;
+        },
+        beginWakeDelivery: (id: string, expectedRevision?: number, pointer?: Parameters<MailboxStore['beginWakeDelivery']>[2]) => {
+          const res = this.store.tryBeginWakeDelivery(id, expectedRevision, pointer);
+          if (res.kind === 'fenced') {
+            if (normalizeMailboxId(id) === mailboxId) {
+              attemptDeliveryToken = res.deliveryToken;
+              attemptFenceRevision = res.target.bindingRevision ?? initialRevision;
+            }
+            return res.target;
+          }
+          return undefined;
+        },
+      });
       const outcome = await driver.deliver({
-        store: this.store,
+        store: attemptStore,
         mailboxId,
         target,
         preview,
@@ -690,7 +717,10 @@ export class WakeupRedriveService {
         // settle against the authoritative store state.
         const current = this.store.getWakeTarget(mailboxId);
         if (current?.deliveryInDoubt) {
-          const superseded = settleWakeDeliveryFailure(this.store, mailboxId, error, this.now(), initialRevision);
+          if (!attemptDeliveryToken) return noWake(mailboxId, target.driver, 'Wake launch superseded by a newer binding');
+          const superseded = settleWakeDeliveryFailure(
+            this.store, mailboxId, error, this.now(), attemptFenceRevision ?? initialRevision, attemptDeliveryToken,
+          );
           if (superseded) return noWake(mailboxId, target.driver, 'Wake launch superseded by a newer binding');
           return noWake(mailboxId, target.driver, String(error));
         }

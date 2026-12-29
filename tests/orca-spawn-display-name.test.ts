@@ -146,6 +146,9 @@ test('interactive orca-spawn locks --display-name once before first wakeup, clea
         }),
       };
     }
+    if (op === 'orchestration send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: JSON.stringify({ ok: true }) };
   };
 
@@ -164,9 +167,9 @@ test('interactive orca-spawn locks --display-name once before first wakeup, clea
   assert.equal(receipt.woke, true);
 
   const setIndex = calls.findIndex(c => c.args[0] === 'worktree' && c.args[1] === 'set');
-  const sendIndex = calls.findIndex(c => c.args[0] === 'terminal' && c.args[1] === 'send');
+  const sendIndex = calls.findIndex(c => c.args[0] === 'orchestration' && c.args[1] === 'send');
   assert.ok(setIndex >= 0, 'worktree set must be called');
-  assert.ok(sendIndex > setIndex, 'worktree set must run before first terminal send wakeup pointer');
+  assert.ok(sendIndex > setIndex, 'worktree set must run before first orchestration send wakeup pointer');
 
   const initialSets = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
   assert.equal(initialSets.length, 1);
@@ -250,6 +253,9 @@ test('transient initial worktree set failure retains workspaceDisplayName and re
         }),
       };
     }
+    if (op === 'orchestration send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+    }
     return { stdout: JSON.stringify({ ok: true }) };
   };
 
@@ -287,9 +293,9 @@ test('transient initial worktree set failure retains workspaceDisplayName and re
   assert.equal(firstRedrive.woke, true);
 
   const retrySetIndex = calls.findIndex(c => c.args[0] === 'worktree' && c.args[1] === 'set');
-  const retrySendIndex = calls.findIndex(c => c.args[0] === 'terminal' && c.args[1] === 'send');
+  const retrySendIndex = calls.findIndex(c => c.args[0] === 'orchestration' && c.args[1] === 'send');
   assert.ok(retrySetIndex >= 0, 'recovery redrive must call worktree set');
-  assert.ok(retrySendIndex > retrySetIndex, 'recovery redrive must apply --display-name before terminal send');
+  assert.ok(retrySendIndex > retrySetIndex, 'recovery redrive must apply --display-name before orchestration send');
   const retrySets = calls.filter(c => c.args[0] === 'worktree' && c.args[1] === 'set');
   assert.equal(retrySets.length, 1);
   assert.equal(flagValue(retrySets[0].args, '--display-name'), '[dev] 排查下这个回复中提到的错误');
@@ -636,6 +642,9 @@ test('initial metadata failure followed by successful launch and delivery retire
           }),
         };
       }
+      if (op === 'orchestration send') {
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
+      }
       return { stdout: JSON.stringify({ ok: true }) };
     };
 
@@ -731,13 +740,16 @@ test('consumer-confirmed delivery followed by send error retires pending workspa
           }),
         };
       }
-      if (op === 'terminal send' && simulateConsumerConfirmOnSend) {
+      if (op === 'orchestration send' && simulateConsumerConfirmOnSend) {
         simulateConsumerConfirmOnSend = false;
         // Agent receives the pointer and checks/acks the mailbox before the send CLI command errors.
         const leased = store.check({ mailboxId });
         assert.ok(leased.deliveryId);
         store.ack(leased.deliveryId, mailboxId);
-        throw new Error('terminal send dropped after agent received pointer');
+        throw new Error('orchestration send dropped after agent received pointer');
+      }
+      if (op === 'orchestration send') {
+        return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${calls.length}` } }) };
       }
       return { stdout: JSON.stringify({ ok: true }) };
     };

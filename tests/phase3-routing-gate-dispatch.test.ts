@@ -290,7 +290,16 @@ test('admission and policy rejections sign the evidence available before executi
 
 test('all official executors deliver via Emitter using injected commands and notify inbox', async t => {
   const { emitter, dispatcher, input } = await connected(t); const requests: CommandRequest[] = [];
-  const commandRunner: CommandRunner = async request => { requests.push(request); return { stdout: request.args[0] === 'worktree' && request.args[1] === 'create' ? JSON.stringify({ ok: true, result: { worktree: { path: '/tmp/isolated' } } }) : '{"ok":true}' }; };
+  const commandRunner: CommandRunner = async request => {
+    requests.push(request);
+    if (request.args[0] === 'worktree' && request.args[1] === 'create') {
+      return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: '/tmp/isolated' } } }) };
+    }
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${requests.length}` } }) };
+    }
+    return { stdout: '{"ok":true}' };
+  };
   const dir = await mkdtemp(join(tmpdir(), 'dealer-inbox-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new MailboxStore(join(dir, 'mailbox.json'));
   const wakeup = new WakeupRedriveService({
@@ -556,7 +565,7 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
   t.after(() => rm(dir, { recursive: true, force: true }));
   const settingsPath = join(dir, 'settings.json');
   const requests: CommandRequest[] = [];
-  let waitFails = false;
+  let sendRefused = false;
   const commandRunner: CommandRunner = async request => {
     requests.push(request);
     if (request.args[0] === 'worktree' && request.args[1] === 'create') {
@@ -575,11 +584,15 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     if (request.args[0] === 'terminal' && request.args[1] === 'create') {
       return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-agy' } } }) };
     }
-    if (request.args[0] === 'terminal' && request.args[1] === 'wait' && waitFails) {
-      throw new Error('wait timed out');
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      if (sendRefused) {
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', data: { effectsApplied: false } } }),
+        };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${requests.length}` } }) };
     }
-    if (request.args[1] === 'ps') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [{ path: dir, worktreeId: 'root', unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }] } }) };
-    if (request.args[1] === 'list') return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-agy', connected: true, writable: true, agentIdentity: 'antigravity', preview: '>' }] } }) };
     return { stdout: '{"ok":true}' };
   };
   const store = new MailboxStore(join(dir, 'mailbox.json'));
@@ -603,36 +616,31 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     'worktree create',
     'agent launch',
     'worktree set',
-    'terminal wait',
-    'worktree ps',
-    'terminal list',
-    'terminal wait',
-    'terminal send',
+    'orchestration send',
   ]);
   assert.equal(flagValue(requests[1].args, '--agent'), 'antigravity');
   assert.equal(flagValue(requests[1].args, '--surface'), 'terminal');
   assert.equal(requests[1].args.includes('--prompt'), false);
   assert.equal(flagValue(requests[2].args, '--comment'), 'dealer: antigravity');
-  assert.equal(flagValue(requests[3].args, '--timeout-ms'), '25000');
-  assert.equal(flagValue(requests[7].args, '--terminal'), 'term-agy');
+  assert.equal(flagValue(requests[3].args, '--from'), 'dealer');
+  assert.equal(flagValue(requests[3].args, '--to'), 'term-agy');
+  assert.equal(flagValue(requests[3].args, '--delivery'), 'queue');
   assert.equal(
-    flagValue(requests[7].args, '--text'),
+    flagValue(requests[3].args, '--body'),
     buildTaskPreamble(`task:${first.id}`, first.id, undefined, first.body || first.subject),
   );
-  assert.ok(flagValue(requests[7].args, '--text').startsWith('Details — Dealer Task dispatched to mailbox '));
-  assert.ok(requests[7].args.includes('--enter'));
-  assert.equal(flagValue(requests[7].args, '--wait-submit'), '15');
+  assert.ok(flagValue(requests[3].args, '--body').startsWith('Details — Dealer Task dispatched to mailbox '));
   const trusted = JSON.parse(await readFile(settingsPath, 'utf8')).trustedWorkspaces;
   assert.ok(trusted.includes(dir));
 
   requests.length = 0;
-  waitFails = true;
+  sendRefused = true;
   await executor.execute(
     [envelope({ payload: { interactive: true } })],
     context,
     { interactiveCommand: 'agy', agySettingsPath: settingsPath },
   );
-  assert.deepEqual(commandNames(), ['worktree create', 'terminal create', 'terminal wait']);
+  assert.deepEqual(commandNames(), ['worktree create', 'terminal create', 'orchestration send']);
 
   requests.length = 0;
   const untrustedSettings = join(dir, 'untrusted.json');
@@ -642,7 +650,7 @@ test('orca-spawn launches an interactive antigravity terminal and injects the ta
     { agySettingsPath: untrustedSettings },
   );
   assert.equal(existsSync(untrustedSettings), false);
-  assert.deepEqual(commandNames(), ['worktree create', 'agent launch', 'terminal wait']);
+  assert.deepEqual(commandNames(), ['worktree create', 'agent launch', 'orchestration send']);
 
   requests.length = 0;
   await executor.execute([envelope({ payload: {} })], context, {});
@@ -666,8 +674,9 @@ test('orca-spawn payload.interactive selects the mailbox TUI path', async t => {
         stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-interactive' } } }),
       };
     }
-    if (request.args[1] === 'ps') return { stdout: JSON.stringify({ ok: true, result: { worktrees: [{ path: dir, worktreeId: 'root', unverifiableTerminalCount: 0, agents: [{ state: 'done' }] }] } }) };
-    if (request.args[1] === 'list') return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-interactive', connected: true, writable: true, agentIdentity: 'antigravity', preview: '>' }] } }) };
+    if (request.args[0] === 'orchestration' && request.args[1] === 'send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-interactive' } }) };
+    }
     return { stdout: '{"ok":true}' };
   };
   const store = new MailboxStore(join(dir, 'mailbox.json'));
@@ -693,9 +702,9 @@ test('orca-spawn payload.interactive selects the mailbox TUI path', async t => {
   const queued = store.list({ mailboxId }).items;
   assert.equal(queued.length, 1);
   assert.deepEqual(queued[0].envelope, message);
-  const sent = requests.find(r => r.args[0] === 'terminal' && r.args[1] === 'send')!;
+  const sent = requests.find(r => r.args[0] === 'orchestration' && r.args[1] === 'send')!;
   const preamble = buildTaskPreamble(mailboxId, message.id, undefined, message.body || message.subject);
-  assert.equal(flagValue(sent.args, '--text'), preamble);
+  assert.equal(flagValue(sent.args, '--body'), preamble);
   assert.ok(preamble.startsWith('Details — Dealer Task dispatched to mailbox '));
   assert.equal(/[\r\n]/.test(preamble), false);
   assert.equal(store.getWakeTarget(mailboxId)!.pendingWake, false);
@@ -1051,10 +1060,9 @@ test('Orca idle inspection includes child workspaces and rejects truncated inven
   assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', '/workspace')).idle, false);
 });
 
-test('Orca idle inspection requires empty composers and authoritative agent readiness', async () => {
-  let lastLine = '>\n────────\n  ⏵⏵ bypass permissions on';
-  let waitOk = false;
+test('Orca lifecycle quiescence ignores TUI screen previews and never polls terminal wait', async () => {
   let waits = 0;
+  let agentState = 'working';
   const runner: CommandRunner = async request => {
     if (request.args[0] === 'worktree') {
       return {
@@ -1068,7 +1076,7 @@ test('Orca idle inspection requires empty composers and authoritative agent read
                 worktreeId: 'parent',
                 childWorktreeIds: [],
                 unverifiableTerminalCount: 0,
-                agents: [{ state: 'done' }],
+                agents: [{ state: agentState }],
               },
             ],
           },
@@ -1086,7 +1094,7 @@ test('Orca idle inspection requires empty composers and authoritative agent read
                 connected: true,
                 writable: true,
                 agentIdentity: 'antigravity',
-                preview: `history\n${lastLine}`,
+                preview: 'history\n> unsent draft',
                 lastOutputAt: 1,
               },
             ],
@@ -1096,27 +1104,14 @@ test('Orca idle inspection requires empty composers and authoritative agent read
     }
     if (request.args[1] === 'wait') {
       waits++;
-      return { stdout: JSON.stringify({ ok: waitOk, ...(waitOk ? {} : { error: { code: 'timeout' } }) }) };
+      return { stdout: JSON.stringify({ ok: false, error: { code: 'timeout' } }) };
     }
     return { stdout: '{"ok":true}' };
   };
   assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', '/workspace')).idle, false);
-  assert.equal(waits, 1);
-  lastLine = '> unsent draft';
-  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', '/workspace')).idle, false);
-  assert.equal(waits, 1, 'an unsent draft is never resolved by a readiness probe');
-  waitOk = true;
-  lastLine = '>';
+  agentState = 'done';
   assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', '/workspace')).idle, true);
-  assert.equal(waits, 2);
-  // A changed placeholder stays busy without another readiness probe.
-  lastLine = '> Auto mode: edits & safe commands auto-approved';
-  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', '/workspace')).idle, false);
-  assert.equal(waits, 2);
-  lastLine = '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)';
-  waitOk = true;
-  assert.equal((await checkOrcaWorkspaceIdle(runner, 'orca', '/workspace')).idle, true);
-  assert.equal(waits, 3);
+  assert.equal(waits, 0);
 });
 
 test('local command executor actually runs a process and captures JSON without shell interpolation', async () => {

@@ -370,6 +370,9 @@ test('buildOrcaWorktreeSelector and Orca operations use id:<worktreeId> across l
     if (cmd === 'terminal list') {
       return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-spawn-42', connected: true, writable: true, preview: '> ', agentIdentity: 'antigravity' }] } }) };
     }
+    if (cmd === 'orchestration send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-spawn-42' } }) };
+    }
     return { stdout: JSON.stringify({ ok: true }) };
   };
   const sender = generateNodeKeyPair();
@@ -391,15 +394,17 @@ test('buildOrcaWorktreeSelector and Orca operations use id:<worktreeId> across l
     ),
   );
   assert.ok(spawnCalls.some(c => c.args[0] === 'worktree' && c.args[1] === 'set' && c.args.includes('id:wt-spawn-42')));
-  assert.ok(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'list' && c.args.includes('id:wt-spawn-42')));
   assert.equal(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'create'), false);
+  assert.equal(spawnCalls.some(c => c.args[0] === 'terminal' && c.args[1] === 'send'), false);
   assert.ok(
     spawnCalls.some(
       c =>
-        c.args[0] === 'terminal' &&
+        c.args[0] === 'orchestration' &&
         c.args[1] === 'send' &&
+        c.args.includes('--from') &&
+        c.args.includes('dealer') &&
         c.args.includes('term-spawn-42') &&
-        c.args.includes('--wait-submit'),
+        c.args.includes('queue'),
     ),
   );
 });
@@ -482,7 +487,7 @@ test('Orca selector_ambiguous disarms wake target immediately without deliveryIn
   store.upsertWakeTarget(mailboxId, {
     driver: 'orca-terminal',
     coalesceMs: 0,
-    driverConfig: { workspacePath: sharedPath, terminalHandle: 'term-x' },
+    driverConfig: { workspacePath: sharedPath },
   });
 
   // probeSlot executes OrcaWakeDelivery.probe() and reports busy/not-ready with concise bounded message (no JSON dump).
@@ -608,10 +613,21 @@ test('Orca autoCreateWorkspace persists worktreeId from ensureOrcaWorkspace and 
       return { stdout: JSON.stringify({ ok: true, result: { worktree: { path: workspacePath, worktreeId: 'wt-auto-99' } } }) };
     }
     if (cmd === 'terminal list') {
-      return { stdout: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term-auto', connected: true, writable: true, preview: '> ', agentIdentity: 'antigravity' }] } }) };
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { terminals: created ? [{ handle: 'term-auto', connected: true, writable: true, preview: '> ', agentIdentity: 'antigravity' }] : [] },
+        }),
+      };
+    }
+    if (cmd === 'agent launch') {
+      return { stdout: JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle: 'term-auto' } } }) };
     }
     if (cmd === 'terminal create') {
       return { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-auto' } } }) };
+    }
+    if (cmd === 'orchestration send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: 'msg-auto' } }) };
     }
     return { stdout: JSON.stringify({ ok: true }) };
   };
@@ -1259,7 +1275,8 @@ test('canonical Orca worktreeId comparisons treat raw and id:-prefixed forms ide
   });
   const refreshSeq = store.check({ mailboxId: witnessRefreshMailbox, peek: true }).items.at(-1)!.sequence;
   const refreshRev = store.getWakeTarget(witnessRefreshMailbox)!.bindingRevision ?? 0;
-  store.beginWakeDelivery(witnessRefreshMailbox, refreshRev, { deliveredSequence: refreshSeq });
+  const refreshFence = store.tryBeginWakeDelivery(witnessRefreshMailbox, refreshRev, { deliveredSequence: refreshSeq });
+  assert.equal(refreshFence.kind, 'fenced');
   assert.ok(refreshSeq > 0);
   // Config refresh with equivalent raw `wt-legacy` must not bump bindingRevision or drop witness.
   syncOrcaTopicWakeTarget({
@@ -1279,7 +1296,7 @@ test('canonical Orca worktreeId comparisons treat raw and id:-prefixed forms ide
   assert.equal(afterRefresh.deliveryInDoubt, true);
   assert.equal(afterRefresh.pendingDelivery?.bindingRevision, refreshRev);
   // Receipt settlement with original revision succeeds cleanly without rearming.
-  const settledReceipt = store.completeWakeDelivery(witnessRefreshMailbox, refreshSeq, {}, undefined, refreshRev);
+  const settledReceipt = store.completeWakeDelivery(witnessRefreshMailbox, refreshSeq, {}, undefined, refreshRev, refreshFence.deliveryToken);
   assert.equal(Boolean(settledReceipt.superseded), false);
   assert.equal(settledReceipt.deliveryInDoubt, undefined);
   assert.equal(settledReceipt.pendingWake, false);
@@ -1420,7 +1437,7 @@ test('Orca identity transitions clear stale worktreeId on rebind without replace
   store.upsertWakeTarget(brokenMailbox, {
     driver: 'orca-terminal',
     coalesceMs: 0,
-    driverConfig: { workspacePath: pathB, worktreeId: 'wt-a', terminalHandle: 'term-a' },
+    driverConfig: { workspacePath: pathB, worktreeId: 'wt-a' },
   });
   const service = new WakeupRedriveService({
     store,
@@ -1624,6 +1641,9 @@ test('standing worktree Git sync blocks when an idle selected worktreeId shares 
       const idx = selectedTerminals.findIndex(item => item.handle === h);
       if (idx >= 0) selectedTerminals.splice(idx, 1);
       return { stdout: JSON.stringify({ ok: true }) };
+    }
+    if (cmd === 'orchestration send') {
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-sync-${created}` } }) };
     }
     return { stdout: JSON.stringify({ ok: true }) };
   };

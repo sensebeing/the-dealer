@@ -179,6 +179,18 @@ function createFakeOrcaEnv(workspacePath: string, initialTerminals: FakeTerminal
       events.push(`orca:close:${handle ?? ''}`);
       return { stdout: '{"ok":true}' };
     }
+    if (group === 'orchestration' && action === 'send') {
+      const idx = request.args.indexOf('--to');
+      const handle = idx >= 0 ? request.args[idx + 1] : '';
+      if (!terminals.some(t => t.handle === handle)) {
+        return {
+          stdout: JSON.stringify({ ok: false, error: { code: 'terminal_not_found', message: `Unknown terminal ${handle}` } }),
+          exitCode: 1,
+        };
+      }
+      events.push(`orca:send:${handle}`);
+      return { stdout: JSON.stringify({ ok: true, result: { messageId: `msg-${events.length}` } }) };
+    }
     if (group === 'terminal' && action === 'send') {
       const idx = request.args.indexOf('--terminal');
       const handle = idx >= 0 ? request.args[idx + 1] : '';

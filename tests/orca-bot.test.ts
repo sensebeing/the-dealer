@@ -333,8 +333,9 @@ function createFakeOrcaBotHarness(initial: {
         home: false,
         closed: false,
         mounted: false, // Mirrors real Orca: brand-new empty chat has places: [] until first send.
+        freshLaunch: true,
         updatedAt: Date.now(),
-      });
+      } as FakeBotChat & { freshLaunch?: boolean });
       return {
         stdout: JSON.stringify({
           ok: true,
@@ -376,12 +377,13 @@ function createFakeOrcaBotHarness(initial: {
       const rawAddr = args[2];
       const id = rawAddr.startsWith('orca_session_id:') ? rawAddr.slice('orca_session_id:'.length) : rawAddr;
       const text = args[3];
-      const chat = state.chats.find(c => c.id === id);
-      if (!chat) {
-        return { stdout: JSON.stringify({ ok: false, error: { code: 'agent_unknown', message: 'unknown' } }), exitCode: 1 };
+      const chat = state.chats.find(c => c.id === id) as (FakeBotChat & { freshLaunch?: boolean }) | undefined;
+      if (!chat || chat.closed || (!chat.mounted && !chat.freshLaunch)) {
+        return { stdout: JSON.stringify({ ok: false, error: { code: 'agent_unknown', message: 'unknown', data: { effectsApplied: false } } }), exitCode: 1 };
       }
       chat.mounted = true;
       chat.closed = false;
+      chat.freshLaunch = false;
       state.sentMessages.push({ sessionId: id, text });
       const requestId = `req-${nextReqSeq++}`;
       return { stdout: JSON.stringify({ ok: true, result: { status: 'accepted', requestId } }), exitCode: 0 };
@@ -858,18 +860,21 @@ test('Regression: unmounted and reopened Bot chats enforce descendant quiescence
     store,
   });
 
-  // 1a. Busy child worktree blocks unmounted Home Chat probe & delivery without calling `bot chats open`
+  // 1a. Busy child worktree keeps probeSlot busy (for slot pooling) without calling `bot chats open`,
+  // while direct queued delivery to Home Chat opens the unmounted chat and queues via `agent send`.
   const busyProbe = await wakeup.probeSlot('stream:home');
   assert.equal(busyProbe.busy, true);
   assert.equal(busyProbe.ready, false);
   assert.equal(harness.state.openedChats.length, 0);
 
-  const busyRes = await exec.execute([makeMessage('m-desc-1')], context, {});
-  assert.equal(busyRes.woke, false);
-  assert.equal(harness.state.openedChats.length, 0);
-  assert.equal(harness.state.sentMessages.length, 0);
+  const queuedRes = await exec.execute([makeMessage('m-desc-1')], context, {});
+  assert.equal(queuedRes.woke, true);
+  assert.equal(harness.state.openedChats.length, 1);
+  assert.equal(harness.state.sentMessages.length, 1);
+  assert.equal(harness.state.sentMessages[0].sessionId, 'home-q');
 
-  // 1b. Unverifiable child worktree also blocks unmounted Home Chat
+  // 1b. Unverifiable child worktree keeps probeSlot busy without opening the chat.
+  harness.state.chats[0].mounted = false;
   harness.state.childWorktrees['quiesce-bot'] = [{
     worktreeId: 'repo::/bots/quiesce-bot-unverifiable',
     path: '/bots/quiesce-bot-unverifiable',
@@ -877,42 +882,32 @@ test('Regression: unmounted and reopened Bot chats enforce descendant quiescence
     agents: [],
     terminals: [],
   }];
-  clock += 60_000;
-  const unverifiableFlush = await wakeup.flushMailbox('stream:home');
-  assert.equal(unverifiableFlush.woke, false);
-  assert.match(unverifiableFlush.reason ?? '', /unverifiable/i);
-  assert.equal(harness.state.openedChats.length, 0);
-
-  // 1c. Child worktree becomes busy right after `bot chats open`: pre-send checkOrcaChatWorkspaceIdle catches it!
-  harness.state.childWorktrees['quiesce-bot'] = [];
-  spawnBusyChildOnOpen = true;
-  clock += 60_000;
-  const lateBusyFlush = await wakeup.flushMailbox('stream:home');
-  assert.equal(lateBusyFlush.woke, false);
+  store.ack(store.check({ mailboxId: 'stream:home' }).deliveryId!, 'stream:home');
+  const unverifiableProbe = await wakeup.probeSlot('stream:home');
+  assert.equal(unverifiableProbe.busy, true);
+  assert.match(unverifiableProbe.reason ?? '', /unverifiable/i);
   assert.equal(harness.state.openedChats.length, 1);
-  assert.equal(harness.state.sentMessages.length, 0);
-  spawnBusyChildOnOpen = false;
-  harness.state.childWorktrees['quiesce-bot'] = [];
-  harness.state.chats[0].mounted = false;
 
-  // 2a. Reopened Home Chat returning `places: []` must defer (never treat empty places as done)
+  // 2a. Reopened Home Chat still unmounted after `bot chats open` defers cleanly via agent_unknown (no fence),
+  // then succeeds once mounted.
+  harness.state.childWorktrees['quiesce-bot'] = [];
   keepEmptyPlacesOnOpen = true;
+  store.enqueue([makeMessage('m-home-reopen')], { mailboxId: 'stream:home' });
   clock += 60_000;
   const emptyHomeFlush = await wakeup.flushMailbox('stream:home');
   assert.equal(emptyHomeFlush.woke, false);
-  assert.match(emptyHomeFlush.reason ?? '', /not open/);
   assert.equal(store.getWakeTarget('stream:home')!.pendingWake, true);
-  assert.equal(harness.state.sentMessages.length, 0);
+  assert.notEqual(store.getWakeTarget('stream:home')!.deliveryInDoubt, true);
+  assert.equal(harness.state.sentMessages.length, 1);
 
-  // Once Home Chat mounts with state=done, delivery succeeds
   keepEmptyPlacesOnOpen = false;
   clock += 60_000;
   const okHomeFlush = await wakeup.flushMailbox('stream:home');
   assert.equal(okHomeFlush.woke, true);
-  assert.equal(harness.state.sentMessages.length, 1);
-  assert.equal(harness.state.sentMessages[0].sessionId, 'home-q');
+  assert.equal(harness.state.sentMessages.length, 2);
+  assert.equal(harness.state.sentMessages[1].sessionId, 'home-q');
 
-  // 2b. Reopened pinned `chat:sub-closed` returning `places: []` also fails closed and defers until mounted done
+  // 2b. Reopened pinned `chat:sub-closed` defers cleanly when unmounted, then delivers once mounted.
   store.enqueue([makeMessage('m-pinned-reopen')], {
     mailboxId: 'chat:sub-closed',
     wakeTarget: {
@@ -925,16 +920,16 @@ test('Regression: unmounted and reopened Bot chats enforce descendant quiescence
   clock += 60_000;
   const emptyPinnedFlush = await wakeup.flushMailbox('chat:sub-closed');
   assert.equal(emptyPinnedFlush.woke, false);
-  assert.match(emptyPinnedFlush.reason ?? '', /not open/);
   assert.equal(store.getWakeTarget('chat:sub-closed')!.pendingWake, true);
-  assert.equal(harness.state.sentMessages.length, 1);
+  assert.notEqual(store.getWakeTarget('chat:sub-closed')!.deliveryInDoubt, true);
+  assert.equal(harness.state.sentMessages.length, 2);
 
   keepEmptyPlacesOnOpen = false;
   clock += 60_000;
   const okPinnedFlush = await wakeup.flushMailbox('chat:sub-closed');
   assert.equal(okPinnedFlush.woke, true);
-  assert.equal(harness.state.sentMessages.length, 2);
-  assert.equal(harness.state.sentMessages[1].sessionId, 'sub-closed');
+  assert.equal(harness.state.sentMessages.length, 3);
+  assert.equal(harness.state.sentMessages[2].sessionId, 'sub-closed');
 });
 
 test('Regression: executorConfig.targetBot refresh updates base and inherited slots before pending redrive resumes', async t => {
