@@ -1072,7 +1072,7 @@ class OrcaWakeDelivery {
     command: string, terminalHandle: string, agent: SupportedOrcaAgent | undefined, excludedHandles: ReadonlySet<string>,
   ): Promise<OrcaIdleResult & { gone?: true }> {
     const terminal = await readOrcaTerminal(this.runner, command, terminalHandle);
-    if (!terminal) return { idle: true };
+    if (!terminal) return { idle: true, gone: true };
     const worktreePath = typeof terminal.worktreePath === 'string' ? terminal.worktreePath.trim() : undefined;
     if (worktreePath) {
       const worktreeId = typeof terminal.worktreeId === 'string' ? normalizeOrcaWorktreeId(terminal.worktreeId) : undefined;
@@ -1083,7 +1083,7 @@ class OrcaWakeDelivery {
     if (terminal.connected !== true || terminal.writable === false) {
       return { idle: false, reason: 'Terminal is disconnected or not writable' };
     }
-    return { idle: true };
+    return { idle: false, reason: 'Terminal lacks workspace identity to verify agent activity' };
   }
 
   async probe(context: WakeupProbeContext): Promise<SlotProbeResult> {

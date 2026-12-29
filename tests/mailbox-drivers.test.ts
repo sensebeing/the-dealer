@@ -199,3 +199,46 @@ test('synchronous driver events cannot reenter an in-flight mailbox delivery', a
   assert.equal(calls, 2);
   assert.equal(store.getWakeTarget('box')?.pendingWake, false);
 });
+
+test('generic driver updating binding before fencing clears fence cleanly on CommandNotStartedError', async (t) => {
+  const store = fixture(t);
+  let attempts = 0;
+  const service = new WakeupRedriveService({
+    store,
+    flushIntervalMs: 100_000,
+    drivers: [
+      {
+        name: 'mock',
+        async deliver({ store: driverStore, mailboxId, target, preview }) {
+          attempts++;
+          let rev = target.bindingRevision ?? 0;
+          if (attempts === 1) {
+            const updated = driverStore.updateWakeDriverConfigIfCurrent(mailboxId, rev, { endpoint: 'v2' });
+            assert.equal(updated.superseded, false);
+            rev = updated.target.bindingRevision!;
+          }
+          const fence = driverStore.tryBeginWakeDelivery(mailboxId, rev, {
+            deliveredSequence: preview.items[0].sequence,
+          });
+          assert.equal(fence.kind, 'fenced');
+          if (attempts === 1) throw new CommandNotStartedError('binary temporarily unavailable');
+          driverStore.completeWakeDelivery(mailboxId, preview.items[0].sequence, {}, undefined, rev, fence.deliveryToken);
+          return { kind: 'delivered', pointer: 'pointer-v2' };
+        },
+      },
+    ],
+  });
+  t.after(() => service.stop());
+
+  const first = await service.flushMailbox('box', { force: true });
+  assert.equal(first.woke, false);
+  const afterNonStart = store.getWakeTarget('box')!;
+  assert.equal(afterNonStart.deliveryInDoubt, undefined, 'CommandNotStartedError after R->R+1 binding update must clear fence');
+  assert.equal(afterNonStart.pendingWake, true, 'durable work must remain retryable');
+  assert.equal(afterNonStart.driverConfig?.endpoint, 'v2');
+
+  const second = await service.flushMailbox('box', { force: true });
+  assert.equal(second.woke, true);
+  assert.equal(second.pointer, 'pointer-v2');
+  assert.equal(attempts, 2);
+});

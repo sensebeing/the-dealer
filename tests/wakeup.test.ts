@@ -1137,13 +1137,16 @@ test('an Orca run is busy with a leased wave and an outbound question even witho
   assert.deepEqual(state.calls, []);
 });
 
-test('Orca run readiness requires inactive workers and an observed connected writable coordinator', async t => {
-  const store = new MailboxStore(join(directory(t), 'mailbox.json'));
+test('Orca run and terminal-only readiness require authoritative coordinator/terminal activity and fail closed without workspace identity', async t => {
+  const root = directory(t);
+  const store = new MailboxStore(join(root, 'mailbox.json'));
   const runId = 'run-probe';
   let workers = [{ state: 'ready', outcome: 'in_progress' }];
   let activeWorkerOnNextPage = true;
   let coordinatorHandle: string | undefined = probeTerminal.handle;
   let coordinatorConnected = true;
+  let terminalWorktreePath: string | undefined;
+  let coordinatorAgentState: 'working' | 'done' = 'working';
   const { service, errors } = startSlotProbeService(t, store, async request => {
     const [surface, action] = request.args;
     if (surface === 'orchestration' && action === 'worker-list') {
@@ -1159,10 +1162,51 @@ test('Orca run readiness requires inactive workers and an observed connected wri
       assert.deepEqual(request.args, ['orchestration', 'run-show', '--id', runId, '--full', '--json']);
       return { stdout: JSON.stringify({ ok: true, result: { run: { coordinator_handle: coordinatorHandle } } }) };
     }
+    if (surface === 'worktree' && action === 'ps') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            truncated: false,
+            worktrees: terminalWorktreePath ? [{
+              path: terminalWorktreePath,
+              worktreeId: 'coord-wt',
+              childWorktreeIds: [],
+              unverifiableTerminalCount: 0,
+              liveTerminalCount: 1,
+              terminalVerdict: 'live',
+              agents: [{ state: coordinatorAgentState, paneKey: 't1:root' }],
+            }] : [],
+          },
+        }),
+      };
+    }
+    if (surface === 'terminal' && action === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            truncated: false,
+            terminals: [{ ...probeTerminal, connected: coordinatorConnected, tabId: 't1', leafId: 'root' }],
+          },
+        }),
+      };
+    }
     assert.equal(surface, 'terminal');
     assert.ok(request.args.includes(probeTerminal.handle));
     assert.equal(action, 'show');
-    return { stdout: JSON.stringify({ ok: true, result: { terminal: { ...probeTerminal, connected: coordinatorConnected } } }) };
+    return {
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          terminal: {
+            ...probeTerminal,
+            connected: coordinatorConnected,
+            ...(terminalWorktreePath ? { worktreePath: terminalWorktreePath, worktreeId: 'coord-wt' } : {}),
+          },
+        },
+      }),
+    };
   });
   store.upsertWakeTarget(probeMailbox, { driver: 'orca-run' });
   assert.deepEqual(await service.probeSlot(probeMailbox), {
@@ -1188,9 +1232,53 @@ test('Orca run readiness requires inactive workers and an observed connected wri
   assert.deepEqual(await service.probeSlot(probeMailbox), {
     busy: true, ready: false, reason: 'Orca run coordinator activity is unobservable',
   });
+
+  // Connected/writable coordinator WITHOUT workspace identity cannot verify agent activity -> must fail closed as busy.
   coordinatorHandle = probeTerminal.handle;
   coordinatorConnected = true;
+  terminalWorktreePath = undefined;
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'Terminal lacks workspace identity to verify agent activity',
+  });
+
+  // With workspace identity, working coordinator stays busy; only done coordinator becomes idle/ready.
+  terminalWorktreePath = root;
+  coordinatorAgentState = 'working';
+  assert.deepEqual(await service.probeSlot(probeMailbox), {
+    busy: true, ready: false, reason: 'Agent busy (state=working)',
+  });
+  coordinatorAgentState = 'done';
   assert.deepEqual(await service.probeSlot(probeMailbox), { busy: false, ready: true });
+
+  // Terminal-only slot (without workspacePath) and leased-wave probe share the same fail-closed contract.
+  const termOnlyMailbox = `terminal:${probeTerminal.handle}`;
+  store.upsertWakeTarget(termOnlyMailbox, {
+    driver: 'orca-terminal',
+    driverConfig: { terminalHandle: probeTerminal.handle },
+  });
+  terminalWorktreePath = undefined;
+  assert.deepEqual(await service.probeSlot(termOnlyMailbox), {
+    busy: true, ready: false, reason: 'Terminal lacks workspace identity to verify agent activity',
+  });
+  const termClaim = service.claim(termOnlyMailbox);
+  store.enqueue([alert('term-only-wave')], { mailboxId: termOnlyMailbox });
+  const termLease = store.check({ mailboxId: termOnlyMailbox });
+  store.completeWakeDelivery(termOnlyMailbox, termLease.items[0].sequence);
+  termClaim.dispose();
+  assert.deepEqual(await service.probeSlot(termOnlyMailbox), {
+    busy: true, ready: false, reason: 'Terminal lacks workspace identity to verify agent activity',
+  });
+  terminalWorktreePath = root;
+  coordinatorAgentState = 'working';
+  assert.deepEqual(await service.probeSlot(termOnlyMailbox), {
+    busy: true, ready: false, reason: 'Agent busy (state=working)',
+  });
+  coordinatorAgentState = 'done';
+  assert.deepEqual(await service.probeSlot(termOnlyMailbox), {
+    busy: false, ready: false, reason: 'quiescent_leased_wave',
+  });
+  store.ack(termLease.deliveryId!, termOnlyMailbox);
+  assert.deepEqual(await service.probeSlot(termOnlyMailbox), { busy: false, ready: true });
   assert.deepEqual(errors, []);
 });
 

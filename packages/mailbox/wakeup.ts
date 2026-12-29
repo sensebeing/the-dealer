@@ -600,6 +600,7 @@ export class WakeupRedriveService {
     let target: WakeTargetState | undefined;
     let initialRevision = 0;
     let attemptDeliveryToken: string | undefined;
+    let attemptFenceRevision: number | undefined;
     try {
       if (this.stopped) return noWake(mailboxId, 'passive', 'Wakeup service stopped');
       target = this.store.getWakeTarget(mailboxId);
@@ -653,13 +654,19 @@ export class WakeupRedriveService {
       const attemptStore: MailboxStore = Object.assign(Object.create(this.store), {
         tryBeginWakeDelivery: (id: string, expectedRevision?: number, options?: Parameters<MailboxStore['tryBeginWakeDelivery']>[2]) => {
           const res = this.store.tryBeginWakeDelivery(id, expectedRevision, options);
-          if (res.kind === 'fenced' && normalizeMailboxId(id) === mailboxId) attemptDeliveryToken = res.deliveryToken;
+          if (res.kind === 'fenced' && normalizeMailboxId(id) === mailboxId) {
+            attemptDeliveryToken = res.deliveryToken;
+            attemptFenceRevision = res.target.bindingRevision ?? initialRevision;
+          }
           return res;
         },
         beginWakeDelivery: (id: string, expectedRevision?: number, pointer?: Parameters<MailboxStore['beginWakeDelivery']>[2]) => {
           const res = this.store.tryBeginWakeDelivery(id, expectedRevision, pointer);
           if (res.kind === 'fenced') {
-            if (normalizeMailboxId(id) === mailboxId) attemptDeliveryToken = res.deliveryToken;
+            if (normalizeMailboxId(id) === mailboxId) {
+              attemptDeliveryToken = res.deliveryToken;
+              attemptFenceRevision = res.target.bindingRevision ?? initialRevision;
+            }
             return res.target;
           }
           return undefined;
@@ -712,7 +719,7 @@ export class WakeupRedriveService {
         if (current?.deliveryInDoubt) {
           if (!attemptDeliveryToken) return noWake(mailboxId, target.driver, 'Wake launch superseded by a newer binding');
           const superseded = settleWakeDeliveryFailure(
-            this.store, mailboxId, error, this.now(), initialRevision, attemptDeliveryToken,
+            this.store, mailboxId, error, this.now(), attemptFenceRevision ?? initialRevision, attemptDeliveryToken,
           );
           if (superseded) return noWake(mailboxId, target.driver, 'Wake launch superseded by a newer binding');
           return noWake(mailboxId, target.driver, String(error));
